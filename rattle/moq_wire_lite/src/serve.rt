@@ -16,7 +16,7 @@ use live_track::reader::Cursor;
 use live_track::ring::{self, Cause};
 use live_track::track::{self, LiveTrack};
 use slab_store::store::{SliceRef, StreamSlab};
-use track_bridge::{Ask, Desk, Line};
+use track_bridge::{Ask, Desk, Line, Status};
 use track_reader::ledger::Ledger;
 use track_reader::past::{self, Past};
 use track_reader::{End, Item, Start, Subscription, TrackReader, edge};
@@ -552,6 +552,9 @@ impl Part {
             if let Some(before) = self.past.replace(look_back(&self.range, self.waiter, start, end)) {
                 before.close(coalescer, desk);
             }
+        } else if latest.is_some_and(|latest| latest >= self.low) {
+            // There is nothing before the live edge, and a later group may come before that one.
+            self.from = latest;
         }
     }
 
@@ -649,7 +652,22 @@ impl Part {
             }
             past::Step::Drop { start, end, permanent: true } => Got::Skipped { prev: None, start, end },
             past::Step::Drop { start, end, permanent: false } => Got::Dropped { start, end },
-            past::Step::Refused { start, end } => Got::Dropped { start, end },
+            past::Step::Refused { start, end } => {
+                // Its publisher may be here, and be yet to end it. That one goes on live.
+                let is_open = !self.has_joined && line.is_some_and(|line| line.open_intact(start, end.min(self.high)).len() > 0);
+                if !is_open {
+                    return Got::Dropped { start, end };
+                }
+                self.back = Some(span::Start::Key(start));
+                rescue_flows(flows, self.waiter, flow_waiter, coalescer);
+                if let Some(past) = self.past.take() {
+                    past.close(coalescer, desk);
+                }
+                if let Some(before) = self.live.replace(follow(&self.range, self.waiter, self.high)) {
+                    before.close(coalescer, desk);
+                }
+                Got::Again
+            }
             past::Step::Waiting => Got::Idle,
             past::Step::Again => Got::Again,
             past::Step::Done => {
@@ -1039,7 +1057,8 @@ impl Serving {
         desk: &mut Desk<'_>,
         sink: &mut S,
     ) -> Did {
-        if self.is_revoked {
+        // All goes at once then. To give up one group after the other first would say that nobody else has them either.
+        if self.is_revoked || line.is_some_and(|line| line.status() == Status::Failed) {
             return Did::Failed;
         }
         let track = line.and_then(Line::track);

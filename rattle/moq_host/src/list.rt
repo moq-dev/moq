@@ -1,0 +1,970 @@
+//! The tracks that one broadcast lists: who says which those are, and everyone who asks.
+//!
+//! Its lock comes after those of the tracks, and nothing that sends one takes it. A list never asks a publisher for a track, and has
+//! none that is there only since someone asked for it.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
+use std::slot::{self as room, Slot};
+
+use kixel_route::{Broadcast, NodeName};
+use moq_wire_lite::session::{Listed, Refusal, TrackKind, TracksAnswer};
+use moq_wire_lite07::tracks::{Listing, MAX_TRACKS};
+use route_node::{Answer, BroadcastRef, PeerId, Ticket};
+
+use crate::errand::Listening as Errand;
+use crate::origin::{Kind, Origin, Whom, refusal};
+use crate::session::{Heed, Session};
+use crate::track::{Served, Wake};
+
+type Key = (TrackKind, String);
+
+/// What a reader here gets.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Told {
+    Change(TracksAnswer),
+    /// The broadcast is over.
+    Finished,
+    Failed,
+    /// It is told of the next change.
+    Pending,
+}
+
+/// A peer that asked.
+struct Asker {
+    conn: u64,
+    peer: PeerId,
+    permit: u64,
+    listing: Listing,
+}
+
+enum Who {
+    Here,
+    Peer(Asker),
+}
+
+/// How it is over for a reader. `None` if the broadcast is.
+type Over = Option<Refusal>;
+
+/// Someone who is told of the tracks, and of what changes.
+struct Reader {
+    who: Who,
+    sent: BTreeMap<Key, Listed>,
+    /// What of that is over because its publisher ended it.
+    finished: BTreeSet<Key>,
+    /// What of that goes before anything else is added.
+    removing: BTreeSet<Key>,
+    /// What came behind the cursor since it went by.
+    adding: BTreeSet<Key>,
+    /// It has had all up to this one.
+    cursor: Option<Key>,
+    is_through: bool,
+    is_synced: bool,
+    over: Option<Over>,
+}
+
+/// Where it comes from.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Source {
+    None,
+    /// The broadcast is published here.
+    Here,
+    /// A list of a peer, whose number there is once the session was asked.
+    Peer { conn: u64, list: Option<u64> },
+}
+
+/// What a source said before it had said all.
+#[derive(Drop)]
+struct Staged {
+    tracks: BTreeMap<Key, Listed>,
+    /// What of the tracks before it said that its publisher ended. There are no more of these than of those.
+    finished: BTreeSet<Key>,
+}
+
+impl Staged {
+    fn new() -> Staged {
+        Staged { tracks: BTreeMap::new(), finished: BTreeSet::new() }
+    }
+}
+
+struct Parts {
+    broadcast: Broadcast,
+    name: BroadcastRef,
+    readers: Vec<Option<Reader>>,
+    free: Vec<usize>,
+    source: Source,
+    /// The session whose list just ended, though the broadcast didn't.
+    lost: Option<u64>,
+    /// Says when there is another way.
+    ticket: Option<Ticket>,
+    errands: VecDeque<(u64, Errand)>,
+    tracks: BTreeMap<Key, Listed>,
+    /// What another source says, for as long as it hasn't said all.
+    next: Option<Staged>,
+    is_synced: bool,
+    is_over: bool,
+    is_due: bool,
+    polled: Vec<usize>,
+}
+
+/// It has to be closed, or what it holds leaks.
+#[derive(Drop)]
+pub struct List {
+    number: u32,
+    parts: Slot<Parts>,
+    is_open: bool,
+    ghost full: { is_open ≡ true → specs.IsFull parts },
+}
+
+fn first(set: &BTreeSet<Key>) -> Option<Key> {
+    'first: for key in set.iter() {
+        return Some(key.clone());
+    }
+    None
+}
+
+fn after(tracks: &BTreeMap<Key, Listed>, cursor: &Option<Key>) -> Option<(Key, Listed)> {
+    let from = match cursor {
+        Some(cursor) => Bound::Excluded(cursor),
+        None => Bound::Unbounded,
+    };
+    'next: for (key, info) in tracks.range((from, Bound::Unbounded)) {
+        return Some((key.clone(), *info));
+    }
+    None
+}
+
+impl Reader {
+    fn new(who: Who) -> Reader {
+        Reader {
+            who,
+            sent: BTreeMap::new(),
+            finished: BTreeSet::new(),
+            removing: BTreeSet::new(),
+            adding: BTreeSet::new(),
+            cursor: None,
+            is_through: false,
+            is_synced: false,
+            over: None,
+        }
+    }
+
+    /// Nothing of the session is told any more.
+    fn end(self, origin: &mut Origin) {
+        let Reader { who, sent: _, finished: _, removing: _, adding: _, cursor: _, is_through: _, is_synced: _, over: _ } = self;
+        match who {
+            Who::Here => {}
+            Who::Peer(Asker { conn: _, peer: _, permit, listing }) => {
+                origin.dismissed(permit);
+                listing.drop_gone(&mut origin.routes);
+            }
+        }
+    }
+
+    /// The tracks are others now, and it is told only what that changes. Of those that are gone, `finished` ended, and so did those
+    /// that it was yet to hear that of.
+    fn compare(&mut self, tracks: &BTreeMap<Key, Listed>, finished: &BTreeSet<Key>) {
+        let before = std::mem::take(&mut self.finished);
+        self.removing.clear();
+        self.adding.clear();
+        for (key, info) in self.sent.iter() {
+            let now = tracks.get(key);
+            if now != Some(info) {
+                self.removing.insert(key.clone());
+            }
+            if now.is_none() && (finished.contains(key) || before.contains(key)) {
+                self.finished.insert(key.clone());
+            }
+        }
+        self.cursor = None;
+        self.is_through = false;
+    }
+
+    fn added(&mut self, key: &Key, info: &Listed) {
+        match self.sent.get(key) {
+            Some(sent) => {
+                if *sent != *info {
+                    self.finished.remove(key);
+                    self.removing.insert(key.clone());
+                }
+                if self.removing.contains(key) {
+                    self.adding.insert(key.clone());
+                }
+            }
+            None => {
+                self.finished.remove(key);
+                if self.is_through || self.cursor.as_ref().is_some_and(|cursor| *cursor >= *key) {
+                    self.adding.insert(key.clone());
+                }
+            }
+        }
+    }
+
+    fn removed(&mut self, key: &Key, is_finished: bool) {
+        self.adding.remove(key);
+        if self.sent.contains_key(key) {
+            if is_finished {
+                self.finished.insert(key.clone());
+            }
+            self.removing.insert(key.clone());
+        }
+    }
+
+    /// What it is told next. `None` for nothing yet.
+    fn next(&mut self, tracks: &BTreeMap<Key, Listed>, is_synced: bool) -> Option<TracksAnswer> {
+        if self.is_synced && !is_synced {
+            self.is_synced = false;
+            return Some(TracksAnswer::Incomplete);
+        }
+        'removing: for _ in 0..=self.removing.len() {
+            let Some(key) = first(&self.removing) else { break };
+            self.removing.remove(&key);
+            let is_finished = self.finished.remove(&key);
+            if self.sent.remove(&key).is_some() {
+                let (kind, name) = key;
+                return Some(if is_finished { TracksAnswer::Finish { kind, name } } else { TracksAnswer::Remove { kind, name } });
+            }
+        }
+        'adding: for _ in 0..=self.adding.len() {
+            let Some(key) = first(&self.adding) else { break };
+            self.adding.remove(&key);
+            if let Some(info) = tracks.get(&key).copied() {
+                if let Some(change) = self.add(key, info) {
+                    return Some(change);
+                }
+            }
+        }
+        'tracks: for _ in 0..=tracks.len() {
+            if self.is_through {
+                break;
+            }
+            match after(tracks, &self.cursor) {
+                Some((key, info)) => {
+                    self.cursor = Some(key.clone());
+                    if let Some(change) = self.add(key, info) {
+                        return Some(change);
+                    }
+                }
+                None => self.is_through = true,
+            }
+        }
+        if !self.is_synced && is_synced {
+            self.is_synced = true;
+            return Some(TracksAnswer::Synced);
+        }
+        None
+    }
+
+    fn add(&mut self, key: Key, info: Listed) -> Option<TracksAnswer> {
+        if self.sent.contains_key(&key) || self.sent.len() >= MAX_TRACKS {
+            return None;
+        }
+        let name = key.1.clone();
+        self.sent.insert(key, info);
+        Some(TracksAnswer::Add { name, info })
+    }
+}
+
+fn vacate(reader: Option<Reader>, origin: &mut Origin) {
+    if let Some(reader) = reader {
+        reader.end(origin);
+    }
+}
+
+impl Parts {
+    fn new(origin: &mut Origin, number: u32) -> Option<Parts> {
+        let (broadcast, name) = origin.open_list(number)?;
+        Some(Parts {
+            broadcast,
+            name,
+            readers: Vec::new(),
+            free: Vec::new(),
+            source: Source::None,
+            lost: None,
+            ticket: None,
+            errands: VecDeque::new(),
+            tracks: BTreeMap::new(),
+            next: None,
+            is_synced: false,
+            is_over: false,
+            is_due: false,
+            polled: Vec::new(),
+        })
+    }
+
+    fn close(self, number: u32, origin: &mut Origin) {
+        let Parts {
+            broadcast: _,
+            name,
+            readers,
+            free: _,
+            source: _,
+            lost: _,
+            ticket,
+            errands: _,
+            tracks: _,
+            next: _,
+            is_synced: _,
+            is_over: _,
+            is_due: _,
+            polled: _,
+        } = self;
+        origin.stay(ticket);
+        let mut readers = readers;
+        'readers: while let Some(reader) = readers.pop() {
+            vacate(reader, origin);
+        }
+        readers.destroy_empty();
+        origin.close_list(number, name);
+    }
+
+    // ---- Its readers
+
+    fn add(&mut self, who: Who, origin: &mut Origin) -> usize {
+        self.is_due = true;
+        let reader = Some(Reader::new(who));
+        let at = self.free.pop().unwrap_or(self.readers.len());
+        match self.readers.get_mut(at) {
+            Some(slot) => {
+                // A free place has nobody.
+                vacate(std::mem::replace(slot, reader), origin);
+            }
+            None => self.readers.push(reader),
+        }
+        self.polled.push(at);
+        at
+    }
+
+    fn take(&mut self, at: usize) -> Option<Reader> {
+        let reader = self.readers.get_mut(at)?.take()?;
+        self.free.push(at);
+        self.is_due = true;
+        Some(reader)
+    }
+
+    fn reader(&mut self, at: usize) -> Option<&mut Reader> {
+        self.readers.get_mut(at)?.as_mut()
+    }
+
+    fn wake_all(&mut self) {
+        self.polled.clear();
+        'readers: for at in 0..self.readers.len() {
+            self.polled.push(at);
+        }
+    }
+
+    fn has_readers(&self) -> bool {
+        self.readers.iter().any(|it| it.as_ref().is_some_and(|it| it.over.is_none()))
+    }
+
+    /// It is over for all, or for the peer that this is of.
+    fn fail(&mut self, why: Over, peer: Option<PeerId>) {
+        'readers: for at in 0..self.readers.len() {
+            let Some(reader) = self.reader(at) else { continue };
+            let is_meant = match (&reader.who, peer) {
+                (_, None) => true,
+                (Who::Peer(asker), Some(peer)) => asker.peer == peer,
+                (Who::Here, Some(_)) => false,
+            };
+            if is_meant && reader.over.is_none() {
+                reader.over = Some(why);
+            }
+        }
+        self.wake_all();
+    }
+
+    /// There is no way any more. A peer that had one hears of that from the routes, and finds another by itself, unless it is refused
+    /// before. Everyone else gets nothing.
+    fn strand(&mut self, why: Refusal, peer: Option<PeerId>) {
+        'readers: for at in 0..self.readers.len() {
+            let Some(reader) = self.reader(at) else { continue };
+            let is_meant = match (&reader.who, peer) {
+                (Who::Peer(asker), Some(peer)) => asker.peer == peer,
+                (Who::Here, Some(_)) => false,
+                (_, None) => true,
+            };
+            let is_served = matches!(&reader.who, Who::Peer(_)) && (reader.is_through || reader.cursor.is_some());
+            if is_meant && !is_served && reader.over.is_none() {
+                reader.over = Some(Some(why));
+            }
+        }
+        self.wake_all();
+    }
+
+    // ---- Where it comes from
+
+    /// Nobody says it any more. What was said stays until another has said all.
+    fn unsource(&mut self, number: u32, origin: &mut Origin) {
+        match std::mem::replace(&mut self.source, Source::None) {
+            Source::None => return,
+            Source::Here => origin.unlisten(&self.broadcast, number),
+            Source::Peer { conn, list: Some(list) } => self.errands.push_back((conn, Errand::Stop { list })),
+            // The session has yet to be asked, and isn't.
+            Source::Peer { conn: _, list: None } => self.errands.retain(|it| !matches!(it.1, Errand::Ask { .. })),
+        }
+        self.unsourced();
+    }
+
+    fn unsourced(&mut self) {
+        self.is_due = true;
+        self.is_synced = false;
+        self.next = Some(Staged::new());
+        self.wake_all();
+    }
+
+    /// Has it come from where the routes say, if anyone wants it.
+    fn seek(&mut self, number: u32, origin: &mut Origin) {
+        let ticket = self.ticket.take();
+        origin.stay(ticket);
+        let lost = self.lost.take();
+        if self.is_over {
+            return;
+        }
+        if !self.has_readers() {
+            self.unsource(number, origin);
+            (self.next, self.is_synced) = (None, false);
+            self.tracks.clear();
+            return;
+        }
+        let mut wanting = Vec::new();
+        'readers: for reader in self.readers.iter() {
+            let Some(reader) = reader else { continue };
+            if reader.over.is_none() {
+                wanting.push(match &reader.who {
+                    Who::Here => None,
+                    Who::Peer(asker) => Some(asker.peer),
+                });
+            }
+        }
+        let (answer, asker, stranded) = origin.way(self.name.id(), &wanting);
+        if let Some((peer, other)) = stranded {
+            self.strand(refusal(other), Some(peer));
+        }
+        match answer {
+            Answer::Upstream(peer, node) => match origin.conn_of(peer) {
+                Some(conn) if lost == Some(conn) => self.fail(Some(Refusal::NotFound), None),
+                Some(conn) if origin.can_bring(peer, Kind::Lists) => self.follow(number, conn, node, origin),
+                Some(_) => {
+                    self.unsource(number, origin);
+                    self.fail(Some(Refusal::NotSupported), None);
+                }
+                None => {
+                    self.unsource(number, origin);
+                    self.fail(Some(refusal(answer)), None);
+                }
+            },
+            Answer::Local(_) => {
+                if self.source != Source::Here {
+                    self.unsource(number, origin);
+                    self.source = Source::Here;
+                    for change in origin.listen(&self.broadcast, number) {
+                        self.heard(change);
+                    }
+                    self.heard(TracksAnswer::Synced);
+                }
+            }
+            Answer::Waiting => self.unsource(number, origin),
+            Answer::Ended => match self.source {
+                // It says so itself, after all that came before.
+                Source::Peer { .. } => {}
+                Source::Here | Source::None => {
+                    if self.source == Source::Here {
+                        for change in origin.changes(&self.broadcast, number) {
+                            self.heard(change);
+                        }
+                        origin.unlisten(&self.broadcast, number);
+                        self.source = Source::None;
+                    }
+                    self.is_over = true;
+                    self.wake_all();
+                }
+            },
+            Answer::Unroutable(_) => {
+                self.unsource(number, origin);
+                self.strand(refusal(answer), None);
+            }
+            Answer::Unauthorized => {
+                self.unsource(number, origin);
+                self.fail(Some(refusal(answer)), None);
+            }
+        }
+        // Whoever failed right now wants nothing.
+        self.is_due = false;
+        let ticket = origin.wait(self.name.id(), asker, Whom::List(number));
+        origin.stay(self.ticket.replace(ticket));
+    }
+
+    fn follow(&mut self, number: u32, conn: u64, node: Option<NodeName>, origin: &mut Origin) {
+        if matches!(self.source, Source::Peer { conn: of, .. } if of == conn) {
+            return;
+        }
+        self.unsource(number, origin);
+        self.source = Source::Peer { conn, list: None };
+        self.errands.push_back((conn, Errand::Ask { node }));
+    }
+
+    // ---- What it hears
+
+    fn heard(&mut self, change: TracksAnswer) {
+        if let Some(next) = &mut self.next {
+            match change {
+                TracksAnswer::Add { name, info } => {
+                    let key = (info.kind(), name);
+                    next.finished.remove(&key);
+                    if next.tracks.contains_key(&key) || next.tracks.len() < MAX_TRACKS {
+                        next.tracks.insert(key, info);
+                    }
+                }
+                TracksAnswer::Remove { kind, name } => {
+                    let key = (kind, name);
+                    next.tracks.remove(&key);
+                    next.finished.remove(&key);
+                }
+                TracksAnswer::Finish { kind, name } => {
+                    let key = (kind, name);
+                    next.tracks.remove(&key);
+                    // Nobody here knows of any other.
+                    if self.tracks.contains_key(&key) {
+                        next.finished.insert(key);
+                    }
+                }
+                TracksAnswer::Incomplete => {}
+                TracksAnswer::Synced => {
+                    let Staged { tracks, finished } = std::mem::replace(next, Staged::new());
+                    self.tracks = tracks;
+                    self.next = None;
+                    'readers: for at in 0..self.readers.len() {
+                        if let Some(Some(reader)) = self.readers.get_mut(at) {
+                            reader.compare(&self.tracks, &finished);
+                        }
+                    }
+                    self.is_synced = true;
+                    self.wake_all();
+                }
+            }
+            return;
+        }
+        match change {
+            TracksAnswer::Add { name, info } => {
+                let key = (info.kind(), name);
+                if !self.tracks.contains_key(&key) && self.tracks.len() >= MAX_TRACKS {
+                    return;
+                }
+                'readers: for at in 0..self.readers.len() {
+                    if let Some(reader) = self.reader(at) {
+                        reader.added(&key, &info);
+                    }
+                }
+                self.tracks.insert(key, info);
+            }
+            TracksAnswer::Remove { kind, name } => self.removed((kind, name), false),
+            TracksAnswer::Finish { kind, name } => self.removed((kind, name), true),
+            TracksAnswer::Synced => self.is_synced = true,
+            TracksAnswer::Incomplete => self.is_synced = false,
+        }
+        self.wake_all();
+    }
+
+    fn removed(&mut self, key: Key, is_finished: bool) {
+        self.tracks.remove(&key);
+        'readers: for at in 0..self.readers.len() {
+            if let Some(reader) = self.reader(at) {
+                reader.removed(&key, is_finished);
+            }
+        }
+    }
+
+    // ---- What a session says
+
+    fn heed(&mut self, number: u32, session: &mut Session, heed: Heed, origin: &mut Origin) {
+        let conn = session.conn;
+        match heed {
+            Heed::Ask { stream } => self.ask(number, session, stream, origin),
+            Heed::Gone { stream } => {
+                if let Some((_, Some(at))) = session.listings.remove(&stream) {
+                    vacate(self.take(at), origin);
+                }
+            }
+            Heed::Told { list, change } => {
+                if self.is_source(conn, list) {
+                    self.heard(change);
+                }
+            }
+            Heed::Ended { list } => {
+                session.lists.remove(&list);
+                if self.is_source(conn, list) {
+                    self.source = Source::None;
+                    self.is_over = true;
+                    self.wake_all();
+                }
+            }
+            Heed::Lost { list, is_unrouted } => {
+                session.lists.remove(&list);
+                if let (true, Some(peer)) = (is_unrouted, session.peer) {
+                    // Its route may be yet to say so.
+                    origin.routes.refused(peer, self.name.id());
+                }
+                if self.is_source(conn, list) {
+                    self.source = Source::None;
+                    self.lost = if is_unrouted { None } else { Some(conn) };
+                    self.unsourced();
+                }
+            }
+        }
+    }
+
+    fn ask(&mut self, number: u32, session: &mut Session, stream: u64, origin: &mut Origin) {
+        let Some(peer) = session.peer else {
+            session.wire.refuse(stream, Refusal::Unroutable);
+            return;
+        };
+        let permit = match origin.permit_of(peer, Whom::List(number), self.name.id()) {
+            Ok(permit) => permit,
+            Err(why) => {
+                session.wire.refuse(stream, why);
+                return;
+            }
+        };
+        let id = permit.id();
+        let listing = match session.wire.accept_tracks(stream, permit) {
+            Ok(listing) => listing,
+            Err(permit) => {
+                origin.dismiss(permit);
+                session.wire.refuse(stream, Refusal::NotSupported);
+                return;
+            }
+        };
+        // One list has all that another of the same session would.
+        let mut older = Vec::new();
+        for (stream, it) in session.listings.iter() {
+            if it.0 == number {
+                older.push(*stream);
+            }
+        }
+        'older: for stream in older {
+            if let Some((_, Some(at))) = session.listings.remove(&stream) {
+                let reader = self.take(at);
+                refuse(reader, Refusal::Cancelled, session, origin);
+            }
+        }
+        let at = self.add(Who::Peer(Asker { conn: session.conn, peer, permit: id, listing }), origin);
+        session.listings.insert(stream, (number, Some(at)));
+    }
+
+    fn is_source(&self, conn: u64, list: u64) -> bool {
+        self.source == Source::Peer { conn, list: Some(list) }
+    }
+
+    fn errand(&mut self, number: u32, session: &mut Session, errand: Errand) {
+        let conn = session.conn;
+        match errand {
+            Errand::Ask { node } => {
+                if self.source != (Source::Peer { conn, list: None }) {
+                    return;
+                }
+                let (path, identity) = &self.broadcast;
+                match session.wire.tracks(path, Some(identity), node) {
+                    Some(list) => {
+                        session.lists.insert(list, number);
+                        self.source = Source::Peer { conn, list: Some(list) };
+                    }
+                    None => {
+                        self.source = Source::None;
+                        self.unsourced();
+                        self.fail(Some(Refusal::NotSupported), None);
+                    }
+                }
+            }
+            Errand::Stop { list } => {
+                session.lists.remove(&list);
+                session.wire.unlist(list);
+            }
+        }
+    }
+
+    /// Does without what it wanted of a session that is over.
+    fn left(&mut self, conn: u64) {
+        self.errands.retain(|it| it.0 != conn);
+        if matches!(self.source, Source::Peer { conn: of, .. } if of == conn) {
+            self.source = Source::None;
+            self.unsourced();
+        }
+    }
+
+    fn leave(&mut self, number: u32, session: &mut Session, origin: &mut Origin) {
+        let mut streams = Vec::new();
+        for (stream, it) in session.listings.iter() {
+            if it.0 == number {
+                streams.push(*stream);
+            }
+        }
+        'streams: for stream in streams {
+            if let Some((_, Some(at))) = session.listings.remove(&stream) {
+                vacate(self.take(at), origin);
+            }
+        }
+        self.left(session.conn);
+    }
+
+    // ---- What it says
+
+    fn told(&mut self, at: usize) -> Told {
+        let Some(Some(reader)) = self.readers.get_mut(at) else { return Told::Failed };
+        match reader.over {
+            Some(Some(_)) => return Told::Failed,
+            Some(None) => return Told::Finished,
+            None => {}
+        }
+        match reader.next(&self.tracks, self.is_synced) {
+            Some(change) => Told::Change(change),
+            None if self.is_over => {
+                reader.over = Some(None);
+                Told::Finished
+            }
+            None => Told::Pending,
+        }
+    }
+
+    fn serve(&mut self, at: usize, session: &mut Session, origin: &Origin) -> Served {
+        let Some(Some(Reader { who: Who::Peer(asker), over, .. })) = self.readers.get_mut(at) else { return Served::Gone };
+        if asker.conn != session.conn {
+            return Served::Gone;
+        }
+        if !asker.listing.is_active(&origin.routes) {
+            *over = Some(Some(Refusal::Unauthorized));
+        }
+        if over.is_some() {
+            return Served::Over;
+        }
+        if !session.wire.may_tell(&asker.listing) {
+            return Served::Pending;
+        }
+        let change = match self.told(at) {
+            Told::Change(change) => change,
+            Told::Finished | Told::Failed => return Served::Over,
+            Told::Pending => return Served::Pending,
+        };
+        let Some(Some(Reader { who: Who::Peer(asker), over, .. })) = self.readers.get_mut(at) else { return Served::Gone };
+        if session.wire.tell(&mut asker.listing, &origin.routes, &change) {
+            return Served::Again;
+        }
+        *over = Some(Some(Refusal::Unauthorized));
+        Served::Over
+    }
+
+    fn unserve(&mut self, at: usize, session: &mut Session, origin: &mut Origin) {
+        let (stream, over) = match self.readers.get(at) {
+            Some(Some(Reader { who: Who::Peer(asker), over, .. })) => {
+                if asker.conn != session.conn {
+                    return;
+                }
+                (asker.listing.stream(), *over)
+            }
+            _ => return,
+        };
+        session.listings.remove(&stream);
+        let Some(Reader { who, sent: _, finished: _, removing: _, adding: _, cursor: _, is_through: _, is_synced: _, over: _ }) = self.take(at)
+        else {
+            return;
+        };
+        match who {
+            Who::Here => {}
+            Who::Peer(Asker { conn: _, peer: _, permit, listing }) => {
+                origin.dismissed(permit);
+                session.wire.close_list(listing, over.flatten(), &mut origin.routes);
+            }
+        }
+    }
+}
+
+fn refuse(reader: Option<Reader>, why: Refusal, session: &mut Session, origin: &mut Origin) {
+    let Some(Reader { who, sent: _, finished: _, removing: _, adding: _, cursor: _, is_through: _, is_synced: _, over: _ }) = reader else {
+        return;
+    };
+    match who {
+        Who::Here => {}
+        Who::Peer(Asker { conn: _, peer: _, permit, listing }) => {
+            origin.dismissed(permit);
+            session.wire.close_list(listing, Some(why), &mut origin.routes);
+        }
+    }
+}
+
+impl List {
+    /// The list of this number, which `origin` gave.
+    pub fn new(origin: &mut Origin, number: u32) -> Option<List> {
+        let made = Parts::new(origin, number)?;
+        let [mut parts] = room::empty_array();
+        parts.put(made);
+        Some(List { number, parts, is_open: true })
+    }
+
+    /// Gives everything back.
+    pub fn close(&mut self, origin: &mut Origin) {
+        if self.is_open {
+            self.is_open = false;
+            self.parts.take().close(self.number, origin);
+        }
+    }
+
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    fn parts(&mut self) -> Option<&mut Parts> {
+        if self.is_open { Some(self.parts.get_mut()) } else { None }
+    }
+
+    /// Whether nobody reads it, and it wants nothing of others.
+    pub fn is_idle(&self) -> bool {
+        if !self.is_open {
+            return true;
+        }
+        let parts = self.parts.get();
+        parts.readers.len() == parts.free.len() && parts.source == Source::None && parts.errands.is_empty()
+    }
+
+    /// Whom to wake: all that were owed it since the last call.
+    pub fn woken(&mut self) -> Option<Wake> {
+        let parts = self.parts()?;
+        'woken: for _ in 0..=parts.polled.len() {
+            let reader = parts.polled.pop()?;
+            match parts.readers.get(reader) {
+                Some(Some(Reader { who: Who::Here, .. })) => return Some(Wake::Reader(reader)),
+                Some(Some(Reader { who: Who::Peer(asker), .. })) => return Some(Wake::Session { conn: asker.conn, reader }),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    // ---- What it wants of others
+
+    /// Whether it needs [`List::carry`], after any other call.
+    pub fn step(&mut self) -> bool {
+        match self.parts() {
+            Some(parts) => parts.is_due,
+            None => false,
+        }
+    }
+
+    /// Does what needs the routes.
+    pub fn carry(&mut self, origin: &mut Origin) {
+        let number = self.number;
+        if let Some(parts) = self.parts() {
+            if std::mem::take(&mut parts.is_due) {
+                parts.seek(number, origin);
+            }
+        }
+    }
+
+    /// The session that it wants something of, for [`List::run`], or [`List::left`] if there is no such session any more.
+    pub fn errand(&self) -> Option<u64> {
+        if !self.is_open {
+            return None;
+        }
+        Some(self.parts.get().errands.front()?.0)
+    }
+
+    pub fn run(&mut self, session: &mut Session) {
+        let number = self.number;
+        let Some(parts) = self.parts() else { return };
+        'errands: for _ in 0..parts.errands.len() {
+            let Some((conn, errand)) = parts.errands.pop_front() else { break };
+            if conn == session.conn {
+                parts.errand(number, session, errand);
+            } else {
+                parts.errands.push_back((conn, errand));
+            }
+        }
+    }
+
+    pub fn left(&mut self, conn: u64) {
+        if let Some(parts) = self.parts() {
+            parts.left(conn);
+        }
+    }
+
+    /// The routes have another way for this ticket.
+    pub fn routed(&mut self, ticket: u64) {
+        if let Some(parts) = self.parts() {
+            if parts.ticket.as_ref().is_some_and(|it| it.id() == ticket) {
+                parts.is_due = true;
+            }
+        }
+    }
+
+    /// Has every peer that reads it be looked at again.
+    pub fn vet(&mut self) {
+        if let Some(parts) = self.parts() {
+            parts.wake_all();
+        }
+    }
+
+    /// Takes what changed of the tracks that are published here.
+    pub fn changed(&mut self, origin: &mut Origin) {
+        let number = self.number;
+        let Some(parts) = self.parts() else { return };
+        for change in origin.changes(&parts.broadcast, number) {
+            if parts.source == Source::Here {
+                parts.heard(change);
+            }
+        }
+    }
+
+    // ---- Readers here
+
+    /// One more reader. It hears of each track that there is, then that this is all, and from then on of what changes.
+    pub fn subscribe(&mut self, origin: &mut Origin) -> Option<usize> {
+        Some(self.parts()?.add(Who::Here, origin))
+    }
+
+    /// A reader here wants no more.
+    pub fn leave_here(&mut self, origin: &mut Origin, reader: usize) {
+        let Some(parts) = self.parts() else { return };
+        if let Some(Some(Reader { who: Who::Here, .. })) = parts.readers.get(reader) {
+            vacate(parts.take(reader), origin);
+        }
+    }
+
+    /// What a reader hears next. One that gets [`Told::Pending`] is told of the next change by [`List::woken`].
+    pub fn poll(&mut self, reader: usize) -> Told {
+        match self.parts() {
+            Some(parts) => parts.told(reader),
+            None => Told::Failed,
+        }
+    }
+
+    // ---- Readers at a peer
+
+    /// Takes a step for a peer, after a [`Wake::Session`].
+    pub fn serve(&mut self, reader: usize, session: &mut Session, origin: &Origin) -> Served {
+        match self.parts() {
+            Some(parts) => parts.serve(reader, session, origin),
+            None => Served::Gone,
+        }
+    }
+
+    /// What [`Served::Over`] is for.
+    pub fn unserve(&mut self, reader: usize, session: &mut Session, origin: &mut Origin) {
+        if let Some(parts) = self.parts() {
+            parts.unserve(reader, session, origin);
+        }
+    }
+
+    // ---- What a session brings
+
+    pub(crate) fn heed(&mut self, session: &mut Session, heed: Heed, origin: &mut Origin) {
+        let number = self.number;
+        if let Some(parts) = self.parts() {
+            parts.heed(number, session, heed, origin);
+        }
+    }
+
+    pub(crate) fn leave(&mut self, session: &mut Session, origin: &mut Origin) {
+        let number = self.number;
+        if let Some(parts) = self.parts() {
+            parts.leave(number, session, origin);
+        }
+    }
+}

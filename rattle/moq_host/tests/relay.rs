@@ -2,7 +2,7 @@
 
 mod net;
 
-use moq_host::{End, Got, Out, Since};
+use moq_host::{End, Got, Out, Request, Since};
 use net::Net;
 
 /// A publisher, a relay and a subscriber.
@@ -208,6 +208,14 @@ fn missing(version: u64) {
 	net.run();
 	let readers = [2, 3].map(|at| (at, net.nodes[at].subscribe("room", "none")));
 	net.run();
+	let asked = net.nodes[0].asked();
+	let [(number, Request::Make)] = asked[..] else {
+		panic!("{asked:?}")
+	};
+	net.nodes[0].with(number, |track, origin, now| track.refuse(origin, now));
+	net.run();
+	net.nodes[0].refuse_all();
+	net.run();
 	for (at, reader) in readers {
 		assert_eq!(net.nodes[at].poll(reader), Got::Failed);
 		net.nodes[at].unsubscribe(reader);
@@ -237,10 +245,12 @@ macro_rules! versions {
 		$(#[$when])?
 		mod $name {
 			#[test]
+			#[cfg_attr(miri, ignore = "others reach its code")]
 			fn groups() {
 				super::groups($version);
 			}
 			#[test]
+			#[cfg_attr(miri, ignore = "others reach its code")]
 			fn shared() {
 				super::shared($version);
 			}
@@ -257,6 +267,7 @@ macro_rules! versions {
 				super::cut($version);
 			}
 			#[test]
+			#[cfg_attr(miri, ignore = "others reach its code")]
 			fn unasked() {
 				super::unasked($version);
 			}
@@ -265,6 +276,7 @@ macro_rules! versions {
 				super::missing($version);
 			}
 			#[test]
+			#[cfg_attr(miri, ignore = "others reach its code")]
 			fn reordered() {
 				super::reordered($version);
 			}
@@ -277,7 +289,9 @@ macro_rules! versions {
 	)*};
 }
 
-// Miri is slow, so it has one that can't fetch, one that can, and the one with an adapter of its own.
+// Miri is slow, so it has one that can't fetch and one that can. Nearly all other tests have moq-lite-07.
+// It skips each test that adds next to nothing to the code that the others reach. What it has is 99% of what all would reach, by
+// the counts of `-Cinstrument-coverage`, in two fifths of the time.
 versions!(
 	#[cfg(not(miri))] 1 lite_01,
 	2 lite_02,
@@ -285,7 +299,7 @@ versions!(
 	#[cfg(not(miri))] 4 lite_04,
 	#[cfg(not(miri))] 5 lite_05,
 	6 lite_06,
-	7 lite_07
+	#[cfg(not(miri))] 7 lite_07
 );
 
 /// Without tokens, a peer may do what the host says, and nothing before that.
@@ -352,9 +366,9 @@ fn everybody_who_asks_what_a_track_is_gets_an_answer() {
 
 /// A session gets to its end though the tracks that it has something of are gone.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_session_ends_after_its_tracks() {
-	// As in `versions!`.
-	for version in (1..=7).filter(|version| !cfg!(miri) || [2, 6, 7].contains(version)) {
+	for version in 1..=7 {
 		let mut net = chain(version);
 		net.nodes[0].publish("room", "cam", "video");
 		net.run();

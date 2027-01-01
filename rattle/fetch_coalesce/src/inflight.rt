@@ -980,6 +980,10 @@ impl InFlight {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
     /// Reclaims drained frames, performs last-resort shedding on shared lanes, and caps draining bytes ONLY for
     /// ended groups that another active reader of their origin lane has moved past (never evicting lone slow readers,
     /// which are slowed via `Pause::Opens` backpressure instead).

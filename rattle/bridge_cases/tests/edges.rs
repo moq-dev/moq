@@ -151,7 +151,8 @@ fn a_short_answer_is_no_proof() {
 	net.close();
 }
 
-/// Upstream says at once that the track ended, though its last group has yet to come. A past that can't be read is no gap then.
+/// Upstream says at once that the track ended, though its last group has yet to come. A past that can't be read is no gap then, so
+/// the viewer gets the last group, and then hears that this wasn't all.
 #[test]
 fn a_refusal_before_the_end_comes_fails_too() {
 	for has_ended in [true, false] {
@@ -163,8 +164,12 @@ fn a_refusal_before_the_end_comes_fails_too() {
 		}
 		// Handing that out wakes the viewer.
 		assert_eq!(fetches(&mut net), []);
-		let last = if has_ended { Got::Failed } else { Got::Dropped { start: 0, end: 5 } };
-		assert_eq!(drain(&mut net, 7), [last]);
+		assert_eq!(drain(&mut net, 7), [Got::Dropped { start: 0, end: 5 }]);
+		group(&mut net, 0, 5, Prev::Unknown);
+		net.take(0, Op::Finish { source: 0, last_key: Some(5) });
+		let got = drain(&mut net, 7);
+		assert!(got.contains(&Got::End { key: 5, frames: 1, state: State::Complete { end_ts: None } }), "{got:?}");
+		assert_eq!(got.last(), Some(if has_ended { &Got::Failed } else { &Got::Finished }));
 		net.close();
 	}
 }

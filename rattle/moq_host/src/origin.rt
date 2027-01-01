@@ -1,32 +1,71 @@
 //! The routes of a node, and the number of each track that it has.
 //!
-//! Its lock is the last one that is taken. Only what sets up or moves something writes here, and what sends a frame reads.
+//! Only the [governor](crate::governor)'s lock is taken after this one. Only what sets up or moves something writes here, and what sends a frame reads.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use kio::clock::Instant;
 use kixel_net::{Identity, NodeId, Path, Prefixes};
 use kixel_route::{Attr, Broadcast, Claim, NodeName};
-use moq_wire_lite::session::{Refusal, Wanted};
-use route_node::{Access, Answer, BroadcastRef, Event, PeerId, Permit, RouteId, RouteNode, Rules, ScopeId, TrackRef};
+use moq_wire_lite::session::{Listed, Refusal, TrackKind, TracksAnswer, Wanted};
+use route_node::{Access, Answer, BroadcastId, BroadcastRef, Event, PeerId, Permit, RouteId, RouteNode, Rules, ScopeId, Ticket, TrackRef};
 
-/// What a track is known by. Those of only the headers of frames are apart.
-type Title = (Broadcast, String, bool);
+/// What a track has of its broadcast's track. Each kind is a track of its own here.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Kind {
+    Groups,
+    /// Only the headers of its frames.
+    Sizes,
+    /// Datagrams, by a subscription of their own.
+    Datagrams,
+    /// Datagrams, on the subscription for its groups.
+    Beside,
+    /// Which tracks its broadcast lists.
+    Lists,
+}
+
+/// The objects that have the number of a track.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Part {
+    Track,
+    Cast,
+    List,
+}
+
+/// Whoever waits for the routes, or has leave from them.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub(crate) enum Whom {
+    Track(u32),
+    Cast(u32),
+    List(u32),
+}
+
+/// What a track is known by.
+type Title = (Broadcast, String, Kind);
 
 #[derive(Drop)]
 pub struct Origin {
     pub(crate) routes: RouteNode,
     pub(crate) whole: ScopeId,
-    /// The session of each peer, and whether that can bring only the headers of frames.
-    pub(crate) conns: BTreeMap<u64, (u64, bool)>,
-    /// The track of each ticket and of each permit.
-    pub(crate) waits: BTreeMap<u64, u32>,
-    pub(crate) given: BTreeMap<u64, u32>,
+    /// The session of each peer, and what that can bring.
+    pub(crate) conns: BTreeMap<u64, (u64, BTreeSet<Kind>)>,
+    /// Whose each ticket and each permit is.
+    waits: BTreeMap<u64, Whom>,
+    given: BTreeMap<u64, Whom>,
     pub(crate) me: NodeName,
+    /// How long a source may owe its track something that another has.
+    pub(crate) standby: Option<Duration>,
     numbers: BTreeMap<Title, u32>,
     titles: BTreeMap<u32, Title>,
-    /// The numbers whose track is there.
-    open: BTreeSet<u32>,
+    /// What is there of each number.
+    open: BTreeSet<(u32, Part)>,
+    /// The tracks that each broadcast lists which are published here.
+    listed: BTreeMap<Broadcast, BTreeMap<(TrackKind, String), Listed>>,
+    /// The lists that have those, and what changed since each looked last.
+    listening: BTreeMap<Broadcast, (u32, Vec<TracksAnswer>)>,
+    /// Those of them that have to look.
+    changed: BTreeSet<u32>,
     /// How many requests wait to be heard by the track of each number, which has to be made for them if it is gone.
     pins: BTreeMap<u32, usize>,
     next: u32,
@@ -56,6 +95,14 @@ pub enum Stir {
     Track { number: u32, ticket: u64 },
     /// Someone may not have this track any more, for [`Track::vet`](crate::track::Track::vet).
     Vet { number: u32 },
+    /// The same for a datagram track, for [`Cast::routed`](crate::cast::Cast::routed) and [`Cast::vet`](crate::cast::Cast::vet).
+    Cast { number: u32, ticket: u64 },
+    VetCast { number: u32 },
+    /// The same for a list, for [`List::routed`](crate::list::List::routed) and [`List::vet`](crate::list::List::vet).
+    List { number: u32, ticket: u64 },
+    VetList { number: u32 },
+    /// The tracks of this list are others now, for [`List::changed`](crate::list::List::changed).
+    Listed { number: u32 },
     /// This session lost what it needs, and closes.
     Session { conn: u64 },
 }
@@ -82,12 +129,22 @@ impl Origin {
             waits: BTreeMap::new(),
             given: BTreeMap::new(),
             me,
+            standby: None,
             numbers: BTreeMap::new(),
             titles: BTreeMap::new(),
             open: BTreeSet::new(),
+            listed: BTreeMap::new(),
+            listening: BTreeMap::new(),
+            changed: BTreeSet::new(),
             pins: BTreeMap::new(),
             next: 0,
         })
+    }
+
+    /// Has each track that is made from now on leave a source which owes it something for `standby` nanoseconds that another one has.
+    /// Only a peer that can say what it has without sending it is compared, so no other is one to go to. 0 is never.
+    pub fn watch(&mut self, standby: u64) {
+        self.standby = if standby > 0 { Some(Duration::from_nanos(standby)) } else { None };
     }
 
     /// How many tracks wait to hear of another way.
@@ -102,16 +159,25 @@ impl Origin {
 
     /// Whom to tell next. Take each after every call that writes here.
     pub fn stir(&mut self) -> Option<Stir> {
+        if let Some(number) = self.changed.pop_first() {
+            return Some(Stir::Listed { number });
+        }
         'events: for _ in 0..usize::MAX {
             match self.routes.event()? {
                 Event::Woken(ticket) => {
-                    if let Some(number) = self.waits.get(&ticket) {
-                        return Some(Stir::Track { number: *number, ticket });
+                    match self.waits.get(&ticket).copied() {
+                        Some(Whom::Track(number)) => return Some(Stir::Track { number, ticket }),
+                        Some(Whom::Cast(number)) => return Some(Stir::Cast { number, ticket }),
+                        Some(Whom::List(number)) => return Some(Stir::List { number, ticket }),
+                        None => {}
                     }
                 }
                 Event::Revoked(permit) => {
-                    if let Some(number) = self.given.get(&permit) {
-                        return Some(Stir::Vet { number: *number });
+                    match self.given.get(&permit).copied() {
+                        Some(Whom::Track(number)) => return Some(Stir::Vet { number }),
+                        Some(Whom::Cast(number)) => return Some(Stir::VetCast { number }),
+                        Some(Whom::List(number)) => return Some(Stir::VetList { number }),
+                        None => {}
                     }
                 }
                 Event::Close(peer) => {
@@ -169,14 +235,28 @@ impl Origin {
     pub fn number(&mut self, path: &str, identity: &str, track: &str) -> Option<u32> {
         let path = Path::new(path).ok()?;
         let identity: Identity = identity.parse().ok()?;
-        Some(self.numbered(((path, identity), String::from(track), false)))
+        Some(self.numbered(((path, identity), String::from(track), Kind::Groups)))
     }
 
     /// The number of a track of whichever broadcast is at this path now.
     pub fn latest_number(&mut self, path: &str, track: &str) -> Option<u32> {
         let path = Path::new(path).ok()?;
         let identity = self.latest(&path, None)?;
-        Some(self.numbered(((path, identity), String::from(track), false)))
+        Some(self.numbered(((path, identity), String::from(track), Kind::Groups)))
+    }
+
+    /// The number of the list of a broadcast's tracks. The same goes for that and [`List`](crate::list::List).
+    pub fn list_number(&mut self, path: &str, identity: &str) -> Option<u32> {
+        let path = Path::new(path).ok()?;
+        let identity: Identity = identity.parse().ok()?;
+        Some(self.numbered(((path, identity), String::new(), Kind::Lists)))
+    }
+
+    /// The same for whichever broadcast is at this path now.
+    pub fn latest_list_number(&mut self, path: &str) -> Option<u32> {
+        let path = Path::new(path).ok()?;
+        let identity = self.latest(&path, None)?;
+        Some(self.numbered(((path, identity), String::new(), Kind::Lists)))
     }
 
     fn numbered(&mut self, title: Title) -> u32 {
@@ -196,7 +276,11 @@ impl Origin {
 
     /// The names of a track that is made now. `None` if there is one of this number already.
     pub(crate) fn names(&mut self, number: u32, title: &Title) -> Option<Names> {
-        if self.open.contains(&number) {
+        self.names_of(Part::Track, number, title)
+    }
+
+    pub(crate) fn names_of(&mut self, part: Part, number: u32, title: &Title) -> Option<Names> {
+        if self.open.contains(&(number, part)) {
             return None;
         }
         let ((path, identity), track, _) = title.clone();
@@ -205,7 +289,7 @@ impl Origin {
             self.routes.release(broadcast);
             return None;
         };
-        self.open.insert(number);
+        self.open.insert((number, part));
         Some(Names { broadcast, track })
     }
 
@@ -226,7 +310,8 @@ impl Origin {
 
     /// Lets go of a number that nobody has any more.
     fn retire(&mut self, number: u32) {
-        if self.open.contains(&number) || self.pins.contains_key(&number) {
+        let is_open = [Part::Track, Part::Cast, Part::List].iter().any(|part| self.open.contains(&(number, *part)));
+        if is_open || self.pins.contains_key(&number) {
             return;
         }
         if let Some(title) = self.titles.remove(&number) {
@@ -235,17 +320,138 @@ impl Origin {
     }
 
     pub(crate) fn forget(&mut self, number: u32, names: Names) {
+        self.forget_of(Part::Track, number, names);
+    }
+
+    pub(crate) fn forget_of(&mut self, part: Part, number: u32, names: Names) {
         let Names { broadcast, track } = names;
         self.routes.release_track(track);
         self.routes.release(broadcast);
-        self.open.remove(&number);
+        self.open.remove(&(number, part));
         self.retire(number);
+    }
+
+    // ---- Lists
+
+    pub(crate) fn open_list(&mut self, number: u32) -> Option<(Broadcast, BroadcastRef)> {
+        let (broadcast, _, kind) = self.title(number)?;
+        if kind != Kind::Lists || self.open.contains(&(number, Part::List)) {
+            return None;
+        }
+        let name = self.routes.open(broadcast.0.clone(), broadcast.1.clone())?;
+        self.open.insert((number, Part::List));
+        Some((broadcast, name))
+    }
+
+    pub(crate) fn close_list(&mut self, number: u32, name: BroadcastRef) {
+        self.routes.release(name);
+        if let Some(((path, identity), _, _)) = self.title(number) {
+            self.unlisten(&(path, identity), number);
+        }
+        self.open.remove(&(number, Part::List));
+        self.retire(number);
+    }
+
+    /// The tracks that are published here, all of which the list of this number hears of from now on.
+    pub(crate) fn listen(&mut self, broadcast: &Broadcast, number: u32) -> Vec<TracksAnswer> {
+        self.listening.insert(broadcast.clone(), (number, Vec::new()));
+        let mut all = Vec::new();
+        if let Some(listed) = self.listed.get(broadcast) {
+            for (key, info) in listed.iter() {
+                all.push(TracksAnswer::Add { name: key.1.clone(), info: *info });
+            }
+        }
+        all
+    }
+
+    pub(crate) fn unlisten(&mut self, broadcast: &Broadcast, number: u32) {
+        if self.listening.get(broadcast).is_some_and(|it| it.0 == number) {
+            self.listening.remove(broadcast);
+            self.changed.remove(&number);
+        }
+    }
+
+    pub(crate) fn changes(&mut self, broadcast: &Broadcast, number: u32) -> Vec<TracksAnswer> {
+        match self.listening.get_mut(broadcast) {
+            Some(it) if it.0 == number => std::mem::take(&mut it.1),
+            _ => Vec::new(),
+        }
+    }
+
+    fn change(&mut self, broadcast: &Broadcast, change: TracksAnswer) {
+        if let Some((number, changes)) = self.listening.get_mut(broadcast) {
+            changes.push(change);
+            self.changed.insert(*number);
+        }
+    }
+
+    /// A track is published here from now on, for all who list its broadcast.
+    pub(crate) fn enlist(&mut self, number: u32, info: Listed) {
+        let Some((broadcast, name, _)) = self.title(number) else { return };
+        let mut listed = self.listed.remove(&broadcast).unwrap_or(BTreeMap::new());
+        listed.insert((info.kind(), name.clone()), info);
+        self.listed.insert(broadcast.clone(), listed);
+        self.change(&broadcast, TracksAnswer::Add { name, info });
+    }
+
+    /// It isn't any more, since it is over, or since its publisher gave it up.
+    pub(crate) fn delist(&mut self, number: u32, kind: TrackKind, is_finished: bool) {
+        let Some((broadcast, name, _)) = self.title(number) else { return };
+        let Some(mut listed) = self.listed.remove(&broadcast) else { return };
+        let was_there = listed.remove(&(kind, name.clone())).is_some();
+        if !listed.is_empty() {
+            self.listed.insert(broadcast.clone(), listed);
+        }
+        if was_there {
+            self.change(&broadcast, if is_finished { TracksAnswer::Finish { kind, name } } else { TracksAnswer::Remove { kind, name } });
+        }
+    }
+
+    // ---- Tickets
+
+    /// Has [`Origin::stir`] name this track for a ticket.
+    pub(crate) fn awaits(&mut self, ticket: u64, number: u32) {
+        self.waits.insert(ticket, Whom::Track(number));
+    }
+
+    pub(crate) fn unawaits(&mut self, ticket: u64) {
+        self.waits.remove(&ticket);
+    }
+
+    /// A ticket that says when there may be another way for this broadcast than the routes have now, for this peer if there is one.
+    pub(crate) fn wait(&mut self, broadcast: BroadcastId, asker: Option<PeerId>, whom: Whom) -> Ticket {
+        let ticket = self.routes.watch(broadcast, asker);
+        self.waits.insert(ticket.id(), whom);
+        ticket
+    }
+
+    pub(crate) fn stay(&mut self, ticket: Option<Ticket>) {
+        if let Some(ticket) = ticket {
+            self.waits.remove(&ticket.id());
+            self.routes.cancel(ticket);
+        }
+    }
+
+    /// Where the routes have all of those get a broadcast from, `None` being this node itself: never from a peer that gets it from
+    /// here, unless others do for whom there is no other way. Also has the peer that [`Origin::wait`] is to be asked for, and the
+    /// one that gets nothing then, with what the routes have for it.
+    pub(crate) fn way(&mut self, broadcast: BroadcastId, wanting: &[Option<PeerId>]) -> (Answer, Option<PeerId>, Option<(PeerId, Answer)>) {
+        let answer = self.routes.answer(broadcast, None);
+        let Answer::Upstream(peer, _) = answer else { return (answer, None, None) };
+        if !wanting.iter().any(|it| *it == Some(peer)) {
+            return (answer, None, None);
+        }
+        let other = self.routes.answer(broadcast, Some(peer));
+        if matches!(other, Answer::Upstream(_, _)) || wanting.iter().all(|it| *it == Some(peer)) {
+            return (other, Some(peer), None);
+        }
+        (answer, None, Some((peer, other)))
     }
 
     // ---- Requests
 
     pub(crate) fn conn_of(&self, peer: PeerId) -> Option<u64> {
-        Some(self.conns.get(&peer.0).copied()?.0)
+        Some(self.conns.get(&peer.0)?.0)
     }
 
     /// The track that a peer's request is about.
@@ -259,19 +465,37 @@ impl Origin {
             None => self.latest(&wanted.path, Some(peer)).ok_or(Refusal::Unroutable)?,
         };
         let broadcast = (wanted.path.clone(), identity);
-        let is_meta = wanted.is_meta && self.is_direct(&broadcast, peer);
-        Ok(self.numbered((broadcast, wanted.track.clone(), is_meta)))
+        let is_direct = wanted.is_meta && self.is_direct(&broadcast, peer, Kind::Sizes);
+        let kind = if is_direct { Kind::Sizes } else { Kind::Groups };
+        Ok(self.numbered((broadcast, wanted.track.clone(), kind)))
     }
 
-    /// Whether what `peer` asks for comes from a session that can bring only the headers of frames.
-    fn is_direct(&mut self, broadcast: &Broadcast, peer: PeerId) -> bool {
+    /// The list that a peer's request is about.
+    pub(crate) fn find_list(&mut self, peer: Option<PeerId>, path: Path, identity: Option<Identity>) -> Result<u32, Refusal> {
+        let Some(peer) = peer else { return Err(Refusal::Unroutable) };
+        if !self.routes.allows(peer, Access::Subscribe, &path) {
+            return Err(Refusal::Unauthorized);
+        }
+        let identity = match identity {
+            Some(identity) => identity,
+            None => self.latest(&path, Some(peer)).ok_or(Refusal::Unroutable)?,
+        };
+        Ok(self.numbered(((path, identity), String::new(), Kind::Lists)))
+    }
+
+    /// Whether what `peer` asks for comes from a session that can bring this kind.
+    fn is_direct(&mut self, broadcast: &Broadcast, peer: PeerId, kind: Kind) -> bool {
         let Some(name) = self.routes.open(broadcast.0.clone(), broadcast.1.clone()) else { return false };
         let answer = self.routes.answer(name.id(), Some(peer));
         self.routes.release(name);
         match answer {
-            Answer::Upstream(peer, _) => self.conns.get(&peer.0).is_some_and(|it| it.1),
+            Answer::Upstream(peer, _) => self.can_bring(peer, kind),
             _ => false,
         }
+    }
+
+    pub(crate) fn can_bring(&self, peer: PeerId, kind: Kind) -> bool {
+        self.conns.get(&peer.0).is_some_and(|it| it.1.contains(&kind))
     }
 
     /// The stream of a broadcast for whoever named none: the one that the routes prefer, or else one that has no way now but may
@@ -291,10 +515,23 @@ impl Origin {
 
     /// Leave for a peer to have what is of this broadcast.
     pub(crate) fn admit(&mut self, peer: PeerId, number: u32, names: &Names) -> Result<Permit, Refusal> {
+        self.permit(peer, Whom::Track(number), names)
+    }
+
+    pub(crate) fn permit(&mut self, peer: PeerId, whom: Whom, names: &Names) -> Result<Permit, Refusal> {
+        self.permit_of(peer, whom, names.broadcast.id())
+    }
+
+    pub(crate) fn permit_of(&mut self, peer: PeerId, whom: Whom, broadcast: BroadcastId) -> Result<Permit, Refusal> {
         let scope = self.routes.scope_of(peer, Access::Subscribe).ok_or(Refusal::Unauthorized)?;
-        let permit = self.routes.permit(scope, names.broadcast.id()).ok_or(Refusal::Unauthorized)?;
-        self.given.insert(permit.id(), number);
+        let permit = self.routes.permit(scope, broadcast).ok_or(Refusal::Unauthorized)?;
+        self.given.insert(permit.id(), whom);
         Ok(permit)
+    }
+
+    /// Whoever has this permit gives it back.
+    pub(crate) fn dismissed(&mut self, permit: u64) {
+        self.given.remove(&permit);
     }
 
     pub(crate) fn dismiss(&mut self, permit: Permit) {

@@ -11,3 +11,10 @@ publish = false
 [lib]
 name = "moq_host"
 doctest = false
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+# A test deflates tens of megabytes.
+[profile.dev.package."*"]
+opt-level = 3

@@ -1,0 +1,1227 @@
+//! One datagram track: what it keeps of it for those that read slowly, who brings it, and everyone who reads it.
+//!
+//! It has the number of the other track of its name. Its lock comes after that one's, and no frame of a group takes it. A session
+//! of moq-lite-05 or -06 has both on one subscription, so there it [rides](Cast::rides) on the other one's.
+
+use std::collections::VecDeque;
+use std::slot::{self as room, Slot};
+use std::time::Duration;
+
+use kio::clock::Instant;
+use kixel_route::NodeName;
+use live_datagrams::{Datagram, LiveDatagrams, MAX_DATAGRAM_BYTES, Next, Reader};
+use live_track::track::Compression;
+use moq_wire_lite::gate::{Pass, TrackReply};
+use moq_wire_lite::session::{DatagramsInfo, Listed, Refusal, TrackInfo, TrackKind, Wanted};
+use route_node::{Answer, PeerId, Permit, Ticket};
+use slab_store::store::StreamSlab;
+use waiters::{Owed, Seat};
+
+use crate::errand::Casting;
+use crate::origin::{Kind, Names, Origin, Part, Whom, refusal};
+use crate::request::Request;
+use crate::session::{Aside, Session, Use};
+use crate::track::{Served, Wake, Wrote, settle};
+
+/// The most datagrams that it keeps for those who read slowly.
+const KEPT: u32 = 256;
+/// As many datagrams of the largest size are at most three to one of these.
+const SLAB: u32 = 4096;
+const SLABS: u32 = 128;
+
+/// What a reader here gets.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Caught {
+    /// Its bytes are at the end of `out`.
+    Datagram { ts: u64 },
+    /// So many are gone, or were too old for it.
+    Lost { count: u64 },
+    /// It had all that there were.
+    Finished,
+    Failed,
+    /// It is told of the next change.
+    Pending,
+}
+
+/// What a datagram track is.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct CastInfo {
+    pub priority: i8,
+    /// How many ticks a second has, or 0 if its times only count.
+    pub timescale: u64,
+}
+
+/// How it is over for a reader.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Over {
+    Finished,
+    Refused(Refusal),
+}
+
+/// A request of a peer.
+struct Viewer {
+    conn: u64,
+    request: u64,
+    peer: PeerId,
+    permit: Permit,
+    /// A subscription to the other track of this name, which has these beside it, and which that one answers.
+    is_beside: bool,
+    is_described: bool,
+}
+
+enum Who {
+    Here,
+    Peer(Viewer),
+}
+
+struct Place {
+    who: Who,
+    priority: i8,
+    reader: Reader,
+    seat: Option<Seat>,
+    over: Option<Over>,
+}
+
+/// Someone who asked for the other track of this name, which there isn't, and is told what this one is instead.
+struct Asking {
+    conn: u64,
+    peer: PeerId,
+    reply: TrackReply,
+    /// Nothing that comes until it subscribes is lost.
+    reader: Reader,
+}
+
+/// Whoever was told what the track is, and subscribes next.
+#[derive(Drop)]
+struct Hold {
+    conn: u64,
+    stream: u64,
+    reader: Reader,
+}
+
+/// Where it comes from.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Source {
+    None,
+    /// A publisher here.
+    Here,
+    /// A publisher here is asked to make it.
+    Asked,
+    /// A subscription of its own, whose number there is once the session was asked.
+    Peer { conn: u64, sub: Option<u64>, priority: i8 },
+    /// The subscription of the other track of this name.
+    Track,
+}
+
+struct Parts {
+    wanted: Wanted,
+    names: Names,
+    slab: StreamSlab,
+    live: LiveDatagrams,
+    info: Option<DatagramsInfo>,
+    is_over: bool,
+    /// Whether its broadcast lists it.
+    is_listed: bool,
+    /// The session whose subscription just ended, though the track didn't.
+    lost: Option<u64>,
+    places: Vec<Option<Place>>,
+    free: Vec<usize>,
+    asking: Vec<Asking>,
+    holds: Vec<Hold>,
+    source: Source,
+    /// Says when there is another way.
+    ticket: Option<Ticket>,
+    errands: VecDeque<(u64, Casting)>,
+    requests: VecDeque<Request>,
+    /// Whether it may have to come from elsewhere, or not at all.
+    is_due: bool,
+    /// Whether anything changed that the other track of this name has to know.
+    is_unpaired: bool,
+    woken: Vec<Owed>,
+    /// Those that have to look again though no datagram came.
+    polled: Vec<usize>,
+}
+
+/// It has to be closed, or what it holds leaks.
+#[derive(Drop)]
+pub struct Cast {
+    number: u32,
+    parts: Slot<Parts>,
+    is_open: bool,
+    ghost full: { is_open ≡ true → specs.IsFull parts },
+}
+
+/// What a legacy version is told of it, which knows one kind of track only.
+fn track_info(info: DatagramsInfo) -> TrackInfo {
+    TrackInfo {
+        priority: info.priority,
+        max_age: None,
+        timescale: info.timescale,
+        refresh_ratio: None,
+        refresh_interval: None,
+        compression: Compression::None,
+    }
+}
+
+fn vacate(place: Option<Place>, origin: &mut Origin) {
+    let Some(Place { who, priority: _, reader: _, seat: _, over: _ }) = place else { return };
+    match who {
+        Who::Here => {}
+        Who::Peer(viewer) => viewer.end(origin),
+    }
+}
+
+impl Parts {
+    fn new(origin: &mut Origin, number: u32) -> Option<Parts> {
+        let title = origin.title(number)?;
+        let names = origin.names_of(Part::Cast, number, &title)?;
+        let ((path, identity), track, _) = title;
+        let mut slab = StreamSlab::new(SLAB, SLABS);
+        let Some(live) = LiveDatagrams::new(None, KEPT, &mut slab) else {
+            origin.forget_of(Part::Cast, number, names);
+            return None;
+        };
+        Some(Parts {
+            wanted: Wanted { path, identity: Some(identity), node: None, track, is_meta: false },
+            names,
+            slab,
+            live,
+            info: None,
+            is_over: false,
+            is_listed: false,
+            lost: None,
+            places: Vec::new(),
+            free: Vec::new(),
+            asking: Vec::new(),
+            holds: Vec::new(),
+            source: Source::None,
+            ticket: None,
+            errands: VecDeque::new(),
+            requests: VecDeque::new(),
+            is_due: false,
+            is_unpaired: false,
+            woken: Vec::new(),
+            polled: Vec::new(),
+        })
+    }
+
+    fn close(self, number: u32, origin: &mut Origin) -> bool {
+        let Parts {
+            wanted: _,
+            names,
+            mut slab,
+            mut live,
+            info: _,
+            is_over,
+            is_listed,
+            lost: _,
+            places,
+            free: _,
+            asking,
+            holds: _,
+            source: _,
+            ticket,
+            errands: _,
+            requests: _,
+            is_due: _,
+            is_unpaired: _,
+            mut woken,
+            polled: _,
+        } = self;
+        origin.stay(ticket);
+        if is_listed {
+            origin.delist(number, TrackKind::Datagrams, is_over);
+        }
+        let mut places = places;
+        'places: while let Some(place) = places.pop() {
+            vacate(place, origin);
+        }
+        places.destroy_empty();
+        let mut asking = asking;
+        'asking: while let Some(it) = asking.pop() {
+            it.end(origin);
+        }
+        asking.destroy_empty();
+        live.close(&mut slab, &mut woken);
+        settle(woken);
+        origin.forget_of(Part::Cast, number, names);
+        slab.in_use() == 0
+    }
+
+    // ---- Its readers
+
+    fn add(&mut self, who: Who, priority: i8, reader: Reader, origin: &mut Origin) -> usize {
+        self.is_due = true;
+        let place = Some(Place { who, priority, reader, seat: None, over: None });
+        let at = self.free.pop().unwrap_or(self.places.len());
+        match self.places.get_mut(at) {
+            Some(slot) => {
+                // A free place has nobody.
+                vacate(std::mem::replace(slot, place), origin);
+            }
+            None => self.places.push(place),
+        }
+        self.polled.push(at);
+        at
+    }
+
+    fn remove(&mut self, at: usize, origin: &mut Origin) -> Option<(u64, u64)> {
+        let Place { who, priority: _, reader: _, seat, over: _ } = self.places.get_mut(at)?.take()?;
+        self.free.push(at);
+        self.is_due = true;
+        if let Some(seat) = seat {
+            self.live.waiters().leave(seat);
+        }
+        match who {
+            Who::Here => None,
+            Who::Peer(viewer) => {
+                let request = (viewer.conn, viewer.request);
+                viewer.end(origin);
+                Some(request)
+            }
+        }
+    }
+
+    fn place(&mut self, at: usize) -> Option<&mut Place> {
+        self.places.get_mut(at)?.as_mut()
+    }
+
+    fn peer(&mut self, at: usize) -> Option<&mut Viewer> {
+        match &mut self.place(at)?.who {
+            Who::Here => None,
+            Who::Peer(viewer) => Some(viewer),
+        }
+    }
+
+    /// Has it be told of the next datagram, and of the end. False if something came since, and it has to look again.
+    fn park(&mut self, at: usize) -> bool {
+        let Some(Some(place)) = self.places.get_mut(at) else { return false };
+        let waiters = self.live.waiters();
+        let epoch = waiters.epoch();
+        let seat = match place.seat.take() {
+            Some(seat) => seat,
+            None => waiters.sit(),
+        };
+        let is_parked = waiters.park(&seat, epoch, at as u64);
+        place.seat = Some(seat);
+        is_parked
+    }
+
+    fn wake_all(&mut self) {
+        'places: for at in 0..self.places.len() {
+            self.polled.push(at);
+        }
+    }
+
+    /// How much it is wanted, by whom that is.
+    fn priority(&self) -> i8 {
+        let mut most = None;
+        'places: for place in self.places.iter() {
+            let Some(place) = place else { continue };
+            if place.over.is_some() {
+                continue;
+            }
+            if most.is_none_or(|most| most < place.priority) {
+                most = Some(place.priority);
+            }
+        }
+        most.unwrap_or(0)
+    }
+
+    fn has_places(&self) -> bool {
+        self.places.len() > self.free.len()
+    }
+
+    /// Whether anyone waits for more of it.
+    fn has_readers(&self) -> bool {
+        !self.asking.is_empty() || self.places.iter().any(|place| place.as_ref().is_some_and(|it| it.over.is_none()))
+    }
+
+    /// The same, but for those that only want what may come beside the other track of its name.
+    fn is_wanted(&self) -> bool {
+        !self.asking.is_empty()
+            || self.places.iter().any(|place| match place {
+                Some(Place { over: Some(_), .. }) => false,
+                Some(Place { who: Who::Peer(viewer), .. }) => !viewer.is_beside,
+                Some(_) => true,
+                None => false,
+            })
+    }
+
+    /// All of those that wait get nothing.
+    fn fail(&mut self, why: Refusal) {
+        self.unsource();
+        'places: for at in 0..self.places.len() {
+            if let Some(place) = self.place(at) {
+                if place.over.is_none() {
+                    place.over = Some(Over::Refused(why));
+                }
+            }
+        }
+        self.refuse(why);
+        self.wake_all();
+    }
+
+    // ---- Where it comes from
+
+    /// Nobody brings it any more.
+    fn unsource(&mut self) {
+        match std::mem::replace(&mut self.source, Source::None) {
+            Source::None | Source::Here => {}
+            Source::Asked => {
+                let count = self.requests.len();
+                self.requests.retain(|it| *it != Request::Make);
+                if self.requests.len() == count {
+                    self.requests.push_back(Request::Unmade);
+                }
+            }
+            Source::Peer { conn, sub: Some(sub), priority: _ } => self.errands.push_back((conn, Casting::Unsubscribe { sub })),
+            // The session has yet to be asked, and isn't.
+            Source::Peer { conn: _, sub: None, priority: _ } => self.errands.retain(|it| !matches!(it.1, Casting::Subscribe { .. })),
+            Source::Track => self.is_unpaired = true,
+        }
+    }
+
+    fn unwatch(&mut self, origin: &mut Origin) {
+        let ticket = self.ticket.take();
+        origin.stay(ticket);
+    }
+
+    /// Has it come from where the routes say, if anyone wants it.
+    fn seek(&mut self, number: u32, origin: &mut Origin) {
+        self.unwatch(origin);
+        let lost = self.lost.take();
+        if self.is_listed && (self.is_over || self.source != Source::Here) {
+            self.is_listed = false;
+            origin.delist(number, TrackKind::Datagrams, self.is_over);
+        }
+        if self.source == Source::Here {
+            return;
+        }
+        if self.is_over || (!self.has_readers() && self.holds.is_empty()) {
+            self.unsource();
+            return;
+        }
+        let (answer, asker) = self.way(origin);
+        match answer {
+            Answer::Upstream(peer, node) => {
+                let conn = origin.conn_of(peer);
+                match conn {
+                    // It had its reasons, and would have them again.
+                    Some(conn) if lost == Some(conn) => self.fail(Refusal::NotFound),
+                    Some(conn) if origin.can_bring(peer, Kind::Datagrams) => self.follow(conn, node),
+                    Some(_) if origin.can_bring(peer, Kind::Beside) => {
+                        if !self.has_readers() {
+                            // Whoever only asked what the track is has yet to say that it wants any of it.
+                            self.unsource();
+                        } else if self.source != Source::Track {
+                            self.unsource();
+                            self.source = Source::Track;
+                        }
+                        self.is_unpaired = true;
+                    }
+                    Some(_) => self.fail(Refusal::NotSupported),
+                    None => self.fail(refusal(answer)),
+                }
+            }
+            Answer::Waiting => self.unsource(),
+            Answer::Local(_) => {
+                if !self.is_wanted() {
+                    // A publisher that makes this one too does so by itself.
+                    self.unsource();
+                } else if self.source != Source::Asked {
+                    self.unsource();
+                    self.source = Source::Asked;
+                    self.requests.push_back(Request::Make);
+                }
+            }
+            Answer::Unroutable(_) => {
+                self.unsource();
+                self.strand(refusal(answer), None);
+            }
+            // It says so itself, after all that came before.
+            Answer::Ended if matches!(self.source, Source::Peer { .. } | Source::Track) => {}
+            _ => self.fail(refusal(answer)),
+        }
+        let ticket = origin.wait(self.names.broadcast.id(), asker, Whom::Cast(number));
+        origin.stay(self.ticket.replace(ticket));
+    }
+
+    /// There is no way any more, for all or for this peer. One that had some of it hears of that from the routes, and finds another by
+    /// itself, unless it is refused before. Everyone else gets nothing.
+    fn strand(&mut self, why: Refusal, peer: Option<PeerId>) {
+        'places: for at in 0..self.places.len() {
+            let Some(place) = self.place(at) else { continue };
+            let (is_meant, is_served) = match &place.who {
+                Who::Here => (peer.is_none(), false),
+                Who::Peer(viewer) => (peer.is_none_or(|peer| viewer.peer == peer), viewer.is_described),
+            };
+            if is_meant && !is_served && place.over.is_none() {
+                place.over = Some(Over::Refused(why));
+                self.polled.push(at);
+            }
+        }
+        if peer.is_none() {
+            self.refuse(why);
+        }
+    }
+
+    /// Whoever asks what it is gets nothing.
+    fn refuse(&mut self, why: Refusal) {
+        'asking: for it in self.asking.iter() {
+            self.errands.push_back((it.conn, Casting::Refuse { stream: it.reply.stream(), why }));
+        }
+    }
+
+    /// The way that the routes have for whoever waits, and the peer that this is for if it isn't for all.
+    fn way(&mut self, origin: &mut Origin) -> (Answer, Option<PeerId>) {
+        let mut wanting = Vec::new();
+        'places: for place in self.places.iter() {
+            let Some(place) = place else { continue };
+            if place.over.is_none() {
+                wanting.push(match &place.who {
+                    Who::Here => None,
+                    Who::Peer(viewer) => Some(viewer.peer),
+                });
+            }
+        }
+        'asking: for it in self.asking.iter() {
+            wanting.push(Some(it.peer));
+        }
+        let (answer, asker, stranded) = origin.way(self.names.broadcast.id(), &wanting);
+        if let Some((peer, other)) = stranded {
+            self.strand(refusal(other), Some(peer));
+        }
+        (answer, asker)
+    }
+
+    fn follow(&mut self, conn: u64, node: Option<NodeName>) {
+        let priority = self.priority();
+        if let Source::Peer { conn: of, sub, priority: before } = self.source {
+            if of == conn {
+                if before != priority {
+                    self.source = Source::Peer { conn, sub, priority };
+                    if let Some(sub) = sub {
+                        self.errands.push_back((conn, Casting::Prioritize { sub, priority }));
+                    }
+                }
+                return;
+            }
+        }
+        self.unsource();
+        self.source = Source::Peer { conn, sub: None, priority };
+        self.errands.push_back((conn, Casting::Subscribe { node }));
+    }
+
+    // ---- What comes
+
+    fn described(&mut self, info: DatagramsInfo) {
+        if self.info.is_some() {
+            return;
+        }
+        self.info = Some(info);
+        self.answer();
+        self.wake_all();
+    }
+
+    /// Has those told who asked what the track is.
+    fn answer(&mut self) {
+        'asking: for it in self.asking.iter() {
+            self.errands.push_back((it.conn, Casting::Describe));
+        }
+    }
+
+    /// Whether it was kept.
+    fn put(&mut self, ts: u64, payload: &[u8], now: Instant) -> Wrote {
+        if payload.len() > MAX_DATAGRAM_BYTES as usize {
+            return Wrote::Cut;
+        }
+        let piece = if payload.is_empty() { None } else { self.slab.append_whole(payload) };
+        if piece.is_none() && !payload.is_empty() {
+            return Wrote::Cut;
+        }
+        match self.live.publish(Datagram { ts, payload: piece, ext: None }, now, &mut self.slab, &mut self.woken) {
+            Ok(_) => Wrote::Kept,
+            Err(_) => Wrote::Unwanted,
+        }
+    }
+
+    fn finish(&mut self) {
+        if std::mem::replace(&mut self.is_over, true) {
+            return;
+        }
+        self.live.finish(&mut self.woken);
+        self.is_due = true;
+        self.wake_all();
+    }
+
+    // ---- What a session says
+
+    fn admit(&self, number: u32, session: &Session, origin: &mut Origin) -> Result<(PeerId, Permit), Refusal> {
+        let peer = session.peer.ok_or(Refusal::Unroutable)?;
+        Ok((peer, origin.permit(peer, Whom::Cast(number), &self.names)?))
+    }
+
+    fn view(&mut self, number: u32, session: &mut Session, request: u64, priority: i8, is_beside: bool, origin: &mut Origin) {
+        if is_beside && !session.requests.contains_key(&request) {
+            // It was over before this heard of it, and nothing else says so.
+            return;
+        }
+        let (peer, permit) = match self.admit(number, session, origin) {
+            Ok(it) => it,
+            Err(why) => {
+                if !is_beside {
+                    session.wire.refuse(request, why);
+                }
+                return;
+            }
+        };
+        let conn = session.conn;
+        let mut held = None;
+        'holds: for at in 0..self.holds.len() {
+            if self.holds[at].conn == conn {
+                held = Some(self.holds.remove(at).reader);
+                break;
+            }
+        }
+        let reader = held.unwrap_or(self.live.reader(None));
+        let viewer = Viewer { conn, request, peer, permit, is_beside, is_described: false };
+        let at = self.add(Who::Peer(viewer), priority, reader, origin);
+        session.views.insert(request, (number, Some(at)));
+    }
+
+    fn hear(&mut self, number: u32, session: &mut Session, aside: Aside, origin: &mut Origin, now: Instant) {
+        let conn = session.conn;
+        match aside {
+            Aside::View { request, priority, is_beside } => self.view(number, session, request, priority, is_beside, origin),
+            Aside::Alone { request, priority } => match session.views.get(&request).copied() {
+                Some((_, Some(at))) => {
+                    if let Some(viewer) = self.peer(at) {
+                        viewer.is_beside = false;
+                    }
+                    self.is_due = true;
+                    self.polled.push(at);
+                }
+                _ => self.view(number, session, request, priority, false, origin),
+            },
+            Aside::Ask { stream } => match self.admit(number, session, origin) {
+                Ok((peer, permit)) => {
+                    session.views.insert(stream, (number, None));
+                    let reader = self.live.reader(None);
+                    self.asking.push(Asking { conn, peer, reply: TrackReply::new(stream, permit), reader });
+                    self.is_due = true;
+                    if self.info.is_some() {
+                        self.answer();
+                    }
+                }
+                Err(why) => session.wire.refuse(stream, why),
+            },
+            Aside::Hold { stream } => {
+                let reader = self.live.reader(None);
+                self.hold(number, session, stream, reader);
+            }
+            Aside::Prioritize { request, priority } => {
+                let Some((_, Some(at))) = session.views.get(&request).copied() else { return };
+                if let Some(place) = self.place(at) {
+                    place.priority = priority;
+                    self.is_due = true;
+                }
+            }
+            Aside::Gone { request } => self.gone(session, request, origin),
+            Aside::Info { sub, info } => {
+                if self.is_source(conn, sub) {
+                    self.described(info);
+                }
+            }
+            Aside::Ended { sub } => {
+                session.uses.remove(&sub);
+                if self.is_source(conn, sub) {
+                    self.source = Source::None;
+                    self.finish();
+                }
+            }
+            Aside::Lost { sub, is_unrouted } => {
+                session.uses.remove(&sub);
+                if let (true, Some(peer)) = (is_unrouted, session.peer) {
+                    // Its route may be yet to say so.
+                    origin.routes.refused(peer, self.names.broadcast.id());
+                }
+                if self.is_source(conn, sub) {
+                    // There may be another way.
+                    self.source = Source::None;
+                    self.lost = if is_unrouted { None } else { Some(conn) };
+                    self.is_due = true;
+                }
+            }
+        }
+    }
+
+    fn hold(&mut self, number: u32, session: &mut Session, stream: u64, reader: Reader) {
+        if session.wire.is_track_open(stream) {
+            session.views.insert(stream, (number, None));
+            self.holds.push(Hold { conn: session.conn, stream, reader });
+            self.is_due = true;
+        }
+    }
+
+    fn is_source(&self, conn: u64, sub: u64) -> bool {
+        matches!(self.source, Source::Peer { conn: of, sub: Some(at), priority: _ } if of == conn && at == sub)
+    }
+
+    /// The peer wants no more of a request.
+    fn gone(&mut self, session: &mut Session, request: u64, origin: &mut Origin) {
+        let Some((_, at)) = session.views.remove(&request) else { return };
+        self.is_due = true;
+        if let Some(at) = at {
+            self.remove(at, origin);
+            return;
+        }
+        let conn = session.conn;
+        self.holds.retain(|it| it.conn != conn || it.stream != request);
+        if let Some(it) = self.unasked(conn, request) {
+            it.end(origin);
+        }
+    }
+
+    fn unasked(&mut self, conn: u64, stream: u64) -> Option<Asking> {
+        'asking: for at in 0..self.asking.len() {
+            if self.asking[at].conn == conn && self.asking[at].reply.stream() == stream {
+                return Some(self.asking.remove(at));
+            }
+        }
+        None
+    }
+
+    // ---- What it wants of a session
+
+    fn errand(&mut self, number: u32, session: &mut Session, errand: Casting, origin: &mut Origin) {
+        let conn = session.conn;
+        match errand {
+            Casting::Subscribe { node } => {
+                let Source::Peer { conn: of, sub: None, priority } = self.source else { return };
+                if of != conn {
+                    return;
+                }
+                let wanted = Wanted { node, ..self.wanted.clone() };
+                match session.wire.datagrams(&wanted, priority) {
+                    Some(sub) => {
+                        session.uses.insert(sub, Use { number, fetch: None, probe: None, is_cast: true });
+                        self.source = Source::Peer { conn, sub: Some(sub), priority };
+                    }
+                    None => {
+                        self.source = Source::None;
+                        self.fail(Refusal::NotSupported);
+                    }
+                }
+            }
+            Casting::Prioritize { sub, priority } => session.wire.prioritize(sub, priority),
+            Casting::Unsubscribe { sub } => {
+                session.uses.remove(&sub);
+                session.wire.unsubscribe(sub);
+            }
+            Casting::Describe => {
+                let Some(info) = self.info else { return };
+                let mut at = 0;
+                'asking: for _ in 0..self.asking.len() {
+                    if at >= self.asking.len() {
+                        break;
+                    }
+                    if self.asking[at].conn != conn {
+                        at += 1;
+                        continue;
+                    }
+                    let Asking { conn: _, peer: _, reply, reader } = self.asking.remove(at);
+                    let (stream, permit) = reply.into_parts();
+                    session.views.remove(&stream);
+                    if session.wire.describe(stream, &track_info(info), &origin.routes, &permit) {
+                        self.hold(number, session, stream, reader);
+                    }
+                    origin.dismiss(permit);
+                }
+            }
+            Casting::Refuse { stream, why } => {
+                // It may be gone since.
+                if let Some(it) = self.unasked(conn, stream) {
+                    it.end(origin);
+                    session.views.remove(&stream);
+                    session.wire.refuse(stream, why);
+                    self.is_due = true;
+                }
+            }
+        }
+    }
+
+    /// The session is over, so whatever it was to bring or to get is.
+    fn leave(&mut self, number: u32, session: &mut Session, origin: &mut Origin) {
+        let mut requests = Vec::new();
+        for (request, it) in session.views.iter() {
+            if it.0 == number {
+                requests.push(*request);
+            }
+        }
+        'requests: for request in requests {
+            self.gone(session, request, origin);
+        }
+        self.left(session.conn);
+    }
+
+    /// Does without what it wanted of a session that is over.
+    fn left(&mut self, conn: u64) {
+        self.is_due = true;
+        self.errands.retain(|it| it.0 != conn);
+        if matches!(self.source, Source::Peer { conn: of, .. } if of == conn) {
+            self.source = Source::None;
+        }
+    }
+
+    // ---- What it sends
+
+    /// Takes a step for a peer.
+    fn serve(&mut self, number: u32, at: usize, session: &mut Session, origin: &Origin, now: Instant) -> Served {
+        let info = self.info;
+        let Some(Some(place)) = self.places.get_mut(at) else { return Served::Gone };
+        let Who::Peer(viewer) = &mut place.who else { return Served::Gone };
+        if viewer.conn != session.conn {
+            return Served::Gone;
+        }
+        if place.over.is_some() {
+            return Served::Over;
+        }
+        let Some(pass) = Pass::check(&origin.routes, &viewer.permit) else {
+            place.over = Some(Over::Refused(Refusal::Unauthorized));
+            return Served::Over;
+        };
+        let Some(info) = info else {
+            if self.is_over {
+                place.over = Some(Over::Finished);
+                return Served::Over;
+            }
+            return if self.park(at) { Served::Pending } else { Served::Again };
+        };
+        if !std::mem::replace(&mut viewer.is_described, true) {
+            session.wire.describe_datagrams(viewer.request, &info, pass);
+            return Served::Again;
+        }
+        if !session.wire.may_datagram() {
+            // It loses the oldest in the meantime.
+            session.stuck.insert((number, at));
+            return Served::Pending;
+        }
+        match self.live.poll(&mut place.reader, now) {
+            Next::Got { seq: _, datagram } => {
+                let payload: &[u8] = match &datagram.payload {
+                    Some(piece) => self.slab.get(piece).unwrap_or(&[]),
+                    None => &[],
+                };
+                session.wire.datagram(viewer.request, datagram.ts, payload, pass);
+                Served::Again
+            }
+            Next::Lost(_) => Served::Again,
+            Next::End | Next::Closed => {
+                place.over = Some(Over::Finished);
+                Served::Over
+            }
+            Next::Pending => if self.park(at) { Served::Pending } else { Served::Again },
+        }
+    }
+
+    fn unserve(&mut self, at: usize, session: &mut Session, origin: &mut Origin) {
+        let Some(Some(Place { who: Who::Peer(viewer), over, .. })) = self.places.get(at) else { return };
+        if viewer.conn != session.conn {
+            return;
+        }
+        let request = viewer.request;
+        // The other track of this name goes on without these.
+        if !viewer.is_beside {
+            match over {
+                Some(Over::Refused(why)) => session.wire.refuse(request, *why),
+                _ => session.wire.finish_datagrams(request),
+            }
+        }
+        self.remove(at, origin);
+        session.views.remove(&request);
+    }
+
+    fn poll(&mut self, at: usize, now: Instant, out: &mut Vec<u8>) -> Caught {
+        let Some(Some(place)) = self.places.get_mut(at) else { return Caught::Failed };
+        if let Some(over) = place.over {
+            return if over == Over::Finished { Caught::Finished } else { Caught::Failed };
+        }
+        'steps: for _ in 0..2 {
+            let Some(Some(place)) = self.places.get_mut(at) else { return Caught::Failed };
+            match self.live.poll(&mut place.reader, now) {
+                Next::Got { seq: _, datagram } => {
+                    if let Some(bytes) = datagram.payload.as_ref().and_then(|piece| self.slab.get(piece)) {
+                        out.extend_from_slice(bytes);
+                    }
+                    return Caught::Datagram { ts: datagram.ts };
+                }
+                Next::Lost(count) => return Caught::Lost { count },
+                Next::End => return Caught::Finished,
+                Next::Closed => return Caught::Failed,
+                Next::Pending => {
+                    if self.park(at) {
+                        return Caught::Pending;
+                    }
+                }
+            }
+        }
+        Caught::Pending
+    }
+
+    // ---- The publisher
+
+    fn make(&mut self, info: DatagramsInfo) -> bool {
+        if self.source == Source::Here || self.is_over {
+            return false;
+        }
+        self.requests.clear();
+        // It was asked for, and that is done.
+        if self.source == Source::Asked {
+            self.source = Source::None;
+        }
+        self.unsource();
+        self.source = Source::Here;
+        self.is_due = true;
+        self.described(info);
+        true
+    }
+}
+
+impl Viewer {
+    fn end(self, origin: &mut Origin) {
+        let Viewer { conn: _, request: _, peer: _, permit, is_beside: _, is_described: _ } = self;
+        origin.dismiss(permit);
+    }
+}
+
+impl Asking {
+    fn end(self, origin: &mut Origin) {
+        let Asking { conn: _, peer: _, reply, reader: _ } = self;
+        let (_, permit) = reply.into_parts();
+        origin.dismiss(permit);
+    }
+}
+
+impl Cast {
+    /// The datagram track of this number, which `origin` gave. It keeps the last 256 datagrams.
+    pub fn new(origin: &mut Origin, number: u32) -> Option<Cast> {
+        let made = Parts::new(origin, number)?;
+        let [mut parts] = room::empty_array();
+        parts.put(made);
+        Some(Cast { number, parts, is_open: true })
+    }
+
+    /// Gives everything back, and says whether that was all.
+    pub fn close(&mut self, origin: &mut Origin) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        self.is_open = false;
+        self.parts.take().close(self.number, origin)
+    }
+
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    fn parts(&mut self) -> Option<&mut Parts> {
+        if self.is_open { Some(self.parts.get_mut()) } else { None }
+    }
+
+    /// Whether nobody reads it or wants anything of it, nor brings it.
+    pub fn is_idle(&self) -> bool {
+        if !self.is_open {
+            return true;
+        }
+        let parts = self.parts.get();
+        !parts.has_places()
+            && parts.asking.is_empty()
+            && parts.holds.is_empty()
+            && parts.source == Source::None
+            && !parts.is_unpaired
+            && parts.errands.is_empty()
+            && parts.requests.is_empty()
+    }
+
+    /// What it is, once that is known.
+    pub fn info(&self) -> Option<CastInfo> {
+        if !self.is_open {
+            return None;
+        }
+        let DatagramsInfo { priority, timescale } = self.parts.get().info?;
+        Some(CastInfo { priority, timescale })
+    }
+
+    /// The most that anyone wants it. `None` if nobody does.
+    pub fn demand(&self) -> Option<i8> {
+        if !self.is_open || !self.parts.get().has_readers() {
+            return None;
+        }
+        Some(self.parts.get().priority())
+    }
+
+    /// What the publisher here has to hear next: to make it, or that nobody waits for that any more.
+    pub fn request(&mut self) -> Option<Request> {
+        self.parts()?.requests.pop_front()
+    }
+
+    /// Whom to wake: all that were owed it since the last call.
+    pub fn woken(&mut self) -> Option<Wake> {
+        let parts = self.parts()?;
+        'woken: for _ in 0..usize::MAX {
+            let reader = match parts.woken.pop() {
+                Some(owed) => usize::try_from(owed.settle()).ok()?,
+                None => parts.polled.pop()?,
+            };
+            match parts.places.get(reader) {
+                Some(Some(Place { who: Who::Here, .. })) => return Some(Wake::Reader(reader)),
+                Some(Some(Place { who: Who::Peer(viewer), .. })) => return Some(Wake::Session { conn: viewer.conn, reader }),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    // ---- What it wants of others
+
+    /// Whether it needs [`Cast::carry`], after any other call.
+    pub fn step(&mut self) -> bool {
+        match self.parts() {
+            Some(parts) => parts.is_due,
+            None => false,
+        }
+    }
+
+    /// Does what needs the routes.
+    pub fn carry(&mut self, origin: &mut Origin) {
+        let number = self.number;
+        if let Some(parts) = self.parts() {
+            if std::mem::take(&mut parts.is_due) {
+                parts.seek(number, origin);
+            }
+        }
+    }
+
+    /// Whether the other track of its number has to know something, or lets go of it, for [`Track::pair`](crate::track::Track::pair).
+    /// That one has to be made for it if it isn't there and this is true.
+    pub fn is_unpaired(&self) -> bool {
+        self.is_open && self.parts.get().is_unpaired
+    }
+
+    /// How much the subscription of the other track of its number is wanted for this one, if it is.
+    pub(crate) fn rides(&self) -> Option<i8> {
+        if !self.is_open || self.parts.get().source != Source::Track {
+            return None;
+        }
+        Some(self.parts.get().priority())
+    }
+
+    /// What the other track of its number has to say of the subscription that brings both.
+    pub(crate) fn paired(&mut self, info: Option<DatagramsInfo>, has_ended: bool, has_failed: bool) {
+        let Some(parts) = self.parts() else { return };
+        parts.is_unpaired = false;
+        if parts.source != Source::Track {
+            return;
+        }
+        if let Some(info) = info {
+            parts.described(info);
+        }
+        if has_ended {
+            parts.finish();
+        } else if has_failed {
+            parts.fail(Refusal::NotFound);
+        }
+    }
+
+    /// The session that it wants something of, for [`Cast::run`], or [`Cast::left`] if there is no such session any more.
+    pub fn errand(&self) -> Option<u64> {
+        if !self.is_open {
+            return None;
+        }
+        Some(self.parts.get().errands.front()?.0)
+    }
+
+    pub fn run(&mut self, session: &mut Session, origin: &mut Origin) {
+        let number = self.number;
+        let Some(parts) = self.parts() else { return };
+        'errands: for _ in 0..parts.errands.len() {
+            let Some((conn, errand)) = parts.errands.pop_front() else { break };
+            if conn == session.conn {
+                parts.errand(number, session, errand, origin);
+            } else {
+                parts.errands.push_back((conn, errand));
+            }
+        }
+    }
+
+    pub fn left(&mut self, conn: u64) {
+        if let Some(parts) = self.parts() {
+            parts.left(conn);
+        }
+    }
+
+    /// The routes have another way for this ticket.
+    pub fn routed(&mut self, ticket: u64) {
+        if let Some(parts) = self.parts() {
+            if parts.ticket.as_ref().is_some_and(|it| it.id() == ticket) {
+                parts.is_due = true;
+            }
+        }
+    }
+
+    /// Has every peer that reads it be looked at again.
+    pub fn vet(&mut self) {
+        if let Some(parts) = self.parts() {
+            parts.wake_all();
+        }
+    }
+
+    // ---- The publisher
+
+    /// Someone here publishes it. Its times count `timescale` ticks a second, or nothing with 0. The broadcast lists it until it is
+    /// over.
+    pub fn publish(&mut self, origin: &mut Origin, priority: i8, timescale: u64) -> bool {
+        self.make(origin, priority, timescale, true)
+    }
+
+    /// The same, for one that is there only since someone [asked](Request::Make) for it, and which the broadcast never lists.
+    pub fn accept(&mut self, origin: &mut Origin, priority: i8, timescale: u64) -> bool {
+        self.make(origin, priority, timescale, false)
+    }
+
+    fn make(&mut self, origin: &mut Origin, priority: i8, timescale: u64, is_listed: bool) -> bool {
+        let number = self.number;
+        let Some(parts) = self.parts() else { return false };
+        let info = DatagramsInfo { priority, timescale };
+        if !parts.make(info) {
+            return false;
+        }
+        if is_listed {
+            parts.is_listed = true;
+            origin.enlist(number, Listed::Datagrams(info));
+        }
+        parts.is_due = false;
+        parts.seek(number, origin);
+        true
+    }
+
+    /// The publisher here doesn't make the track that it was [asked](Request::Make) for.
+    pub fn refuse(&mut self) {
+        let Some(parts) = self.parts() else { return };
+        if parts.source == Source::Asked {
+            parts.requests.clear();
+            parts.source = Source::None;
+            parts.fail(Refusal::NotFound);
+        }
+    }
+
+    /// Whoever publishes the track gives it up, though it isn't over.
+    pub fn quit(&mut self) {
+        let Some(parts) = self.parts() else { return };
+        if parts.source == Source::Here {
+            parts.source = Source::None;
+            parts.is_due = true;
+            if !parts.is_over {
+                parts.fail(Refusal::NotFound);
+            }
+        }
+    }
+
+    /// Sends one. [`Wrote::Cut`] if it is longer than a datagram may be.
+    pub fn send(&mut self, ts: u64, bytes: &[u8], now: u64) -> Wrote {
+        let Some(parts) = self.parts() else { return Wrote::Unwanted };
+        if parts.source != Source::Here {
+            return Wrote::Unwanted;
+        }
+        parts.put(ts, bytes, Instant::from_nanos(now))
+    }
+
+    /// The publisher here has sent all.
+    pub fn finish(&mut self) {
+        if let Some(parts) = self.parts() {
+            if parts.source == Source::Here {
+                parts.finish();
+            }
+        }
+    }
+
+    // ---- Readers here
+
+    /// One more reader, which gets what comes after this. Datagrams that lay here for longer than `max_delay` nanoseconds are lost.
+    pub fn subscribe(&mut self, origin: &mut Origin, priority: i8, max_delay: Option<u64>) -> Option<usize> {
+        let parts = self.parts()?;
+        let reader = parts.live.reader(max_delay.map(Duration::from_nanos));
+        Some(parts.add(Who::Here, priority, reader, origin))
+    }
+
+    pub fn retune(&mut self, reader: usize, priority: i8, max_delay: Option<u64>) {
+        let Some(parts) = self.parts() else { return };
+        let Some(Place { who: Who::Here, priority: before, reader, .. }) = parts.place(reader) else { return };
+        *before = priority;
+        reader.max_delay = max_delay.map(Duration::from_nanos);
+        parts.is_due = true;
+    }
+
+    /// A reader here wants no more.
+    pub fn leave_here(&mut self, origin: &mut Origin, reader: usize) {
+        let Some(parts) = self.parts() else { return };
+        if let Some(Some(Place { who: Who::Here, .. })) = parts.places.get(reader) {
+            parts.remove(reader, origin);
+        }
+    }
+
+    /// The next datagram of a reader, whose bytes go to the end of `out`. One that gets [`Caught::Pending`] is told of the next change
+    /// by [`Cast::woken`].
+    pub fn poll(&mut self, reader: usize, now: u64, out: &mut Vec<u8>) -> Caught {
+        match self.parts() {
+            Some(parts) => parts.poll(reader, Instant::from_nanos(now), out),
+            None => Caught::Failed,
+        }
+    }
+
+    // ---- Readers at a peer
+
+    /// Takes a step for a peer, after a [`Wake::Session`].
+    pub fn serve(&mut self, reader: usize, session: &mut Session, origin: &Origin, now: u64) -> Served {
+        let number = self.number;
+        match self.parts() {
+            Some(parts) => parts.serve(number, reader, session, origin, Instant::from_nanos(now)),
+            None => Served::Gone,
+        }
+    }
+
+    /// What [`Served::Over`] is for.
+    pub fn unserve(&mut self, reader: usize, session: &mut Session, origin: &mut Origin) {
+        if let Some(parts) = self.parts() {
+            parts.unserve(reader, session, origin);
+        }
+    }
+
+    // ---- What a session brings
+
+    pub(crate) fn hear(&mut self, session: &mut Session, aside: Aside, origin: &mut Origin, now: Instant) {
+        let number = self.number;
+        if let Some(parts) = self.parts() {
+            parts.hear(number, session, aside, origin, now);
+        }
+    }
+
+    /// A datagram came on a subscription of its own, or of the other track of its name.
+    pub(crate) fn came(&mut self, is_own: bool, ts: u64, payload: &[u8], now: Instant) {
+        let Some(parts) = self.parts() else { return };
+        match parts.source {
+            Source::Peer { .. } if is_own => {}
+            Source::Track if !is_own => {}
+            _ => return,
+        }
+        parts.put(ts, payload, now);
+    }
+
+    pub(crate) fn leave(&mut self, session: &mut Session, origin: &mut Origin) {
+        let number = self.number;
+        if let Some(parts) = self.parts() {
+            parts.leave(number, session, origin);
+        }
+    }
+}

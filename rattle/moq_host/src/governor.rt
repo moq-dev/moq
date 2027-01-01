@@ -1,0 +1,314 @@
+//! What the tracks of a node may cache together.
+//!
+//! Its lock is the last one that is taken, and no frame takes it: a track says what it uses only once that is another by a lot. What
+//! the tracks may hold never adds up to more than the budget, as one gets more only of what others gave back. One that nobody
+//! touches gives back too, so [`Governor::next`] says which tracks to [visit](crate::track::Track::govern).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::slot::{self as room, Slot};
+
+use group_cache::cache::{Rebalance, Totals};
+use group_cache::meter::{Meter, Ticket};
+
+/// So much of the budget, one part in as many, is left for tracks that begin before all are weighed again.
+const RESERVE: u64 = 16;
+/// All are weighed again once one part of the budget in so many was taken in.
+const PART: u64 = 8;
+
+/// What a track says of its cache. All but `used` only ever grows.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub(crate) struct Usage {
+    pub(crate) used: u64,
+    pub(crate) charged: u64,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) evictions: u64,
+}
+
+impl Usage {
+    pub(crate) const NONE: Usage = Usage { used: 0, charged: 0, hits: 0, misses: 0, evictions: 0 };
+
+    /// More than before if anyone used it since.
+    fn done(&self) -> u64 {
+        self.charged.saturating_add(self.hits).saturating_add(self.misses)
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Share {
+    /// What it may hold, and what it is to hold once there is room.
+    cap: u64,
+    target: u64,
+    /// What it said last.
+    usage: Usage,
+    /// What it had done when all were weighed last, and how much it uses, or half of what counted then if it did nothing since.
+    done: u64,
+    weight: u64,
+}
+
+struct Parts {
+    budget: u64,
+    /// What all may hold.
+    granted: u64,
+    shares: BTreeMap<u32, Share>,
+    /// Those that have to give back.
+    over: BTreeSet<u32>,
+    /// Those that may have more, of what is given back.
+    under: BTreeSet<u32>,
+    /// All that was ever said, also by those that are gone, and what is used now.
+    sum: Usage,
+    /// When all are weighed again.
+    next: u64,
+    meter: Meter,
+}
+
+/// It has to be closed, or those that wait for it do for ever.
+#[derive(Drop)]
+pub struct Governor {
+    parts: Slot<Parts>,
+    is_open: bool,
+    ghost full: { is_open ≡ true → specs.IsFull parts },
+}
+
+/// What one that may hold `cap` may hold from now on: `target` if that is less, and otherwise as much more as nobody has.
+fn grant(budget: u64, granted: u64, cap: u64, target: u64) -> u64
+    ensures shrinks { target ≤ cap → result ≡ target }
+    ensures grows { cap ≤ target → cap ≤ result }
+    ensures fits { granted ≤ budget → cap ≤ target → granted + result ≤ budget + cap }
+{
+    if target <= cap {
+        return target;
+    }
+    let free = budget.saturating_sub(granted);
+    let more = target - cap;
+    if more <= free { target } else { cap + free }
+}
+
+impl Parts {
+    /// The least that each one gets, whatever it uses.
+    fn least(&self) -> u64 {
+        match self.shares.len() as u64 {
+            0 => self.budget,
+            count => self.budget / count / 2,
+        }
+    }
+
+    fn free(&self) -> u64 {
+        self.budget.saturating_sub(self.granted)
+    }
+
+    /// Weighs all tracks by what they use, one that is idle by less each time. Nobody goes to one that is close to its part, unless
+    /// there is no room for others. If it could have more, it gets that once it says what it uses.
+    fn weigh(&mut self) {
+        self.next = self.sum.charged.saturating_add((self.budget / PART).max(1));
+        // With less than that for each one there may be no part at all, but nothing free is still no room.
+        let is_tight = self.free() < self.least().max(1);
+        let count = self.shares.len() as u64;
+        let mut all: u64 = 0;
+        'weights: for share in self.shares.values_mut() {
+            let done = share.usage.done();
+            share.weight = if done == share.done { (share.weight / 2).min(share.usage.used) } else { share.usage.used };
+            share.done = done;
+            all = all.saturating_add(share.weight);
+        }
+        let mut rest = Rebalance::new(self.budget - self.budget / RESERVE, all, count);
+        self.over.clear();
+        self.under.clear();
+        let (mut over, mut under) = (Vec::new(), Vec::new());
+        'shares: for (number, share) in self.shares.iter_mut() {
+            let target = rest.next(share.weight);
+            share.target = target;
+            if target < share.cap && (is_tight || share.cap - target > share.cap / PART) {
+                over.push(*number);
+            } else if target < share.cap {
+                share.target = share.cap;
+            } else if target - share.cap > share.cap / PART {
+                under.push(*number);
+            }
+        }
+        'over: for number in over {
+            self.over.insert(number);
+        }
+        'under: for number in under {
+            self.under.insert(number);
+        }
+    }
+
+    fn report(&mut self, number: u32, usage: Usage) {
+        let Some(share) = self.shares.get_mut(&number) else { return };
+        let before = std::mem::replace(&mut share.usage, usage);
+        let sum = self.sum;
+        self.sum = Usage {
+            used: sum.used.saturating_sub(before.used).saturating_add(usage.used),
+            charged: sum.charged.saturating_add(usage.charged.saturating_sub(before.charged)),
+            hits: sum.hits.saturating_add(usage.hits.saturating_sub(before.hits)),
+            misses: sum.misses.saturating_add(usage.misses.saturating_sub(before.misses)),
+            evictions: sum.evictions.saturating_add(usage.evictions.saturating_sub(before.evictions)),
+        };
+    }
+
+    /// What this one may hold from now on.
+    fn visit(&mut self, number: u32, usage: Usage) -> u64 {
+        if !self.shares.contains_key(&number) {
+            self.shares.insert(number, Share { cap: 0, target: 0, usage: Usage::NONE, done: 0, weight: 0 });
+            let least = self.least();
+            if self.free() < least && self.over.is_empty() {
+                self.weigh();
+            }
+            if let Some(share) = self.shares.get_mut(&number) {
+                share.target = share.target.max(least);
+            }
+        }
+        self.report(number, usage);
+        if self.sum.charged >= self.next && self.over.is_empty() {
+            self.weigh();
+        }
+        let (budget, granted) = (self.budget, self.granted);
+        let Some(share) = self.shares.get_mut(&number) else { return 0 };
+        if share.target < share.cap && share.weight < usage.used && usage.done() != share.done && granted <= budget {
+            // It wasn't as idle as it seemed.
+            share.target = share.cap;
+        }
+        let cap = grant(budget, granted, share.cap, share.target);
+        self.granted = granted.saturating_sub(share.cap).saturating_add(cap);
+        share.cap = cap;
+        let is_under = cap < share.target;
+        self.over.remove(&number);
+        if is_under {
+            self.under.insert(number);
+        } else {
+            self.under.remove(&number);
+        }
+        cap
+    }
+
+    fn next(&mut self) -> Option<u32> {
+        if let Some(number) = self.over.pop_first() {
+            return Some(number);
+        }
+        if self.free() > 0 { self.under.pop_first() } else { None }
+    }
+
+    fn leave(&mut self, number: u32) {
+        self.over.remove(&number);
+        self.under.remove(&number);
+        if let Some(share) = self.shares.remove(&number) {
+            self.granted = self.granted.saturating_sub(share.cap);
+            self.sum.used = self.sum.used.saturating_sub(share.usage.used);
+        }
+    }
+}
+
+impl Governor {
+    /// The tracks may cache `budget` bytes together. With 0, nothing is cached, and whoever reads what is live or fetches still can.
+    pub fn new(budget: u64) -> Governor {
+        let [mut parts] = room::empty_array();
+        parts.put(Parts {
+            budget,
+            granted: 0,
+            shares: BTreeMap::new(),
+            over: BTreeSet::new(),
+            under: BTreeSet::new(),
+            sum: Usage::NONE,
+            next: budget / PART,
+            meter: Meter::new(),
+        });
+        Governor { parts, is_open: true }
+    }
+
+    fn parts(&mut self) -> Option<&mut Parts> {
+        if self.is_open { Some(self.parts.get_mut()) } else { None }
+    }
+
+    /// No track may cache any more. Returns all that [wait](Governor::wait).
+    pub fn close(&mut self) -> Vec<u64> {
+        let mut waiters = Vec::new();
+        if !self.is_open {
+            return waiters;
+        }
+        self.is_open = false;
+        let Parts { budget: _, granted: _, shares: _, over: _, under: _, sum: _, next: _, meter } = self.parts.take();
+        let mut tickets = meter.close();
+        'tickets: while let Some(ticket) = tickets.pop() {
+            waiters.push(ticket.redeem());
+        }
+        tickets.destroy_empty();
+        waiters
+    }
+
+    /// Changes the budget. If that is less than before, what the tracks hold fits it once all of [`Governor::next`] are visited.
+    pub fn resize(&mut self, budget: u64) {
+        if let Some(parts) = self.parts() {
+            parts.budget = budget;
+            parts.weigh();
+        }
+    }
+
+    /// The next track to [visit](crate::track::Track::govern), or to [let go of](Governor::leave) if it is gone. Take each after every
+    /// call that has this.
+    pub fn next(&mut self) -> Option<u32> {
+        self.parts()?.next()
+    }
+
+    /// A track that is gone without [`Track::ungovern`](crate::track::Track::ungovern) holds nothing.
+    pub fn leave(&mut self, number: u32) {
+        if let Some(parts) = self.parts() {
+            parts.leave(number);
+        }
+    }
+
+    /// What all tracks said last, for the gauges.
+    pub fn totals(&self) -> Totals {
+        if !self.is_open {
+            return Totals { used: 0, capacity: 0, charged: 0, hits: 0, misses: 0, evictions: 0 };
+        }
+        let parts = self.parts.get();
+        let Usage { used, charged, hits, misses, evictions } = parts.sum;
+        Totals { used, capacity: parts.budget, charged, hits, misses, evictions }
+    }
+
+    /// What all tracks together may hold now.
+    pub fn granted(&self) -> u64 {
+        if self.is_open { self.parts.get().granted } else { 0 }
+    }
+
+    /// Has [`Governor::due`] name this waiter once so many more bytes were cached. False if that is so already.
+    pub fn wait(&mut self, waiter: u64, bytes: u64) -> bool {
+        let Some(parts) = self.parts() else { return false };
+        let charged = parts.sum.charged;
+        match parts.meter.poll(charged, Ticket::new(waiter, charged.saturating_add(bytes))) {
+            Some(ticket) => {
+                ticket.redeem();
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// A waiter to wake. Take each after every visit.
+    pub fn due(&mut self) -> Option<u64> {
+        let parts = self.parts()?;
+        Some(parts.meter.due(parts.sum.charged)?.redeem())
+    }
+
+    pub fn cancel(&mut self, waiter: u64) {
+        if let Some(parts) = self.parts() {
+            if let Some(ticket) = parts.meter.cancel(waiter) {
+                ticket.redeem();
+            }
+        }
+    }
+
+    pub(crate) fn visit(&mut self, number: u32, usage: Usage) -> u64 {
+        match self.parts() {
+            Some(parts) => parts.visit(number, usage),
+            None => 0,
+        }
+    }
+
+    pub(crate) fn report(&mut self, number: u32, usage: Usage) {
+        if let Some(parts) = self.parts() {
+            parts.report(number, usage);
+        }
+    }
+}

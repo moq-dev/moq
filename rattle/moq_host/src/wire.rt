@@ -1,12 +1,14 @@
 //! A session of whichever version its peer speaks.
 
+use std::collections::BTreeSet;
+
 use kio::clock::Instant;
 use kixel_net::{Identity, Path, Prefixes};
 use kixel_route::{Msg, NodeName};
 use moq_wire_lite::gate::{Pass, TrackReply};
 use moq_wire_lite::range::{Range, Retune};
 use moq_wire_lite::readings::Hold;
-use moq_wire_lite::session::{DatagramsInfo, Event, Fault, Host, Refusal, TrackInfo, Wanted};
+use moq_wire_lite::session::{DatagramsInfo, Event, Fault, Host, Refusal, TrackInfo, TracksAnswer, Wanted};
 use moq_wire_lite::stream::{Out, Outbox};
 use moq_wire_lite06::hello::Hello;
 use moq_wire_lite06::peer::Peer as Older;
@@ -15,6 +17,8 @@ use moq_wire_lite07::peer::Peer as Seven;
 use moq_wire_lite07::session::{Setup, Verdict};
 use moq_wire_lite07::tracks::Listing;
 use route_node::{Permit, RouteNode};
+
+use crate::origin::Kind;
 
 /// What a session is for.
 #[derive(Clone, Copy, Drop)]
@@ -67,7 +71,22 @@ impl Wire {
         Some(Wire::Older(Older::over(Version::new(version)?, me.relay, how.cost, seed, out, hello)))
     }
 
-    /// Whether the peer says by tokens what it allows. Only one that does also sends the headers of frames alone.
+    /// What the peer can bring of a track.
+    pub fn kinds(&self) -> BTreeSet<Kind> {
+        let mut kinds = BTreeSet::new();
+        kinds.insert(Kind::Groups);
+        if let Wire::Seven(_) = self {
+            kinds.insert(Kind::Sizes);
+            kinds.insert(Kind::Datagrams);
+            kinds.insert(Kind::Lists);
+        }
+        if self.has_legacy_datagrams() {
+            kinds.insert(Kind::Beside);
+        }
+        kinds
+    }
+
+    /// Whether the peer says by tokens what it allows.
     pub fn has_auth(&self) -> bool {
         match self {
             Wire::Hello { .. } => false,
@@ -185,6 +204,14 @@ impl Wire {
         }
     }
 
+    pub fn coming_info(&self, sub: u64) -> Option<TrackInfo> {
+        match self {
+            Wire::Hello { .. } => None,
+            Wire::Seven(peer) => peer.coming_info(sub),
+            Wire::Older(peer) => peer.coming_info(sub),
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         match self {
             Wire::Hello { hello, .. } => hello.is_closed(),
@@ -282,6 +309,29 @@ impl Wire {
         match self {
             Wire::Seven(peer) => Ok(Listing::new(stream, permit, peer.has_track_resync())),
             Wire::Hello { .. } | Wire::Older(_) => Err(permit),
+        }
+    }
+
+    /// Whether the peer takes more of a list that it asked for.
+    pub fn may_tell(&self, listing: &Listing) -> bool {
+        match self {
+            Wire::Seven(peer) => listing.may_tell(peer),
+            Wire::Hello { .. } | Wire::Older(_) => false,
+        }
+    }
+
+    /// False if the peer isn't told, and then the list is over.
+    pub fn tell(&mut self, listing: &mut Listing, routes: &RouteNode, change: &TracksAnswer) -> bool {
+        match self {
+            Wire::Seven(peer) => listing.tell(routes, change, peer),
+            Wire::Hello { .. } | Wire::Older(_) => false,
+        }
+    }
+
+    pub fn close_list(&mut self, listing: Listing, why: Option<Refusal>, routes: &mut RouteNode) {
+        match self {
+            Wire::Seven(peer) => listing.close(why, routes, peer),
+            Wire::Hello { .. } | Wire::Older(_) => listing.drop_gone(routes),
         }
     }
 
@@ -485,10 +535,10 @@ impl Wire {
         }
     }
 
-    pub fn reset<H: Host>(&mut self, stream: u64, host: &mut H) {
+    pub fn reset<H: Host>(&mut self, stream: u64, code: u64, host: &mut H) {
         match self {
             Wire::Hello { hello, .. } => hello.close(Fault::Violation),
-            Wire::Seven(peer) => peer.reset(stream, host),
+            Wire::Seven(peer) => peer.reset(stream, code, host),
             Wire::Older(peer) => peer.reset(stream, host),
         }
     }

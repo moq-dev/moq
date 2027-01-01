@@ -5,11 +5,11 @@ use std::time::Duration;
 use fetch_coalesce::span::Order;
 use health_monitor::Monitor;
 use live_track::id::{Id, Prev};
-use live_track::ring::TrackEnd;
+use live_track::ring::{End, TrackEnd};
 use live_track::track::Info;
 use route_node::RouteNode;
 use slab_store::store::StreamSlab;
-use track_bridge::{Ask, Desk, Dropped, Finish, Opening, Start, Took, TrackBridge};
+use track_bridge::{Ask, Desk, Dropped, Finish, Line, Opening, Start, Took, TrackBridge, Which};
 use track_reader::ledger::Ledger;
 
 use crate::assemble::Assembly;
@@ -88,6 +88,8 @@ pub struct Feed {
     told: Ledger,
     proven: Proven,
     groups: Vec<Assembly>,
+    /// Those of them that won't be whole.
+    named: Vec<u64>,
     cut: Vec<u64>,
 }
 
@@ -106,6 +108,7 @@ impl Feed {
             told: Ledger::new(),
             proven: Proven::new(),
             groups: Vec::new(),
+            named: Vec::new(),
             cut: Vec::new(),
         }
     }
@@ -127,6 +130,11 @@ impl Feed {
     /// Whether what it was told of the subscription waits for what the track is.
     pub fn is_waiting(&self) -> bool {
         self.live_key.is_some() && !self.is_open
+    }
+
+    /// Whether the publisher named this group, whose stream isn't over, as one that it brings no more of.
+    pub fn is_named(&self, key: u64) -> bool {
+        self.named.contains(&key)
     }
 
     /// How many disjoint runs `told` currently retains.
@@ -158,13 +166,13 @@ impl Feed {
         self.open_now(bridge, routes, monitor, desk);
     }
 
-    fn open_now(&mut self, bridge: &mut TrackBridge, routes: &mut RouteNode, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    fn open_now(&mut self, bridge: &mut TrackBridge, routes: &mut RouteNode, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
         let Some(live_key) = self.live_key else { return };
         let Some(Described { info, timescale, max_age }) = self.described.take() else { return };
         self.is_open = true;
         let opening = Opening { info, live_key, has_ended: self.end.is_some(), timescale, max_age };
-        bridge.opened(self.source, opening, routes, monitor, desk);
-        self.finish(bridge, None, desk);
+        bridge.opened(self.source, opening, routes, monitor.as_deref_mut(), desk);
+        self.finish(bridge, monitor, desk);
     }
 
     /// The publisher said this of the subscription.
@@ -204,6 +212,12 @@ impl Feed {
             }
             Response::Drop { start, end } | Response::Old { start, end, .. } => {
                 // How old they are doesn't matter here: it says only that this subscription doesn't bring them.
+                'open: for group in self.groups.iter() {
+                    let key = group.key();
+                    if start <= key && key < end && !self.named.contains(&key) {
+                        self.named.push(key);
+                    }
+                }
                 self.mark(start, end, bridge, desk);
                 bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, desk);
                 self.finish(bridge, monitor, desk);
@@ -288,7 +302,7 @@ impl Feed {
     }
 
     /// A Group Stream began, at this frame of the group.
-    pub fn open(&mut self, key: u64, first: u64, bridge: &mut TrackBridge, desk: &mut Desk<'_>) -> Heard {
+    pub fn open(&mut self, key: u64, first: u64, bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> Heard {
         if self.end.is_some_and(|end| key >= end) {
             return Heard::Violation;
         }
@@ -304,6 +318,7 @@ impl Feed {
             return Heard::Stop;
         }
         if bridge.open(self.source, id, first, desk) == Took::Stop {
+            self.stopped(key, bridge, monitor, desk);
             return Heard::Stop;
         }
         self.groups.push(Assembly::new(key, first));
@@ -328,18 +343,35 @@ impl Feed {
         self.hand(at, bridge, monitor, desk)
     }
 
-    fn hand(&mut self, at: usize, bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> Heard
+    fn hand(&mut self, at: usize, bridge: &mut TrackBridge, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> Heard
         requires { at < length self.old.groups }
     {
         let group = &mut self.groups[at];
         let key = group.key();
         let Some(frame) = group.take(desk.slab) else { return Heard::Fine };
-        if bridge.frame(self.source, key, frame, monitor, desk) != Took::Stop {
+        if bridge.frame(self.source, key, frame, monitor.as_deref_mut(), desk) != Took::Stop {
             return Heard::Fine;
         }
         let group = self.groups.remove(at);
+        let gone = group.key();
+        self.named.retain(|named| *named != gone);
         group.close(desk.slab);
+        self.stopped(gone, bridge, monitor, desk);
         Heard::Stop
+    }
+
+    /// A Group Stream was stopped, so it won't say how far the group spans. If another source brought all of it, the track
+    /// knows, and that may have been the last one.
+    fn stopped(&mut self, key: u64, bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+        'lines: for which in [Which::Primary, Which::Secondary] {
+            let end = bridge.line(which).and_then(Line::track).and_then(|track| track.end_of(key));
+            if let Some(End::Complete { end_ts: Some(end) }) = end {
+                self.proven.group(key, end.max(key.saturating_add(1)));
+                self.mark(key, end, bridge, desk);
+                break 'lines;
+            }
+        }
+        self.finish(bridge, monitor, desk);
     }
 
     /// A Group Stream is over.
@@ -377,6 +409,7 @@ impl Feed {
     {
         let group = self.groups.remove(at);
         let key = group.key();
+        self.named.retain(|named| *named != key);
         let finish = if group.is_partial() { Finish::Cut } else { finish };
         group.close(desk.slab);
         if matches!(finish, Finish::Closed | Finish::Cut) {
@@ -409,7 +442,7 @@ impl Feed {
     /// Lets go of all, once the source is not needed any more, or is gone.
     pub fn close(self, slab: &mut StreamSlab) {
         let Feed { source: _, is_latest: _, is_counted: _, described, live_key: _, is_open: _, end: _, is_over: _, latest: _,
-            told: _, proven: _, groups, cut: _ } = self;
+            told: _, proven: _, groups, named: _, cut: _ } = self;
         if let Some(described) = described {
             release(described, slab);
         }

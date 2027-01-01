@@ -567,7 +567,7 @@ impl Host for Taking<'_> {
         }
         let Some(at) = source_at(&hosted.sources, conn, sub) else { return Heard::Stop };
         let (mut desk, _) = core.lend(hosted.number);
-        hosted.sources[at].feed.open(key, first, &mut hosted.bridge, &mut desk)
+        hosted.sources[at].feed.open(key, first, &mut hosted.bridge, None, &mut desk)
     }
 
     fn begin(&mut self, sub: u64, key: u64, ts: u64, len: u64, inflated_size: Option<u64>) -> Heard {
@@ -720,7 +720,7 @@ impl Parts {
                 let Some(mut link) = self.links.remove(&conn) else { return Reply::Refused };
                 let mut taking =
                     Taking { core: &mut self.core, tracks: &mut self.tracks, casts: &mut self.casts, uses: &link.uses, conn };
-                link.wire.reset(stream, &mut taking);
+                link.wire.reset(stream, Refusal::Cancelled.code(), &mut taking);
                 self.links.insert(conn, link);
             }
             Op::Stopped { conn, stream } => match self.links.get_mut(&conn) {
@@ -1085,7 +1085,7 @@ impl Parts {
                     catalog.ended();
                 }
             }
-            Event::TracksLost { list } => {
+            Event::TracksLost { list, is_unrouted: _ } => {
                 let Some(number) = link.lists.remove(&list) else { return };
                 let Some(catalog) = catalog_of(&mut self.catalogs, number) else { return };
                 if catalog.source == Some(ListSource { conn, list }) {
@@ -1125,7 +1125,7 @@ impl Parts {
                     cast.finish(&mut self.core.woken);
                 }
             }
-            Event::Lost { sub } => self.lost(conn, sub, link, false),
+            Event::Lost { sub, .. } => self.lost(conn, sub, link, false),
             Event::Token { stream, token } => {
                 let granted = match self.tokens.get(&token) {
                     Some(granted) => Some(granted.clone()),
@@ -2942,7 +2942,7 @@ pub fn feed_bounded_below_live_key_check() -> bool {
         }
         // Live groups at and above `live_key` still open and finish cleanly after below-live compaction.
         let mut live_ok = true;
-        if feed.open(live_key, 0, &mut bridge, &mut desk) != Heard::Fine {
+        if feed.open(live_key, 0, &mut bridge, None, &mut desk) != Heard::Fine {
             live_ok = false;
         }
         if feed.begin(live_key, live_key, 2, None, &mut bridge, None, &mut desk) != Heard::Fine {
@@ -2953,7 +2953,7 @@ pub fn feed_bounded_below_live_key_check() -> bool {
         }
         feed.done(live_key, Over::Whole { end_ts: live_key.saturating_add(1) }, &mut closes, &mut bridge, None, &mut desk);
         let next_key = live_key.saturating_add(2);
-        if feed.open(next_key, 0, &mut bridge, &mut desk) != Heard::Fine {
+        if feed.open(next_key, 0, &mut bridge, None, &mut desk) != Heard::Fine {
             live_ok = false;
         }
         if feed.begin(next_key, next_key, 2, None, &mut bridge, None, &mut desk) != Heard::Fine {

@@ -130,7 +130,35 @@ impl Fetch {
         }
     }
 
-    /// Lets go of what came before it was known that it lies outside of the span. Its stream may go on for as long as the track.
+    /// The groups that it may get now. `None` if its publisher is yet to say that, and nobody did before.
+    fn bounds(&self) -> Option<(u64, u64)> {
+        match (self.span, self.whole, self.end) {
+            (Some(span), _, _) => Some(span),
+            (None, Some(_), span::End::Before(to)) => Some((self.from, to)),
+            _ => None,
+        }
+    }
+
+    /// Its publisher brings none of the groups in `[from, to)` but those that are here already, whoever brought them.
+    fn lack(&mut self, from: u64, to: u64, answers: &mut VecDeque<(u64, Answer)>) {
+        // What came past these was let go of again, or is for another part.
+        let end = match (self.whole, self.end) {
+            (Some(_), span::End::Before(end)) => end,
+            _ => u64::MAX,
+        };
+        let known = self.cut.unwrap_or(end).min(end).min(to).max(from);
+        'gaps: for _ in 0..=self.told.len() {
+            let Some((from, to)) = self.told.gap(from, known) else { break };
+            self.told.mark(from, to);
+            answers.push_back((self.number, Answer::Drop { from, to, permanent: false }));
+        }
+        if known < to {
+            self.told.mark(known, to);
+            answers.push_back((self.number, Answer::Drop { from: known, to, permanent: false }));
+        }
+    }
+
+    /// Lets go of what is still on its way, but outside of the span. Its stream may go on for as long as the track.
     fn trim(&mut self, slab: &mut StreamSlab) {
         let Some((from, to)) = self.span else { return };
         let mut at = 0;
@@ -144,6 +172,11 @@ impl Fetch {
             group.close(slab);
             release_all(frames, slab);
         }
+    }
+
+    /// Lets go of what came before its publisher said where it starts and stops, and lies outside of that.
+    fn trim_held(&mut self, slab: &mut StreamSlab) {
+        let Some((from, to)) = self.span else { return };
         let mut at = 0;
         'held: for _ in 0..self.held.len() {
             let Some((key, _, _)) = self.held.get(at) else { break };
@@ -196,7 +229,7 @@ impl Fetch {
 
     /// The next group whose turn it is.
     fn next(&mut self) -> Option<(u64, State, Vec<Frame>)> {
-        let (from, _) = self.span?;
+        let (from, _) = self.bounds()?;
         'held: for at in 0..self.held.len() {
             let Some((key, _, _)) = self.held.get(at) else { break };
             if self.told.is_done(from, *key) {
@@ -244,6 +277,34 @@ impl Fetches {
         self.calls.pop_front()
     }
 
+    /// Whether the publisher counts its groups, and so never names one that it gives up.
+    pub fn is_counted(&self) -> bool {
+        self.is_counted
+    }
+
+    /// Whether this group of a fetch has begun and isn't over, nor did its publisher say anything of it.
+    pub fn is_unnamed(&self, fetch: u64, key: u64) -> bool {
+        self.find(fetch).is_some_and(|at| self.fetches[at].at(key).is_some() && !self.fetches[at].told.has(key))
+    }
+
+    /// Someone else brings the rest of a fetch, whose subscription is gone. Returns where its groups end, if its publisher said
+    /// so. What it answered before that still counts.
+    pub fn leave(&mut self, fetch: u64) -> Option<u64> {
+        let it = self.fetches.remove(self.find(fetch)?);
+        let mut whole = it.whole;
+        // What is here past that goes with it, so it has to come again.
+        'held: for (key, _, _) in it.held.iter() {
+            whole = whole.map(|whole| whole.max(key.saturating_add(1)));
+        }
+        self.gone.push(it);
+        whole
+    }
+
+    /// Whether there is no fetch, nor anything left to do or to give back of one.
+    pub fn is_idle(&self) -> bool {
+        self.fetches.is_empty() && self.answers.is_empty() && self.calls.is_empty() && self.gone.is_empty()
+    }
+
     fn find(&self, fetch: u64) -> Option<usize>
         ensures { (it : ℕ) → result ≡ Some it → it < length self.now.fetches }
     {
@@ -259,6 +320,7 @@ impl Fetches {
     pub fn said(&mut self, fetch: u64, said: Response, slab: &mut StreamSlab) -> Heard {
         let Some(at) = self.find(fetch) else { return Heard::Fine };
         let it = &mut self.fetches[at];
+        let is_first = it.span.is_none() && it.whole.is_none();
         match said {
             Response::Start { id, start, edge } => {
                 if id > 0 {
@@ -296,9 +358,11 @@ impl Fetches {
             Response::End { group } => match it.span {
                 Some((from, to)) => {
                     it.span = Some((from.min(group), to.min(group)));
-                    // All of the rest is past the end.
-                    if let (Some(whole), true) = (it.whole, group < to) {
-                        it.whole = Some(whole.min(group));
+                    if group < to {
+                        // All of the rest is past the end, so none of it comes. Without that, whoever waits asks for it again and again.
+                        let (after, all) = (group.max(from), it.whole.unwrap_or(to));
+                        it.lack(after, all, &mut self.answers);
+                        it.whole = it.whole.map(|whole| whole.min(group));
                     }
                 }
                 None if it.whole.is_some() => {
@@ -312,8 +376,9 @@ impl Fetches {
                 }
             },
             Response::Drop { start, end } | Response::Old { start, end, .. } => {
+                // It says so of groups past where this stops too, if it did before it heard where that is. They come from elsewhere.
+                it.lack(start, end.min(it.whole.unwrap_or(u64::MAX)), &mut self.answers);
                 it.told.mark(start, end);
-                self.answers.push_back((fetch, Answer::Drop { from: start, to: end, permanent: false }));
             }
             Response::Skip { start, end } => {
                 it.told.mark(start, end);
@@ -325,7 +390,11 @@ impl Fetches {
             self.fail(at, slab);
             return Heard::Stop;
         }
-        self.fetches[at].trim(slab);
+        let it = &mut self.fetches[at];
+        it.trim(slab);
+        if is_first {
+            it.trim_held(slab);
+        }
         self.go_on(at, slab);
         Heard::Fine
     }
@@ -336,7 +405,7 @@ impl Fetches {
         if first > 0 || it.told.has(key) {
             return Heard::Stop;
         }
-        if let Some((from, to)) = it.span {
+        if let Some((from, to)) = it.bounds() {
             if key < from || key >= to {
                 return Heard::Stop;
             }
@@ -424,6 +493,43 @@ impl Fetches {
         self.answers.push_back((fetch, Answer::Failed));
     }
 
+    /// The subscription is gone before all came, but not since its publisher has no more. So another one brings the rest, from the
+    /// first group on that isn't whole here.
+    pub fn moved(&mut self, fetch: u64, slab: &mut StreamSlab) {
+        let Some(at) = self.find(fetch) else { return };
+        let it = &mut self.fetches[at];
+        'coming: for _ in 0..it.coming.len() {
+            let Some((group, frames)) = it.coming.pop() else { break };
+            group.close(slab);
+            release_all(frames, slab);
+        }
+        it.is_bound = false;
+        if it.whole.is_some() {
+            let to = match (it.span, it.end) {
+                (Some((_, to)), _) | (None, span::End::Before(to)) => it.cut.unwrap_or(to),
+                (None, span::End::Latest | span::End::BeforeLatest) => return self.failed(fetch, slab),
+            };
+            let from = it.span.map_or(it.from, |(from, _)| from);
+            // What is held above this one is told, so that its stream is stopped if it comes again.
+            let from = it.told.gap(from, to).map_or(to, |(from, _)| from);
+            (it.from, it.span, it.cut) = (from, None, None);
+            it.end = span::End::Before(to);
+            it.told.mark(0, from);
+            it.range.start = Anchor::Position { group: from, frame: 0 };
+            it.range.end = Anchor::Position { group: to, frame: 0 };
+        } else {
+            // Nothing was handed on.
+            'held: for _ in 0..it.held.len() {
+                let Some((_, _, frames)) = it.held.pop() else { break };
+                release_all(frames, slab);
+            }
+            it.told = Ledger::new();
+            it.cut = None;
+        }
+        let range = it.range;
+        self.calls.push_back(Call::Open { fetch, range });
+    }
+
     fn fail(&mut self, at: usize, slab: &mut StreamSlab)
         requires { at < length self.old.fetches }
     {
@@ -438,7 +544,6 @@ impl Fetches {
         requires { at < length self.old.fetches }
     {
         let it = &mut self.fetches[at];
-        let fetch = it.number;
         let asked = match it.end {
             span::End::Before(key) => key,
             span::End::Latest | span::End::BeforeLatest => limit,
@@ -446,13 +551,10 @@ impl Fetches {
         let limit = limit.max(it.from).min(asked);
         let from = start.unwrap_or(limit).max(it.from).min(limit);
         // It had them, but not any more.
-        if it.from < from {
-            it.told.mark(it.from, from);
-            self.answers.push_back((fetch, Answer::Drop { from: it.from, to: from, permanent: false }));
-        }
+        it.lack(it.from, from, &mut self.answers);
         if let (Some(whole), true) = (it.whole, limit < asked) {
+            it.lack(limit, whole, &mut self.answers);
             it.whole = Some(limit);
-            self.answers.push_back((fetch, Answer::Drop { from: limit, to: whole, permanent: false }));
         }
         it.span = Some((it.from, limit));
         self.fetches[at].trim(slab);

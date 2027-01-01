@@ -1,15 +1,31 @@
 //! What a node keeps, behind calls that safe Rust can make.
 //!
 //! An [`Origin`](origin::Origin) has the routes, each [`Track`](track::Track) its bytes, its live ring, its cache and its readers,
-//! and each [`Session`](session::Session) what one peer says and is told. Each has a lock of its own in the Rust around it, so
-//! that a frame takes only its track's and its reader's. Whoever needs several locks a session first, then a track, then the
-//! origin. A track that wants something of a session leaves it an errand, since it can't lock that itself.
+//! and each [`Session`](session::Session) what one peer says and is told. A [`Cast`](cast::Cast) has the datagrams of a track, a
+//! [`List`](list::List) which tracks a broadcast has, and the one [`Governor`](governor::Governor) what all caches may hold.
+//!
+//! Each has a lock of its own in the Rust around it. Whoever needs several takes them in this order:
+//!
+//! 1. session
+//! 2. track
+//! 3. datagram track
+//! 4. list of tracks
+//! 5. origin
+//! 6. governor
+//!
+//! A frame takes only its track's lock and its reader's, and reads the origin before it goes to a peer. What wants something of one
+//! that comes earlier leaves it an [errand](errand), since it can't lock that itself, and others may come before that is done.
 
 #![never_panics]
 #![total]
 
+pub mod cast;
 pub mod errand;
+pub mod governor;
+pub mod list;
 pub mod origin;
+mod pulls;
+pub mod request;
 pub mod session;
 pub mod track;
 pub mod viewer;

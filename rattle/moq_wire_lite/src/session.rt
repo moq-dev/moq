@@ -186,14 +186,15 @@ pub enum Event {
     /// What the datagram track of the subscription `sub` is, and that its publisher ended it.
     DatagramsInfo { sub: u64, info: DatagramsInfo },
     Ended { sub: u64 },
-    /// The subscription `sub` is over. Not even what was on its way comes.
-    Lost { sub: u64 },
+    /// The subscription `sub` is over. Not even what was on its way comes. `is_unrouted` if that is since the peer has no way to
+    /// the broadcast any more, which it may be yet to say of its route.
+    Lost { sub: u64, is_unrouted: bool },
     /// The peer wants to list the tracks of a broadcast.
     Tracks { stream: u64, path: Path, identity: Option<Identity>, node: Option<NodeName> },
     /// What the peer answered on a Tracks Stream of this side, and that it ended or failed.
     Listed { list: u64, change: TracksAnswer },
     TracksEnded { list: u64 },
-    TracksLost { list: u64 },
+    TracksLost { list: u64, is_unrouted: bool },
     /// The peer presents a token, and takes it back.
     Token { stream: u64, token: Vec<u8> },
     Withdrawn { stream: u64 },

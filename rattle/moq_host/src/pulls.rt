@@ -1,0 +1,391 @@
+//! Who answers each fetch of a track.
+//!
+//! A coalescer has one handler, but a fetch may go to any session, or to someone here. Which of them is known only once the routes
+//! were asked, so until then [`Pulls`] keeps what a fetch is for.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use fetch_coalesce::handler::{Answer, FetchHandler, release_answer};
+use fetch_coalesce::inflight::Pause;
+use fetch_coalesce::span::{self, Span};
+use group_cache::group::{self, Prev, State};
+use moq_wire_lite::assemble::Assembly;
+use moq_wire_lite::fetch::{self, Fetches};
+use moq_wire_lite::range::{Anchor, Range};
+use slab_store::store::StreamSlab;
+use track_bridge::Line;
+
+use crate::request::{Request, bounds};
+
+/// Who answers a fetch.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub(crate) enum By {
+    /// A subscription of moq-lite below 8, by [`Fetches`].
+    Wire,
+    /// The handler that the track has here.
+    Here,
+}
+
+/// What a fetch wants of others.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub(crate) enum Call {
+    /// Someone has to bring it, or the rest of it, for [`Pulls::give`].
+    Open { fetch: u64 },
+    /// Its subscription is for this range instead of the first one.
+    Bound { fetch: u64, range: Range },
+    Update { fetch: u64, id: u64, priority: i8 },
+    /// Whoever brought it is done with that.
+    Reset { fetch: u64 },
+}
+
+#[derive(Drop)]
+struct Pull {
+    span: Span,
+    is_probe: bool,
+    priority: i8,
+    /// `None` until the routes said whom it goes to.
+    by: Option<By>,
+    /// What to subscribe to for it, or for the rest of it, if nobody was asked for that yet.
+    range: Option<Range>,
+    /// What its handler here was told.
+    pause: Pause,
+    /// Its handler here said where it starts.
+    is_resolved: bool,
+    /// Its handler here has no more to say of it.
+    is_over: bool,
+}
+
+pub(crate) struct Pulls {
+    pub(crate) wire: Fetches,
+    /// Each fetch whose last answer has yet to be taken.
+    pulls: BTreeMap<u64, Pull>,
+    /// What anyone but `wire` answered.
+    answers: VecDeque<(u64, Answer)>,
+    calls: VecDeque<Call>,
+    /// What the handler here has yet to hear.
+    requests: VecDeque<Request>,
+}
+
+impl Pulls {
+    pub(crate) fn new() -> Pulls {
+        Pulls {
+            wire: Fetches::new(false),
+            pulls: BTreeMap::new(),
+            answers: VecDeque::new(),
+            calls: VecDeque::new(),
+            requests: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn close(self, slab: &mut StreamSlab) {
+        let Pulls { wire, pulls: _, answers, calls: _, requests: _ } = self;
+        wire.close(slab);
+        let mut answers = answers;
+        'answers: while let Some((_, answer)) = answers.pop_front() {
+            release_answer(answer, slab);
+        }
+        answers.destroy_empty();
+    }
+
+    /// Whether there is no fetch, nor anything left to say of one.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.pulls.is_empty() && self.answers.is_empty() && self.calls.is_empty() && self.wire.is_idle()
+    }
+
+    /// What to do next. Take each after every call.
+    pub(crate) fn call(&mut self) -> Option<Call> {
+        self.sort(None);
+        self.calls.pop_front()
+    }
+
+    /// Takes in what `wire` wants. Nobody has to be found for `given`, which has someone.
+    fn sort(&mut self, given: Option<u64>) {
+        'calls: for _ in 0..usize::MAX {
+            let Some(call) = self.wire.call() else { return };
+            let call = match call {
+                fetch::Call::Open { fetch, range } => {
+                    let Some(pull) = self.pulls.get_mut(&fetch) else { continue };
+                    pull.range = Some(range);
+                    if given == Some(fetch) {
+                        continue;
+                    }
+                    Call::Open { fetch }
+                }
+                fetch::Call::Bound { fetch, range } => Call::Bound { fetch, range },
+                fetch::Call::Update { fetch, id, priority } => Call::Update { fetch, id, priority },
+                fetch::Call::Reset { fetch } => Call::Reset { fetch },
+            };
+            self.calls.push_back(call);
+        }
+    }
+
+    /// Has `by` answer a fetch. Returns what to subscribe to for it, if that is what `by` needs. `line` says where the track is
+    /// live.
+    pub(crate) fn give(&mut self, fetch: u64, by: By, line: Option<&Line>) -> Option<Range> {
+        let pull = self.pulls.get_mut(&fetch)?;
+        let before = pull.by.replace(by);
+        match by {
+            By::Wire => {
+                if before.is_none() {
+                    FetchHandler::open(&mut self.wire, fetch, pull.span, pull.is_probe, pull.priority);
+                    self.sort(Some(fetch));
+                }
+                self.pulls.get_mut(&fetch)?.range.take()
+            }
+            By::Here => {
+                if before == Some(By::Here) {
+                    return None;
+                }
+                if let (Some(By::Wire), Some(whole)) = (before, self.wire.leave(fetch)) {
+                    // Some of it came already.
+                    if let Some(Range { start: Anchor::Position { group, .. }, .. }) = pull.range {
+                        pull.span.from = span::Start::Key(group);
+                    }
+                    pull.span.end = span::End::Before(whole);
+                    pull.is_resolved = true;
+                }
+                pull.range = None;
+                let (start, end) = bounds(pull.span, line);
+                let (is_probe, priority) = (pull.is_probe, pull.priority);
+                self.requests.push_back(Request::Open { fetch, start, end, is_probe, priority });
+                None
+            }
+        }
+    }
+
+    /// Takes in what anyone but [`Pulls::wire`] answers. Whoever waited may have gone.
+    fn answer(&mut self, fetch: u64, answer: Answer, slab: &mut StreamSlab) {
+        if self.pulls.contains_key(&fetch) {
+            self.answers.push_back((fetch, answer));
+        } else {
+            release_answer(answer, slab);
+        }
+    }
+
+    /// The session of a fetch is over, so another has to bring the rest. `range` is what that wasn't even asked for yet.
+    pub(crate) fn moved(&mut self, fetch: u64, range: Option<Range>, slab: &mut StreamSlab) {
+        let Some(range) = range else {
+            self.wire.moved(fetch, slab);
+            return;
+        };
+        if let Some(pull) = self.pulls.get_mut(&fetch) {
+            pull.range = Some(range);
+            self.calls.push_back(Call::Open { fetch });
+        }
+    }
+
+    /// Nobody can bring a fetch, or whoever did can't go on.
+    pub(crate) fn failed(&mut self, fetch: u64, slab: &mut StreamSlab) {
+        match self.pulls.get(&fetch).and_then(|pull| pull.by) {
+            Some(By::Wire) => self.wire.failed(fetch, slab),
+            Some(By::Here) => self.fail(fetch, slab),
+            None => self.answer(fetch, Answer::Failed, slab),
+        }
+    }
+
+    // ---- The handler here
+
+    /// What the handler has to hear next.
+    pub(crate) fn request(&mut self) -> Option<Request> {
+        self.requests.pop_front()
+    }
+
+    /// Everything that the handler answers fails, as there is none any more.
+    pub(crate) fn unhandle(&mut self, slab: &mut StreamSlab) {
+        self.requests.clear();
+        let mut here = Vec::new();
+        for (fetch, pull) in self.pulls.iter() {
+            if pull.by == Some(By::Here) {
+                here.push(*fetch);
+            }
+        }
+        for fetch in here {
+            self.fail(fetch, slab);
+        }
+    }
+
+    fn here(&mut self, fetch: u64) -> Option<&mut Pull> {
+        let pull = self.pulls.get_mut(&fetch)?;
+        if pull.by == Some(By::Here) && !pull.is_over { Some(pull) } else { None }
+    }
+
+    /// What the handler of a fetch may not send now. `None` if nobody waits for it.
+    pub(crate) fn pause_of(&mut self, fetch: u64) -> Option<Pause> {
+        Some(self.here(fetch)?.pause)
+    }
+
+    /// The groups of a fetch start with this one, or there are none, and none is at `end` or above. Only the first call counts.
+    pub(crate) fn resolve(&mut self, fetch: u64, start: Option<u64>, end: Option<u64>, line: Option<&Line>, slab: &mut StreamSlab) {
+        let Some(pull) = self.here(fetch) else { return };
+        if std::mem::replace(&mut pull.is_resolved, true) {
+            return;
+        }
+        let is_probe = pull.is_probe;
+        let end = match end {
+            Some(end) => end,
+            None => bounds(pull.span, line).1.unwrap_or(u64::MAX),
+        };
+        let largest = line.and_then(|line| line.live_key()).flatten();
+        self.answer(fetch, Answer::Resolved { start, end: Some(end), largest }, slab);
+        if is_probe {
+            self.end(fetch, slab);
+        }
+    }
+
+    pub(crate) fn open_group(&mut self, fetch: u64, key: u64, prev: Prev, first: u64, line: Option<&Line>, slab: &mut StreamSlab) {
+        self.resolve(fetch, Some(key), None, line, slab);
+        if self.here(fetch).is_some() {
+            self.answer(fetch, Answer::GroupOpen { key, prev, frame_start: first }, slab);
+        }
+    }
+
+    /// The next frame of a group. False if there is no room for it, and then the group is cut.
+    pub(crate) fn frame(&mut self, fetch: u64, key: u64, ts: u64, bytes: &[u8], inflated_size: Option<u32>, slab: &mut StreamSlab) -> bool {
+        match held(ts, bytes, inflated_size, slab) {
+            Some(frame) => {
+                self.answer(fetch, Answer::GroupFrame { key, frame }, slab);
+                true
+            }
+            None => {
+                self.end_group(fetch, key, State::Incomplete(group::Cut::Truncated), slab);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn end_group(&mut self, fetch: u64, key: u64, state: State, slab: &mut StreamSlab) {
+        if self.here(fetch).is_some() {
+            self.answer(fetch, Answer::GroupEnd { key, state }, slab);
+        }
+    }
+
+    /// There are no groups in `[from, to)`, or the handler can't bring them now.
+    pub(crate) fn skip(&mut self, fetch: u64, from: u64, to: u64, permanent: bool, line: Option<&Line>, slab: &mut StreamSlab) {
+        self.resolve(fetch, Some(from), None, line, slab);
+        if self.here(fetch).is_some() && from < to {
+            self.answer(fetch, Answer::Drop { from, to, permanent }, slab);
+        }
+    }
+
+    /// The handler brought all of a fetch.
+    pub(crate) fn end(&mut self, fetch: u64, slab: &mut StreamSlab) {
+        let Some(pull) = self.here(fetch) else { return };
+        pull.is_over = true;
+        self.answer(fetch, Answer::End, slab);
+    }
+
+    pub(crate) fn fail(&mut self, fetch: u64, slab: &mut StreamSlab) {
+        let Some(pull) = self.here(fetch) else { return };
+        pull.is_over = true;
+        self.answer(fetch, Answer::Failed, slab);
+    }
+
+    /// The handler hears no more of a fetch, and of one that it never heard of nothing at all.
+    fn forget(&mut self, fetch: u64) {
+        let mut is_unheard = false;
+        'requests: for _ in 0..self.requests.len() {
+            let Some(request) = self.requests.pop_front() else { break };
+            if request.fetch() != Some(fetch) {
+                self.requests.push_back(request);
+            } else if matches!(request, Request::Open { .. }) {
+                is_unheard = true;
+            }
+        }
+        if !is_unheard {
+            self.requests.push_back(Request::Cancel { fetch });
+        }
+    }
+}
+
+/// A frame of these bytes. `None` if there is no room for it, or if it is larger than any may be.
+fn held(ts: u64, bytes: &[u8], inflated_size: Option<u32>, slab: &mut StreamSlab) -> Option<group::Frame> {
+    let mut frame = Assembly::new(0, 0);
+    if frame.begin(ts, bytes.len() as u64, inflated_size.map(|size| size as u64)) && frame.push(bytes, slab) {
+        let made = frame.take_held();
+        frame.close(slab);
+        return made;
+    }
+    frame.close(slab);
+    None
+}
+
+impl FetchHandler for Pulls {
+    fn open(&mut self, fetch: u64, span: Span, is_probe: bool, priority: i8) {
+        self.pulls.insert(fetch, Pull {
+            span,
+            is_probe,
+            priority,
+            by: None,
+            range: None,
+            pause: Pause::None,
+            is_resolved: false,
+            is_over: false,
+        });
+        self.calls.push_back(Call::Open { fetch });
+    }
+
+    fn update(&mut self, fetch: u64, priority: i8) {
+        let Some(pull) = self.pulls.get_mut(&fetch) else { return };
+        pull.priority = priority;
+        if let Some(range) = &mut pull.range {
+            range.priority = priority;
+        }
+        match pull.by {
+            Some(By::Wire) => self.wire.update(fetch, priority),
+            Some(By::Here) if !pull.is_over => self.requests.push_back(Request::Update { fetch, priority }),
+            _ => {}
+        }
+    }
+
+    fn cancel(&mut self, fetch: u64) {
+        let Some(pull) = self.pulls.remove(&fetch) else { return };
+        match pull.by {
+            Some(By::Wire) => self.wire.cancel(fetch),
+            Some(By::Here) => {
+                if !pull.is_over {
+                    self.forget(fetch);
+                }
+            }
+            None => self.calls.push_back(Call::Reset { fetch }),
+        }
+    }
+
+    fn pause(&mut self, fetch: u64, pause: Pause) {
+        let Some(pull) = self.pulls.get_mut(&fetch) else { return };
+        pull.pause = pause;
+        match pull.by {
+            Some(By::Wire) => self.wire.pause(fetch, pause),
+            Some(By::Here) if !pull.is_over => self.requests.push_back(match pause {
+                Pause::None => Request::More { fetch },
+                Pause::Opens => Request::Pause { fetch, is_all: false },
+                Pause::All => Request::Pause { fetch, is_all: true },
+            }),
+            _ => {}
+        }
+    }
+
+    fn next(&mut self, slab: &mut StreamSlab) -> Option<(u64, Answer)> {
+        let (fetch, answer) = match self.wire.next(slab) {
+            Some(it) => it,
+            None => self.other(slab)?,
+        };
+        if matches!(&answer, Answer::End | Answer::Failed) {
+            self.pulls.remove(&fetch);
+        }
+        Some((fetch, answer))
+    }
+}
+
+impl Pulls {
+    /// The next answer of anyone but `wire` that someone still waits for.
+    fn other(&mut self, slab: &mut StreamSlab) -> Option<(u64, Answer)> {
+        'answers: for _ in 0..usize::MAX {
+            let (fetch, answer) = self.answers.pop_front()?;
+            if self.pulls.contains_key(&fetch) {
+                return Some((fetch, answer));
+            }
+            release_answer(answer, slab);
+        }
+        None
+    }
+}

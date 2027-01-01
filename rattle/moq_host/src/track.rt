@@ -8,8 +8,12 @@ use std::slot::{self as room, Slot};
 use std::time::Duration;
 
 use fetch_coalesce::coalesce::Coalescer;
+use fetch_coalesce::inflight::Pause;
 use fetch_coalesce::span::Order;
+use group_cache::cache::Totals;
+use group_cache::group::{Cut, Prev as CachedPrev, State};
 use group_cache::shard::Shard;
+use health_monitor::{Monitor, Probe, ProbeId};
 use kio::clock::Instant;
 use kixel_route::NodeName;
 use live_track::frame::{Frame, Payload};
@@ -18,21 +22,24 @@ use live_track::ring::TrackEnd;
 use live_track::track::{Compression, Info};
 use moq_wire_lite::closes::Closes;
 use moq_wire_lite::feed::{self, Described, Feed, Heard, Over};
-use moq_wire_lite::fetch::{Call, Fetches};
 use moq_wire_lite::gate::{Pass, TrackReply};
 use moq_wire_lite::range::{Edit, Range, Refused, Response, Retune};
 use moq_wire_lite::serve::{Did, Serving};
-use moq_wire_lite::session::{Event, Fault, Refusal, TrackInfo, Wanted};
+use moq_wire_lite::session::{DatagramsInfo, Event, Fault, Listed, Refusal, TrackInfo, TrackKind, Wanted};
 use route_node::{Answer, PeerId, Permit, RouteNode, Ticket};
 use slab_store::store::StreamSlab;
-use track_bridge::{Action, Ask, Attached, Desk, Finish, Opening, Start as From, Took, TrackBridge, Via, Which};
+use track_bridge::{Action, Ask, Attached, Desk, Finish, Opening, Start as From, Status, Took, TrackBridge, Via, Which};
 use track_reader::past::Past;
 use track_reader::{TrackReader, Waiting, pump};
 use waiters::{Owed, Seat};
 
+use crate::cast::Cast;
 use crate::errand::Errand;
-use crate::origin::{Names, Origin, nanos, refusal};
-use crate::session::{Session, Use};
+use crate::governor::{Governor, Usage};
+use crate::origin::{Kind, Names, Origin, nanos, refusal};
+use crate::pulls::{By, Call, Pulls};
+use crate::request::Request;
+use crate::session::{Aside, Session, Use};
 use crate::viewer::{Got, Read, Viewer, Want};
 use crate::wire::Wire;
 
@@ -48,8 +55,11 @@ pub enum Wrote {
     Kept,
     /// Nobody has a use for more of the group.
     Unwanted,
-    /// There was no room for it, so the group ends before it, and is never whole.
+    /// There was no room for it, or a deflated track wasn't told how long it is once inflated, so the group ends before it, and is
+    /// never whole.
     Cut,
+    /// Those who fetch it are slow, so it wasn't taken: again after [`Request::More`].
+    Paused,
 }
 
 /// Whom to wake.
@@ -59,6 +69,10 @@ pub enum Wake {
     Reader(usize),
     /// A reader of this session, for [`Track::serve`].
     Session { conn: u64, reader: usize },
+    /// The datagram track of this one's number, for [`Track::pair`].
+    Cast,
+    /// The governor, for [`Track::govern`].
+    Governor,
 }
 
 /// What a step for a peer's request did.
@@ -167,13 +181,40 @@ impl Waiting for Readers {
     }
 }
 
+/// A group that a subscriber wants to begin at this key or later, when the latest one was `at`. Whichever comes after that is all that
+/// anyone was asked for, so one with a key that is too high keeps no other from being asked for.
+#[derive(Clone, Copy, Drop)]
+struct Wish {
+    key: u64,
+    at: Option<u64>,
+}
+
+impl Wish {
+    /// Whether whoever was asked for the other one has this to do anyway.
+    fn is_part_of(&self, asked: Option<Wish>) -> bool {
+        asked.is_some_and(|asked| self.key <= asked.key && self.at == asked.at)
+    }
+}
+
 /// A subscription upstream that feeds the live track.
 struct Source {
     conn: u64,
     sub: u64,
     feed: Feed,
-    /// The group that it was asked for, which the publisher may have to begin.
-    refresh: Option<u64>,
+    /// What it was asked for, which the publisher may have to begin.
+    refresh: Option<Wish>,
+    /// Whether its peer names each group that it gives up, so that one whose stream alone was reset may be one that it lost with
+    /// the subscription.
+    is_told: bool,
+    /// The groups whose streams were reset, and until when their names may come.
+    cut: Vec<(u64, u64)>,
+}
+
+/// What the datagram track of this one's number wants of its subscription, and what it was told of that.
+#[derive(Clone, Copy, Drop)]
+struct Rider {
+    ask: Ask,
+    told: (bool, bool, bool),
 }
 
 /// Someone who asks what the track is.
@@ -191,16 +232,27 @@ struct Parts {
     names: Names,
     slab: StreamSlab,
     shard: Shard,
+    /// Whether a governor says what the shard may hold.
+    is_governed: bool,
+    /// What that heard last, and whether it has to hear more.
+    reported: Usage,
+    is_owing: bool,
     bridge: TrackBridge,
     /// Whether the bridge had a reader.
     is_awake: bool,
     tickets: (Option<u64>, Option<u64>),
     coalescer: Coalescer,
     readers: Readers,
+    /// The datagram track of this one's number, if that comes on the same subscription.
+    rider: Option<Rider>,
+    is_rider_due: bool,
     sources: Vec<Source>,
-    fetches: Fetches,
+    pulls: Pulls,
     /// Where each fetch went.
     fetching: BTreeMap<u64, (u64, u64)>,
+    /// The groups of fetches whose streams were reset, and until when their names may come. The next session brings those that
+    /// this one lost with its way.
+    cut: Vec<(u64, u64, u64)>,
     closes: Closes,
     info: Option<TrackInfo>,
     asking: Vec<Asking>,
@@ -208,14 +260,34 @@ struct Parts {
     asked: Option<(u64, Option<u64>)>,
     /// The subscription that a publisher here answers.
     local: Option<u64>,
-    /// The group that a subscriber wants, which the publisher may have to begin, until a source has it.
-    refresh: Option<u64>,
+    /// Whether its broadcast lists it, and whether that has to end.
+    is_listed: bool,
+    is_ended: bool,
+    /// The same, for as long as nobody here made the track, and the fetches that wait for that too.
+    unmade: Option<u64>,
+    held: Vec<u64>,
+    /// Whether the publisher was asked to make it.
+    is_requested: bool,
+    /// Whether the publisher has a handler for what isn't held here.
+    is_handled: bool,
+    requests: VecDeque<Request>,
+    /// Leaves a source that brings nothing while another could. It is this track's own, so no frame waits for another track's.
+    monitor: Option<Monitor>,
+    /// What that wants done, and the only subscription that it has: its session, and its number there once it was asked.
+    probing: VecDeque<Probe>,
+    probe: Option<(ProbeId, u64, Option<u64>)>,
+    /// The time has come that the monitor waited for.
+    is_late: bool,
+    /// What a subscriber wants, which the publisher may have to begin, until a source has it.
+    refresh: Option<Wish>,
+    /// What the publisher here was asked for.
+    wished: Option<Wish>,
     /// What needs the routes, and what needs a session.
     actions: VecDeque<Action>,
     calls: VecDeque<Call>,
     /// The fetches that no peer can bring yet, and the ticket that says when to look again, for them and for whoever asks what the
     /// track is. It is for a peer that exchanges routes, or else for any.
-    waiting: Vec<(u64, Range)>,
+    waiting: Vec<u64>,
     ticket: Option<Ticket>,
     is_for_routing: bool,
     errands: VecDeque<(u64, Errand)>,
@@ -239,8 +311,15 @@ pub struct Track {
 
 /// A publisher here wants nothing itself, and has the track stay.
 const NOBODY: Ask = Ask { priority: i8::MIN, max_delay: Some(Duration::ZERO) };
+/// A governor hears of a cache once an eighth of what that may hold is new, but not for less than one slab, nor for fewer look-ups
+/// than this.
+const MIN_REPORT: u64 = 4096;
+const MIN_LOOKS: u64 = 256;
+/// How long the name of a group whose stream was reset may take, and how many wait for theirs at once.
+const NAMING: Duration = Duration::from_secs(1);
+const MAX_UNNAMED: usize = 64;
 
-fn settle(woken: Vec<Owed>) {
+pub(crate) fn settle(woken: Vec<Owed>) {
     let mut woken = woken;
     'woken: while let Some(owed) = woken.pop() {
         owed.settle();
@@ -252,6 +331,14 @@ fn described(info: &TrackInfo, is_meta: bool) -> Described {
     // The frames of a metadata track are empty, and only say how long the real ones are once inflated.
     let compression = if is_meta { Compression::Deflate } else { info.compression };
     Described { info: Info { compression, ext: None }, timescale: info.timescale, max_age: info.max_age }
+}
+
+fn cached(prev: Prev) -> CachedPrev {
+    match prev {
+        Prev::First => CachedPrev::First,
+        Prev::Group(key) => CachedPrev::Group(key),
+        Prev::Unknown => CachedPrev::Unknown,
+    }
 }
 
 impl Asking {
@@ -266,30 +353,52 @@ impl Asking {
 impl Parts {
     fn new(origin: &mut Origin, number: u32, capacity: u64, slab: u32, slabs: u32) -> Option<Parts> {
         let title = origin.title(number)?;
+        let monitor = match origin.standby {
+            Some(standby) => Monitor::new(standby).ok(),
+            None => None,
+        };
         let names = origin.names(number, &title)?;
-        let ((path, identity), track, is_meta) = title;
+        let ((path, identity), track, kind) = title;
         let mut shard = Shard::new(capacity);
         shard.open(0, None);
         let bridge = TrackBridge::new(names.broadcast.id(), names.track.id());
         Some(Parts {
-            wanted: Wanted { path, identity: Some(identity), node: None, track, is_meta },
+            wanted: Wanted { path, identity: Some(identity), node: None, track, is_meta: kind == Kind::Sizes },
             names,
             slab: StreamSlab::new(slab, slabs),
             shard,
+            is_governed: false,
+            reported: Usage::NONE,
+            is_owing: false,
             bridge,
             is_awake: false,
             tickets: (None, None),
             coalescer: Coalescer::new(),
             readers: Readers { places: Vec::new(), free: Vec::new() },
+            rider: None,
+            is_rider_due: false,
             sources: Vec::new(),
-            fetches: Fetches::new(false),
+            pulls: Pulls::new(),
             fetching: BTreeMap::new(),
+            cut: Vec::new(),
             closes: Closes::new(),
             info: None,
             asking: Vec::new(),
             asked: None,
             local: None,
+            unmade: None,
+            is_listed: false,
+            is_ended: false,
+            held: Vec::new(),
+            is_requested: false,
+            is_handled: false,
+            requests: VecDeque::new(),
+            monitor,
+            probing: VecDeque::new(),
+            probe: None,
+            is_late: false,
             refresh: None,
+            wished: None,
             actions: VecDeque::new(),
             calls: VecDeque::new(),
             waiting: Vec::new(),
@@ -309,20 +418,38 @@ impl Parts {
             names,
             mut slab,
             mut shard,
+            is_governed: _,
+            reported: _,
+            is_owing: _,
             bridge,
             is_awake: _,
             tickets,
             mut coalescer,
             readers,
+            rider: _,
+            is_rider_due: _,
             mut sources,
-            fetches,
+            pulls,
             fetching: _,
+            cut: _,
             closes: _,
             info: _,
             mut asking,
             asked: _,
             local: _,
+            unmade: _,
+            is_listed,
+            is_ended,
+            held: _,
+            is_requested: _,
+            is_handled: _,
+            requests: _,
+            monitor: _,
+            probing: _,
+            probe: _,
+            is_late: _,
             refresh: _,
+            wished: _,
             actions: _,
             calls: _,
             waiting: _,
@@ -334,8 +461,11 @@ impl Parts {
             polled: _,
             timers: _,
         } = self;
+        if is_listed {
+            origin.delist(number, TrackKind::Groups, is_ended);
+        }
         if let Some(ticket) = ticket {
-            origin.waits.remove(&ticket.id());
+            origin.unawaits(ticket.id());
             origin.routes.cancel(ticket);
         }
         let Readers { mut places, free: _ } = readers;
@@ -356,13 +486,13 @@ impl Parts {
             it.end(origin);
         }
         asking.destroy_empty();
-        'sources: while let Some(Source { conn: _, sub: _, feed, refresh: _ }) = sources.pop() {
+        'sources: while let Some(Source { conn: _, sub: _, feed, refresh: _, is_told: _, cut: _ }) = sources.pop() {
             feed.close(desk.slab);
         }
         sources.destroy_empty();
         let mut actions = bridge.close(&mut origin.routes, None, &mut desk);
         actions.clear();
-        fetches.close(desk.slab);
+        pulls.close(desk.slab);
         let mut settled = coalescer.close(&mut slab);
         'settled: while let Some(it) = settled.pop() {
             it.redeem();
@@ -371,19 +501,19 @@ impl Parts {
         settle(woken);
         shard.close(&mut slab);
         if let Some(ticket) = tickets.0 {
-            origin.waits.remove(&ticket);
+            origin.unawaits(ticket);
         }
         if let Some(ticket) = tickets.1 {
-            origin.waits.remove(&ticket);
+            origin.unawaits(ticket);
         }
         origin.forget(number, names);
         slab.in_use() == 0
     }
 
     /// The parts that a call of the bridge needs, apart from each other.
-    fn desk(&mut self, now: Instant) -> (&mut TrackBridge, &mut Coalescer, Desk<'_>) {
+    fn desk(&mut self, now: Instant) -> (&mut TrackBridge, Option<&mut Monitor>, Desk<'_>) {
         let desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
-        (&mut self.bridge, &mut self.coalescer, desk)
+        (&mut self.bridge, self.monitor.as_mut(), desk)
     }
 
     fn source(&mut self, conn: u64, sub: u64) -> Option<usize>
@@ -404,16 +534,16 @@ impl Parts {
             return;
         }
         if let Some(ticket) = self.tickets.0 {
-            origin.waits.remove(&ticket);
+            origin.unawaits(ticket);
         }
         if let Some(ticket) = self.tickets.1 {
-            origin.waits.remove(&ticket);
+            origin.unawaits(ticket);
         }
         if let Some(ticket) = tickets.0 {
-            origin.waits.insert(ticket, number);
+            origin.awaits(ticket, number);
         }
         if let Some(ticket) = tickets.1 {
-            origin.waits.insert(ticket, number);
+            origin.awaits(ticket, number);
         }
         self.tickets = tickets;
     }
@@ -450,9 +580,9 @@ impl Parts {
     /// Has the readers look again whose time has come.
     fn clock(&mut self, now: u64) {
         'due: for _ in 0..self.timers.len() {
-            let Some((at, reader)) = self.timers.first().copied() else { return };
+            let Some((at, reader)) = self.timers.first().copied() else { break };
             if at > now {
-                return;
+                break;
             }
             self.timers.remove(&(at, reader));
             if let Some(Some(place)) = self.readers.places.get_mut(reader) {
@@ -460,6 +590,7 @@ impl Parts {
             }
             self.polled.push((reader as u64).saturating_mul(WAITERS));
         }
+        self.give_up_late(now);
     }
 
     fn park(&mut self, reader: usize, now: Instant) -> bool {
@@ -566,17 +697,68 @@ impl Parts {
         let is_meta = self.wanted.is_meta;
         let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
         'sources: for source in self.sources.iter_mut() {
-            source.feed.described(described(&info, is_meta), &mut self.bridge, routes, None, &mut desk);
+            source.feed.described(described(&info, is_meta), &mut self.bridge, routes, self.monitor.as_mut(), &mut desk);
         }
     }
 
     fn unsource(&mut self, at: usize)
         requires { at < length self.old.sources }
     {
-        let Source { conn: _, sub: _, feed, refresh: _ } = self.sources.remove(at);
+        let Source { conn: _, sub: _, feed, refresh: _, is_told: _, cut: _ } = self.sources.remove(at);
         feed.close(&mut self.slab);
         // It might have said what the track is.
         self.is_due = true;
+    }
+
+    /// A source brings no more of these groups, which it won't take up again either: the stream of each was reset.
+    fn give_up(&mut self, at: usize, start: u64, end: u64, now: Instant) {
+        let Some(source) = self.sources.get_mut(at) else { return };
+        let mut kept = Vec::new();
+        'cut: for (key, until) in std::mem::take(&mut source.cut) {
+            if key < start || key >= end {
+                kept.push((key, until));
+                continue;
+            }
+            let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+            source.feed.done(key, Over::Cut, &mut self.closes, &mut self.bridge, self.monitor.as_mut(), &mut desk);
+        }
+        source.cut = kept;
+    }
+
+    /// The same for a fetch.
+    fn give_up_past(&mut self, fetch: u64, start: u64, end: u64) {
+        let mut kept = Vec::new();
+        'cut: for (of, key, until) in std::mem::take(&mut self.cut) {
+            if of == fetch && start <= key && key < end {
+                self.pulls.wire.done(fetch, key, Over::Cut, &mut self.closes, &mut self.slab);
+            } else {
+                kept.push((of, key, until));
+            }
+        }
+        self.cut = kept;
+    }
+
+    /// Gives up the groups that nothing was said of for so long.
+    fn give_up_late(&mut self, now: u64) {
+        'past: for _ in 0..self.cut.len() {
+            match self.cut.first().copied() {
+                Some((fetch, key, until)) if until <= now => self.give_up_past(fetch, key, key.saturating_add(1)),
+                _ => break,
+            }
+        }
+        'sources: for at in 0..self.sources.len() {
+            'late: for _ in 0..=MAX_UNNAMED {
+                match self.unnamed(at) {
+                    Some((key, until)) if until <= now => self.give_up(at, key, key.saturating_add(1), Instant::from_nanos(now)),
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    /// The group of a source that waits for its name for the longest, and until when.
+    fn unnamed(&self, at: usize) -> Option<(u64, u64)> {
+        self.sources.get(at)?.cut.first().copied()
     }
 
     /// Whether this is the subscription that brings a fetch now, and not one that brought an earlier part of it.
@@ -584,24 +766,60 @@ impl Parts {
         self.fetching.get(&fetch) == Some(&(conn, sub))
     }
 
-    /// Asks each source once for the group that a subscriber wants, until one has it.
+    /// The latest group that came, whoever brought it.
+    fn latest(&self) -> Option<u64> {
+        self.bridge.line(Which::Primary)?.track()?.live_key()
+    }
+
+    fn want_group(&mut self, key: u64) {
+        let latest = self.latest();
+        let before = match self.refresh {
+            Some(before) if before.at.is_none() || before.at == latest => before.key,
+            _ => 0,
+        };
+        self.refresh = Some(Wish { key: key.max(before), at: latest });
+        self.ask_refresh();
+    }
+
+    /// Asks each source for the group that a subscriber wants, until one has it or a newer group than the latest one then comes.
     fn ask_refresh(&mut self) {
-        let Some(key) = self.refresh else { return };
-        if self.local.is_some() || self.sources.iter().any(|source| !source.feed.is_past(key)) {
+        let Some(wish) = self.refresh else { return };
+        let latest = self.latest();
+        let now = Wish { key: wish.key, at: latest };
+        if self.local.is_some() {
+            self.refresh = None;
+            if latest.is_none_or(|latest| latest < now.key) && !now.is_part_of(self.wished) {
+                self.wished = Some(now);
+                self.requests.retain(|it| !matches!(it, Request::Refresh { .. }));
+                self.requests.push_back(Request::Refresh { key: now.key });
+            }
+            return;
+        }
+        let is_newer = match (wish.at, latest) {
+            (Some(before), Some(latest)) => before < latest,
+            _ => false,
+        };
+        if is_newer || self.sources.iter().any(|source| !source.feed.is_past(now.key)) {
             self.refresh = None;
             return;
         }
         'sources: for source in self.sources.iter_mut() {
-            if source.refresh.is_some_and(|before| before >= key) {
+            if now.is_part_of(source.refresh) {
                 continue;
             }
-            source.refresh = Some(key);
-            self.errands.push_back((source.conn, Errand::Refresh { sub: source.sub, key }));
+            source.refresh = Some(now);
+            self.errands.push_back((source.conn, Errand::Refresh { sub: source.sub, key: now.key }));
         }
     }
 
-    /// Nothing comes of a subscription any more. `is_closed` if its session closed.
+    /// Nothing comes of a subscription any more. `is_closed` if its session closed, or its peer has no way to the broadcast now.
     fn lost(&mut self, conn: u64, sub: u64, fetch: Option<u64>, is_closed: bool, routes: &mut RouteNode, now: Instant) {
+        if let Some((probe, of, Some(probing))) = self.probe {
+            if (of, probing) == (conn, sub) {
+                self.unprobed(probe, now);
+                return;
+            }
+        }
         if self.asked == Some((conn, Some(sub))) {
             self.asked = None;
             self.is_due = true;
@@ -617,7 +835,12 @@ impl Parts {
         if let Some(fetch) = fetch {
             if self.is_fetching(fetch, conn, sub) {
                 self.fetching.remove(&fetch);
-                self.fetches.failed(fetch, &mut self.slab);
+                self.cut.retain(|it| it.0 != fetch);
+                if is_closed {
+                    self.pulls.moved(fetch, None, &mut self.slab);
+                } else {
+                    self.pulls.failed(fetch, &mut self.slab);
+                }
                 self.is_due = true;
             }
             return;
@@ -625,11 +848,19 @@ impl Parts {
         let Some(at) = self.source(conn, sub) else { return };
         let (source, is_over) = (self.sources[at].feed.source(), self.sources[at].feed.is_over());
         self.unsource(at);
-        let (bridge, _, mut desk) = self.desk(now);
+        let (bridge, monitor, mut desk) = self.desk(now);
         if is_closed || is_over {
-            bridge.closed(source, routes, None, &mut desk);
+            bridge.closed(source, routes, monitor, &mut desk);
         } else {
-            bridge.failed(source, routes, None, &mut desk);
+            bridge.failed(source, routes, monitor, &mut desk);
+        }
+    }
+
+    /// The monitor's probe came to nothing, so that looks for another way.
+    fn unprobed(&mut self, probe: ProbeId, now: Instant) {
+        self.probe = None;
+        if let Some(monitor) = &mut self.monitor {
+            monitor.probe_failed(now, probe);
         }
     }
 
@@ -672,8 +903,7 @@ impl Parts {
                 self.polled.push((reader as u64).saturating_mul(WAITERS));
             }
             Event::Refresh { stream: _, key } => {
-                self.refresh = Some(self.refresh.unwrap_or(0).max(key));
-                self.ask_refresh();
+                self.want_group(key);
             }
             Event::Finish { stream } => {
                 let Some((_, Some(reader))) = session.requests.get(&stream).copied() else { return };
@@ -698,8 +928,17 @@ impl Parts {
                 }
                 self.known(info, &mut origin.routes, now);
             }
-            Event::Lost { sub } | Event::Ended { sub } => {
-                if let Some(Use { number: _, fetch }) = session.uses.remove(&sub) {
+            Event::Lost { sub, is_unrouted } => {
+                if let (true, Some(peer)) = (is_unrouted, session.peer) {
+                    // Its route may be yet to say so.
+                    origin.routes.refused(peer, self.names.broadcast.id());
+                }
+                if let Some(Use { number: _, fetch, probe: _, is_cast: _ }) = session.uses.remove(&sub) {
+                    self.lost(conn, sub, fetch, is_unrouted, &mut origin.routes, now);
+                }
+            }
+            Event::Ended { sub } => {
+                if let Some(Use { number: _, fetch, probe: _, is_cast: _ }) = session.uses.remove(&sub) {
                     self.lost(conn, sub, fetch, false, &mut origin.routes, now);
                 }
             }
@@ -749,7 +988,8 @@ impl Parts {
     }
 
     fn end_reading(&mut self, reading: Reading, origin: &mut Origin, now: Instant) {
-        let (_, coalescer, mut desk) = self.desk(now);
+        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let coalescer = &mut self.coalescer;
         match reading {
             Reading::Here(viewer) => viewer.close(coalescer, &mut desk),
             Reading::Peer(serve) => {
@@ -843,7 +1083,8 @@ impl Parts {
         }
         let line = match serve.attached {
             Some((which, _)) => self.bridge.line(which),
-            None => None,
+            // What it wants may be one that its publisher here is yet to end.
+            None => if self.local.is_some() { self.bridge.line(Which::Primary) } else { None },
         };
         let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
         let (serving, closes, coalescer) = (&mut serve.serving, &self.closes, &mut self.coalescer);
@@ -894,7 +1135,7 @@ impl Parts {
         let next = TrackBridge::new(self.names.broadcast.id(), self.names.track.id());
         let bridge = std::mem::replace(&mut self.bridge, next);
         let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
-        let mut actions = bridge.close(&mut origin.routes, None, &mut desk);
+        let mut actions = bridge.close(&mut origin.routes, self.monitor.as_mut(), &mut desk);
         self.actions.append(&mut actions);
         // The next line numbers its sources from the start again, so nothing of these may stay.
         'actions: for _ in 0..self.actions.len() {
@@ -910,7 +1151,7 @@ impl Parts {
         let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
         let Some(serve) = self.readers.peer(reader) else { return };
         let (None, Some(ask)) = (serve.attached, serve.serving.ask()) else { return };
-        match self.bridge.attach(Some(serve.peer), ask, None, &mut origin.routes, None, &mut desk) {
+        match self.bridge.attach(Some(serve.peer), ask, None, &mut origin.routes, self.monitor.as_mut(), &mut desk) {
             Attached::To(which) => {
                 serve.attached = Some((which, ask));
                 self.is_awake = true;
@@ -930,17 +1171,86 @@ impl Parts {
             let Some(action) = self.bridge.action() else { break };
             self.actions.push_back(action);
         }
+        // Most of what happens to a track is live, and nobody waits for a fetch.
+        if !self.coalescer.is_idle() || !self.pulls.is_idle() {
+            self.bring(now);
+        }
+        if self.monitor.is_some() {
+            self.look_after();
+        }
+        if let Some(rider) = self.rider {
+            let told = self.standing();
+            if told != rider.told {
+                self.rider = Some(Rider { told, ..rider });
+                self.is_rider_due = true;
+            }
+        }
+        !self.actions.is_empty() || !self.calls.is_empty() || !self.probing.is_empty() || self.is_due || self.is_late
+    }
+
+    /// Brings those who wait for a fetch and whoever answers it together.
+    fn bring(&mut self, now: Instant) {
         let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
         'pump: for _ in 0..MAX_STEPS {
-            if !pump(&mut self.readers, &mut self.coalescer, &mut self.fetches, &mut self.polled, &mut desk) {
+            if !pump(&mut self.readers, &mut self.coalescer, &mut self.pulls, &mut self.polled, &mut desk) {
                 break;
             }
         }
         'calls: for _ in 0..MAX_STEPS {
-            let Some(call) = self.fetches.call() else { break };
+            let Some(call) = self.pulls.call() else { break };
             self.calls.push_back(call);
         }
-        !self.actions.is_empty() || !self.calls.is_empty() || self.is_due
+    }
+
+    /// Whether it is known what the track is, and whether it is over, as its publisher said or not.
+    fn standing(&self) -> (bool, bool, bool) {
+        let (has_ended, has_failed) = match self.bridge.line(Which::Primary) {
+            Some(line) => (line.has_ended(), line.status() == Status::Failed),
+            None => (false, false),
+        };
+        (self.info.is_some(), has_ended, has_failed)
+    }
+
+    fn is_unread(&self) -> bool {
+        self.readers.count() == 0 && self.rider.is_none()
+    }
+
+    fn pair(&mut self, number: u32, cast: &mut Cast, origin: &mut Origin, now: Instant) {
+        self.is_rider_due = false;
+        let wants = cast.rides().map(|priority| Ask { priority, max_delay: Some(Duration::ZERO) });
+        let before = self.rider.map(|rider| rider.ask);
+        let (bridge, monitor, mut desk) = self.desk(now);
+        match (before, wants) {
+            (None, Some(ask)) => {
+                bridge.attach(None, ask, None, &mut origin.routes, monitor, &mut desk);
+                self.is_awake = true;
+            }
+            (Some(before), Some(ask)) => {
+                if before != ask {
+                    bridge.update(Which::Primary, before, ask);
+                }
+            }
+            (Some(ask), None) => {
+                bridge.detach(Which::Primary, None, ask, &mut origin.routes, &mut desk);
+            }
+            (None, None) => {}
+        }
+        let told = self.standing();
+        self.rider = wants.map(|ask| Rider { ask, told });
+        // There a datagram has a number and no time.
+        let info = self.info.map(|info| DatagramsInfo { priority: info.priority, timescale: 0 });
+        let (_, has_ended, has_failed) = told;
+        cast.paired(info, has_ended, has_failed);
+        self.sync(number, origin);
+    }
+
+    /// Takes what the monitor wants done.
+    fn look_after(&mut self) {
+        if let Some(monitor) = &mut self.monitor {
+            'probes: for probe in monitor.probes() {
+                self.probing.push_back(probe);
+            }
+        }
     }
 
     /// Does what needs the routes.
@@ -953,10 +1263,141 @@ impl Parts {
             let Some(call) = self.calls.pop_front() else { break };
             self.call(number, call, origin);
         }
+        if std::mem::take(&mut self.is_late) {
+            if let Some(monitor) = &mut self.monitor {
+                monitor.timeout(now, &mut origin.routes);
+            }
+            self.look_after();
+        }
+        'probes: for _ in 0..MAX_STEPS {
+            let Some(probe) = self.probing.pop_front() else { break };
+            self.look_at(probe, origin, now);
+            self.look_after();
+        }
+        if self.is_ended {
+            self.delist(number, origin);
+        }
         if std::mem::take(&mut self.is_due) {
+            self.want(number, origin, now);
             self.describe(number, origin);
         }
         self.sync(number, origin);
+    }
+
+    fn usage(&self) -> Usage {
+        let counts = self.shard.counts();
+        Usage {
+            used: self.shard.used(),
+            charged: self.shard.charged(),
+            hits: counts.hits,
+            misses: counts.misses,
+            evictions: counts.evictions,
+        }
+    }
+
+    /// Whether the governor has to hear of the shard, once each time.
+    fn owes(&mut self) -> bool {
+        if !self.is_governed || self.is_owing {
+            return false;
+        }
+        let counts = self.shard.counts();
+        let more = self.shard.charged().saturating_sub(self.reported.charged);
+        let looks = counts.hits.saturating_sub(self.reported.hits).saturating_add(counts.misses.saturating_sub(self.reported.misses));
+        self.is_owing = more > self.shard.capacity() / 8 && more >= MIN_REPORT || looks >= MIN_LOOKS;
+        self.is_owing
+    }
+
+    /// Its broadcast lists it no more.
+    fn delist(&mut self, number: u32, origin: &mut Origin) {
+        let is_ended = std::mem::take(&mut self.is_ended);
+        if std::mem::take(&mut self.is_listed) {
+            origin.delist(number, TrackKind::Groups, is_ended);
+        }
+    }
+
+    /// Has a peer say what it has of the track, for the monitor.
+    fn look_at(&mut self, probe: Probe, origin: &mut Origin, now: Instant) {
+        match probe {
+            Probe::Open { probe, track: _, peer } => match origin.conn_of(peer) {
+                Some(conn) if origin.can_bring(peer, Kind::Sizes) => {
+                    self.probe = Some((probe, conn, None));
+                    self.errands.push_back((conn, Errand::Probe { probe }));
+                }
+                // It has no way to say so without all of the track.
+                _ => self.unprobed(probe, now),
+            },
+            Probe::Close { probe } => {
+                let Some((it, conn, sub)) = self.probe else { return };
+                if it != probe {
+                    return;
+                }
+                self.probe = None;
+                if let Some(sub) = sub {
+                    self.errands.push_back((conn, Errand::Unsubscribe { sub }));
+                    return;
+                }
+                'errands: for _ in 0..self.errands.len() {
+                    let Some((conn, errand)) = self.errands.pop_front() else { break };
+                    if !matches!(&errand, Errand::Probe { probe: of } if *of == probe) {
+                        self.errands.push_back((conn, errand));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the routes have the track come from here.
+    fn is_here(&self, origin: &mut Origin) -> bool {
+        matches!(origin.routes.answer(self.names.broadcast.id(), None), Answer::Local(_))
+    }
+
+    /// Whether a name without groups may still have datagrams. A peer that has both on one subscription refused both.
+    fn may_have_datagrams(&self, origin: &mut Origin) -> bool {
+        match origin.routes.answer(self.names.broadcast.id(), None) {
+            Answer::Local(_) => true,
+            Answer::Upstream(peer, _) => origin.can_bring(peer, Kind::Datagrams),
+            _ => false,
+        }
+    }
+
+    /// Has the publisher here know whether anyone waits for it to make the track.
+    fn want(&mut self, number: u32, origin: &mut Origin, now: Instant) {
+        if self.local.is_some() {
+            return;
+        }
+        let is_here = self.is_here(origin);
+        if !is_here && (self.unmade.is_some() || !self.held.is_empty()) {
+            // The broadcast is over, so nobody here ever makes it.
+            if let Some(source) = self.unmade.take() {
+                let (bridge, monitor, mut desk) = self.desk(now);
+                bridge.closed(source, &mut origin.routes, monitor, &mut desk);
+            }
+            'held: for fetch in std::mem::take(&mut self.held) {
+                self.calls.push_back(Call::Open { fetch });
+            }
+        }
+        let is_asked = self.info.is_none() && self.asking.iter().any(|it| !it.is_refused);
+        if is_here && (self.unmade.is_some() || !self.held.is_empty() || is_asked) {
+            if !std::mem::replace(&mut self.is_requested, true) {
+                self.requests.push_back(Request::Make);
+            }
+            // That is over with the broadcast.
+            self.watch(number, None, false, origin);
+        } else {
+            self.unrequest();
+        }
+    }
+
+    /// Nobody waits any more for the track to be made.
+    fn unrequest(&mut self) {
+        if !std::mem::take(&mut self.is_requested) {
+            return;
+        }
+        let count = self.requests.len();
+        self.requests.retain(|it| *it != Request::Make);
+        if self.requests.len() == count {
+            self.requests.push_back(Request::Unmade);
+        }
     }
 
     fn take(&mut self, action: Action, origin: &mut Origin, now: Instant) {
@@ -964,8 +1405,8 @@ impl Parts {
             Action::Subscribe { source, via: Via::Peer(peer, node), start, ask } => match origin.conn_of(peer) {
                 Some(conn) => self.errands.push_back((conn, Errand::Subscribe { source, start, ask, node })),
                 None => {
-                    let (bridge, _, mut desk) = self.desk(now);
-                    bridge.failed(source, &mut origin.routes, None, &mut desk);
+                    let (bridge, monitor, mut desk) = self.desk(now);
+                    bridge.failed(source, &mut origin.routes, monitor, &mut desk);
                 }
             },
             Action::Subscribe { source, via: Via::Local(_), .. } => {
@@ -973,9 +1414,8 @@ impl Parts {
                     self.local = Some(source);
                     self.opened(source, &mut origin.routes, now);
                 } else {
-                    // TODO: ask the publisher for a track that it has not made yet.
-                    let (bridge, _, mut desk) = self.desk(now);
-                    bridge.failed(source, &mut origin.routes, None, &mut desk);
+                    self.unmade = Some(source);
+                    self.is_due = true;
                 }
             }
             Action::Update { source, ask } => {
@@ -995,6 +1435,11 @@ impl Parts {
                 }
             }
             Action::Unsubscribe { source } => {
+                if self.unmade == Some(source) {
+                    self.unmade = None;
+                    self.is_due = true;
+                    return;
+                }
                 'sources: for at in 0..self.sources.len() {
                     if self.sources[at].feed.source() == source {
                         self.errands.push_back((self.sources[at].conn, Errand::Unsubscribe { sub: self.sources[at].sub }));
@@ -1024,7 +1469,7 @@ impl Parts {
     /// Passes on what a fetch wants.
     fn call(&mut self, number: u32, call: Call, origin: &mut Origin) {
         match call {
-            Call::Open { fetch, range } => self.fetch(number, fetch, range, origin),
+            Call::Open { fetch } => self.fetch(number, fetch, origin),
             Call::Bound { fetch, range } => match self.fetching.get(&fetch).copied() {
                 Some((conn, sub)) => self.errands.push_back((conn, Errand::Bound { sub, range })),
                 None => {
@@ -1051,7 +1496,8 @@ impl Parts {
                     return;
                 }
                 // Nobody was asked yet, and nobody is.
-                self.waiting.retain(|it| it.0 != fetch);
+                self.waiting.retain(|it| *it != fetch);
+                self.held.retain(|it| *it != fetch);
                 'errands: for _ in 0..self.errands.len() {
                     let Some((conn, errand)) = self.errands.pop_front() else { break };
                     if !matches!(&errand, Errand::Fetch { fetch: of, .. } if *of == fetch) {
@@ -1064,11 +1510,6 @@ impl Parts {
 
     /// The range of a fetch that no session was asked for yet.
     fn queued(&mut self, fetch: u64) -> Option<&mut Range> {
-        'waiting: for (of, range) in self.waiting.iter_mut() {
-            if *of == fetch {
-                return Some(range);
-            }
-        }
         'errands: for (_, errand) in self.errands.iter_mut() {
             if let Errand::Fetch { fetch: of, range, .. } = errand {
                 if *of == fetch {
@@ -1080,7 +1521,7 @@ impl Parts {
     }
 
     /// Finds whom a fetch goes to: never to a peer that waits for it, as long as there is another way.
-    fn fetch(&mut self, number: u32, fetch: u64, range: Range, origin: &mut Origin) {
+    fn fetch(&mut self, number: u32, fetch: u64, origin: &mut Origin) {
         let id = self.names.broadcast.id();
         let mut asker = None;
         let mut answer = origin.routes.answer(id, None);
@@ -1116,15 +1557,31 @@ impl Parts {
         let (conn, node) = match answer {
             Answer::Upstream(peer, node) => (origin.conn_of(peer), node),
             Answer::Waiting => {
-                self.waiting.push((fetch, range));
+                self.waiting.push(fetch);
                 self.watch(number, asker, asker.is_some(), origin);
+                return;
+            }
+            Answer::Local(_) => {
+                if self.local.is_none() {
+                    self.held.push(fetch);
+                    self.is_due = true;
+                } else if self.is_handled {
+                    self.pulls.give(fetch, By::Here, self.bridge.line(Which::Primary));
+                } else {
+                    // Its publisher is here, and doesn't have it any more.
+                    self.pulls.failed(fetch, &mut self.slab);
+                }
                 return;
             }
             _ => (None, None),
         };
         match conn {
-            Some(conn) => self.errands.push_back((conn, Errand::Fetch { fetch, range, node })),
-            None => self.fetches.failed(fetch, &mut self.slab),
+            Some(conn) => {
+                if let Some(range) = self.pulls.give(fetch, By::Wire, None) {
+                    self.errands.push_back((conn, Errand::Fetch { fetch, range, node }));
+                }
+            }
+            None => self.pulls.failed(fetch, &mut self.slab),
         }
     }
 
@@ -1138,7 +1595,7 @@ impl Parts {
             self.look_again(origin);
         }
         let ticket = origin.routes.watch(self.names.broadcast.id(), asker);
-        origin.waits.insert(ticket.id(), number);
+        origin.awaits(ticket.id(), number);
         self.is_for_routing = is_routing;
         if let Some(before) = self.ticket.replace(ticket) {
             origin.routes.cancel(before);
@@ -1148,12 +1605,12 @@ impl Parts {
     /// Whoever waits for a way looks for one again.
     fn look_again(&mut self, origin: &mut Origin) {
         if let Some(ticket) = self.ticket.take() {
-            origin.waits.remove(&ticket.id());
+            origin.unawaits(ticket.id());
             origin.routes.cancel(ticket);
         }
         self.is_due = true;
-        'waiting: for (fetch, range) in std::mem::take(&mut self.waiting) {
-            self.calls.push_back(Call::Open { fetch, range });
+        'waiting: for fetch in std::mem::take(&mut self.waiting) {
+            self.calls.push_back(Call::Open { fetch });
         }
     }
 
@@ -1188,6 +1645,8 @@ impl Parts {
                     self.watch(number, Some(peer), is_routing, origin);
                     continue;
                 }
+                // It comes with the track.
+                Answer::Local(_) if self.is_requested => continue,
                 _ => (None, None),
             };
             if let Some(upstream) = upstream {
@@ -1228,26 +1687,43 @@ impl Parts {
                 if let Some(retune) = retune {
                     session.wire.retune(sub, retune);
                 }
-                session.uses.insert(sub, Use { number, fetch: None });
+                session.uses.insert(sub, Use { number, fetch: None, probe: None, is_cast: false });
                 let mut feed = Feed::new(source, start, session.wire.is_counted());
                 if let Some(info) = self.info {
                     let is_meta = self.wanted.is_meta;
-                    let (bridge, _, mut desk) = self.desk(now);
-                    feed.described(described(&info, is_meta), bridge, &mut origin.routes, None, &mut desk);
+                    let (bridge, monitor, mut desk) = self.desk(now);
+                    feed.described(described(&info, is_meta), bridge, &mut origin.routes, monitor, &mut desk);
                 }
-                self.sources.push(Source { conn, sub, feed, refresh: None });
+                let is_told = !session.wire.is_counted();
+                self.sources.push(Source { conn, sub, feed, refresh: None, is_told, cut: Vec::new() });
                 self.ask_refresh();
+            }
+            Errand::Probe { probe } => {
+                if self.probe != Some((probe, conn, None)) {
+                    return;
+                }
+                let wanted = Wanted { is_meta: true, ..self.wanted(None) };
+                let (range, _) = feed::range(From::Latest, NOBODY);
+                let sub = session.wire.subscribe(&wanted, range, self.info.as_ref());
+                session.uses.insert(sub, Use { number, fetch: None, probe: Some(probe), is_cast: false });
+                self.probe = Some((probe, conn, Some(sub)));
             }
             Errand::Retune { sub, retune } => session.wire.retune(sub, retune),
             Errand::Unsubscribe { sub } => {
+                // All that it wanted may have come before it hears what that is.
+                if self.info.is_none() {
+                    if let Some(info) = session.coming_info(sub) {
+                        self.known(info, &mut origin.routes, now);
+                    }
+                }
                 session.uses.remove(&sub);
                 session.wire.unsubscribe(sub);
             }
             Errand::Refresh { sub, key } => session.wire.refresh(sub, key),
             Errand::Fetch { fetch, range, node } => {
-                self.fetches.count(session.wire.is_counted());
+                self.pulls.wire.count(session.wire.is_counted());
                 let sub = session.wire.subscribe(&self.wanted(node), range, self.info.as_ref());
-                session.uses.insert(sub, Use { number, fetch: Some(fetch) });
+                session.uses.insert(sub, Use { number, fetch: Some(fetch), probe: None, is_cast: false });
                 self.fetching.insert(fetch, (conn, sub));
                 // Those of this very peer have to know, if any came to wait for it since.
                 self.polled.append(&mut self.coalescer.readers(fetch));
@@ -1258,7 +1734,7 @@ impl Parts {
                     return;
                 }
                 let sub = session.wire.track(&self.wanted(node));
-                session.uses.insert(sub, Use { number, fetch: None });
+                session.uses.insert(sub, Use { number, fetch: None, probe: None, is_cast: false });
                 self.asked = Some((conn, Some(sub)));
             }
             Errand::Describe => {
@@ -1275,15 +1751,23 @@ impl Parts {
                     let Asking { conn: _, peer: _, is_routing: _, is_refused: _, reply } = self.asking.remove(at);
                     let (stream, permit) = reply.into_parts();
                     session.requests.remove(&stream);
-                    session.wire.describe(stream, &info, &origin.routes, &permit);
+                    let is_told = session.wire.describe(stream, &info, &origin.routes, &permit);
+                    if is_told && session.wire.is_track_open(stream) {
+                        session.aside(number, Aside::Hold { stream }, origin);
+                    }
                     origin.dismiss(permit);
                 }
             }
             Errand::Refuse { request, why } => {
                 // It may be gone since.
                 if session.requests.contains_key(&request) {
-                    session.wire.refuse(request, why);
                     self.gone(session, request, origin, now);
+                    if why != Refusal::Unauthorized && session.wire.has_legacy_datagrams() && self.may_have_datagrams(origin) {
+                        // There may be a datagram track of this name, which is all the same there.
+                        session.aside(number, Aside::Ask { stream: request }, origin);
+                    } else {
+                        session.wire.refuse(request, why);
+                    }
                 }
             }
         }
@@ -1303,7 +1787,7 @@ impl Parts {
         }
         let mut uses = Vec::new();
         for (sub, it) in session.uses.iter() {
-            if it.number == number {
+            if it.number == number && !it.is_cast {
                 uses.push((*sub, it.fetch));
             }
         }
@@ -1326,10 +1810,11 @@ impl Parts {
             }
             match errand {
                 Errand::Subscribe { source, .. } => {
-                    let (bridge, _, mut desk) = self.desk(now);
-                    bridge.closed(source, &mut origin.routes, None, &mut desk);
+                    let (bridge, monitor, mut desk) = self.desk(now);
+                    bridge.closed(source, &mut origin.routes, monitor, &mut desk);
                 }
-                Errand::Fetch { fetch, .. } => self.fetches.failed(fetch, &mut self.slab),
+                Errand::Probe { probe } => self.unprobed(probe, now),
+                Errand::Fetch { fetch, range, .. } => self.pulls.moved(fetch, Some(range), &mut self.slab),
                 _ => {}
             }
         }
@@ -1340,12 +1825,23 @@ impl Parts {
 
     // ---- The publisher
 
+    /// Whether a frame of the track may say this of its size.
+    fn fits(&self, inflated_size: Option<u32>) -> bool {
+        self.info.is_some_and(|info| (info.compression == Compression::Deflate) == inflated_size.is_some())
+    }
+
+    /// Nobody here has what isn't held any more.
+    fn unhandle(&mut self) {
+        self.is_handled = false;
+        self.pulls.unhandle(&mut self.slab);
+    }
+
     fn opened(&mut self, source: u64, routes: &mut RouteNode, now: Instant) {
         let Some(info) = self.info else { return };
         let live_key = self.bridge.line(Which::Primary).and_then(|line| line.live_key()).flatten();
         let Described { info, timescale, max_age } = described(&info, false);
-        let (bridge, _, mut desk) = self.desk(now);
-        bridge.opened(source, Opening { info, live_key, timescale, max_age, has_ended: false }, routes, None, &mut desk);
+        let (bridge, monitor, mut desk) = self.desk(now);
+        bridge.opened(source, Opening { info, live_key, timescale, max_age, has_ended: false }, routes, monitor, &mut desk);
     }
 }
 
@@ -1376,13 +1872,49 @@ impl Track {
         if self.is_open { Some(self.parts.get_mut()) } else { None }
     }
 
+    /// Has the governor say what the track may cache from now on, instead of the capacity that it was made with, and hear what it
+    /// does. For a new track, for [`Wake::Governor`], and for [`Governor::next`].
+    pub fn govern(&mut self, governor: &mut Governor) {
+        let number = self.number;
+        let Some(parts) = self.parts() else { return };
+        parts.is_governed = true;
+        parts.is_owing = false;
+        let cap = governor.visit(number, parts.usage());
+        if cap != parts.shard.capacity() {
+            parts.shard.resize(cap, &mut parts.slab);
+        }
+        parts.reported = parts.usage();
+        governor.report(number, parts.reported);
+    }
+
+    /// What its cache has and did.
+    pub fn cached(&self) -> Totals {
+        if !self.is_open {
+            return Totals { used: 0, capacity: 0, charged: 0, hits: 0, misses: 0, evictions: 0 };
+        }
+        let parts = self.parts.get();
+        let Usage { used, charged, hits, misses, evictions } = parts.usage();
+        Totals { used, capacity: parts.shard.capacity(), charged, hits, misses, evictions }
+    }
+
+    /// The track caches nothing any more. Call it before [`Track::close`], or its last counts are lost.
+    pub fn ungovern(&mut self, governor: &mut Governor) {
+        let number = self.number;
+        let Some(parts) = self.parts() else { return };
+        if std::mem::take(&mut parts.is_governed) {
+            parts.shard.resize(0, &mut parts.slab);
+            governor.report(number, parts.usage());
+            governor.leave(number);
+        }
+    }
+
     /// Whether nobody reads it or wants anything of it, nor brings it.
     pub fn is_idle(&self) -> bool {
         if !self.is_open {
             return true;
         }
         let parts = self.parts.get();
-        parts.readers.count() == 0
+        parts.is_unread()
             && parts.asking.is_empty()
             && parts.asked.is_none()
             && parts.local.is_none()
@@ -1400,9 +1932,24 @@ impl Track {
         self.parts.get().readers.places.iter().filter(|it| matches!(it, Some(Place { reading: Reading::Peer(_), .. }))).count()
     }
 
+    /// What the publisher here has to hear next.
+    pub fn request(&mut self) -> Option<Request> {
+        let parts = self.parts()?;
+        match parts.requests.pop_front() {
+            Some(request) => Some(request),
+            None => parts.pulls.request(),
+        }
+    }
+
     /// Whom to wake: all that were owed it since the last call.
     pub fn woken(&mut self) -> Option<Wake> {
         let parts = self.parts()?;
+        if std::mem::take(&mut parts.is_rider_due) {
+            return Some(Wake::Cast);
+        }
+        if parts.owes() {
+            return Some(Wake::Governor);
+        }
         'woken: for _ in 0..usize::MAX {
             let reader = match parts.woken.pop() {
                 Some(owed) => usize::try_from(owed.settle()).ok()?,
@@ -1440,13 +1987,31 @@ impl Track {
         if !self.is_open {
             return None;
         }
-        Some(self.parts.get().timers.first()?.0)
+        let parts = self.parts.get();
+        let mut due = parts.timers.first().map(|it| it.0);
+        if let Some((_, _, until)) = parts.cut.first().copied() {
+            due = Some(due.unwrap_or(until).min(until));
+        }
+        'sources: for at in 0..parts.sources.len() {
+            if let Some((_, until)) = parts.unnamed(at) {
+                due = Some(due.unwrap_or(until).min(until));
+            }
+        }
+        let late = parts.monitor.as_ref().and_then(|monitor| monitor.deadline()).and_then(nanos);
+        match (due, late) {
+            (Some(due), Some(late)) => Some(due.min(late)),
+            (due, late) => due.or(late),
+        }
     }
 
-    /// Has the readers look again that waited for more of a live group which nobody wants any more now that so much time went by.
+    /// Has the readers look again that waited for more of a live group which nobody wants any more now that so much time went by,
+    /// and looks whether the source is still the best.
     pub fn clock(&mut self, now: u64) {
         if let Some(parts) = self.parts() {
             parts.clock(now);
+            if parts.monitor.as_ref().and_then(|monitor| monitor.deadline()).and_then(nanos).is_some_and(|at| at <= now) {
+                parts.is_late = true;
+            }
         }
     }
 
@@ -1457,7 +2022,7 @@ impl Track {
             return false;
         }
         let parts = self.parts.get();
-        parts.is_awake && parts.readers.count() == 0 && parts.local.is_none()
+        parts.is_awake && parts.is_unread() && parts.local.is_none()
     }
 
     /// Nothing of it comes from elsewhere until someone reads it again. What is cached stays.
@@ -1500,8 +2065,8 @@ impl Track {
             parts.look_again(origin);
             return;
         }
-        let (bridge, _, mut desk) = parts.desk(Instant::from_nanos(now));
-        bridge.woken(ticket, &mut origin.routes, None, &mut desk);
+        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
+        bridge.woken(ticket, &mut origin.routes, monitor, &mut desk);
         parts.sync(number, origin);
     }
 
@@ -1513,61 +2078,150 @@ impl Track {
         }
     }
 
+    /// Has the datagram track of this one's number know what it has to of the subscription that brings both, and has that go on for
+    /// as long as that one wants it. For [`Wake::Cast`], and for [`Cast::is_unpaired`].
+    pub fn pair(&mut self, cast: &mut Cast, origin: &mut Origin, now: u64) {
+        let number = self.number;
+        if cast.number() != number {
+            return;
+        }
+        if let Some(parts) = self.parts() {
+            parts.pair(number, cast, origin, Instant::from_nanos(now));
+        }
+    }
+
     // ---- The publisher
 
-    /// Someone here publishes it. Its keys count `timescale` ticks a second, or nothing with 0.
+    /// Someone here publishes it. Its keys count `timescale` ticks a second, or nothing with 0. The broadcast lists it until it is
+    /// over.
     pub fn publish(&mut self, origin: &mut Origin, priority: i8, timescale: u64, max_age: Option<u64>, is_deflated: bool, now: u64) -> bool {
+        self.make(origin, priority, timescale, max_age, is_deflated, true, now)
+    }
+
+    /// The same, for one that is there only since someone [asked](Request::Make) for it, and which the broadcast never lists.
+    pub fn accept(&mut self, origin: &mut Origin, priority: i8, timescale: u64, max_age: Option<u64>, is_deflated: bool, now: u64) -> bool {
+        self.make(origin, priority, timescale, max_age, is_deflated, false, now)
+    }
+
+    fn make(
+        &mut self,
+        origin: &mut Origin,
+        priority: i8,
+        timescale: u64,
+        max_age: Option<u64>,
+        is_deflated: bool,
+        is_listed: bool,
+        now: u64,
+    ) -> bool {
         let number = self.number;
         let Some(parts) = self.parts() else { return false };
         if parts.local.is_some() {
             return false;
         }
         let now = Instant::from_nanos(now);
-        parts.info = Some(TrackInfo {
+        let info = TrackInfo {
             priority,
             max_age: max_age.map(Duration::from_nanos),
             timescale,
             refresh_ratio: None,
             refresh_interval: None,
             compression: if is_deflated { Compression::Deflate } else { Compression::None },
-        });
+        };
+        // What the track is never changes.
+        if parts.info.is_none() {
+            parts.info = Some(info);
+        }
         parts.is_due = true;
-        parts.local = Some(u64::MAX);
-        let (bridge, _, mut desk) = parts.desk(now);
-        bridge.attach(None, NOBODY, None, &mut origin.routes, None, &mut desk);
+        parts.is_requested = false;
+        parts.requests.clear();
+        parts.wished = None;
+        if is_listed {
+            parts.is_listed = true;
+            origin.enlist(number, Listed::Groups(info));
+        }
+        let unmade = parts.unmade.take();
+        parts.local = Some(unmade.unwrap_or(u64::MAX));
+        if let Some(source) = unmade {
+            parts.opened(source, &mut origin.routes, now);
+        }
+        'held: for fetch in std::mem::take(&mut parts.held) {
+            parts.calls.push_back(Call::Open { fetch });
+        }
+        let (bridge, monitor, mut desk) = parts.desk(now);
+        bridge.attach(None, NOBODY, None, &mut origin.routes, monitor, &mut desk);
+        parts.ask_refresh();
         parts.step(now);
         parts.carry(number, origin, now);
         true
+    }
+
+    /// The publisher here doesn't make the track that it was [asked](Request::Make) for. Whoever waits for that is told so, and
+    /// whoever comes later asks again.
+    pub fn refuse(&mut self, origin: &mut Origin, now: u64) {
+        let Some(parts) = self.parts() else { return };
+        if parts.local.is_some() || !std::mem::take(&mut parts.is_requested) {
+            return;
+        }
+        parts.requests.clear();
+        parts.is_due = true;
+        if let Some(source) = parts.unmade.take() {
+            let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
+            bridge.failed(source, &mut origin.routes, monitor, &mut desk);
+        }
+        'held: for fetch in std::mem::take(&mut parts.held) {
+            parts.pulls.failed(fetch, &mut parts.slab);
+        }
+        'asking: for it in parts.asking.iter_mut() {
+            if !std::mem::replace(&mut it.is_refused, true) {
+                parts.errands.push_back((it.conn, Errand::Refuse { request: it.reply.stream(), why: Refusal::NotFound }));
+            }
+        }
+    }
+
+    /// Whoever publishes the track gives it up, though it isn't over. Its readers are told so, and whoever comes later asks for it
+    /// again.
+    pub fn quit(&mut self, origin: &mut Origin, now: u64) {
+        let number = self.number;
+        let Some(parts) = self.parts() else { return };
+        let Some(source) = parts.local.take() else { return };
+        parts.is_due = true;
+        parts.delist(number, origin);
+        parts.unhandle();
+        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
+        bridge.closed(source, &mut origin.routes, monitor, &mut desk);
+        bridge.detach(Which::Primary, None, NOBODY, &mut origin.routes, &mut desk);
+        // What is left of it here goes with its readers.
+        parts.is_awake = true;
     }
 
     /// A group begins. False if nobody has a use for it.
     pub fn open(&mut self, key: u64, prev: Prev, now: u64) -> bool {
         let Some(parts) = self.parts() else { return false };
         let (Some(source), Some(id)) = (parts.local, Id::new(key, prev)) else { return false };
-        let (bridge, _, mut desk) = parts.desk(Instant::from_nanos(now));
+        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
         bridge.open(source, id, 0, &mut desk) == Took::Kept
     }
 
-    /// The next frame of a group.
-    pub fn append(&mut self, key: u64, ts: u64, bytes: &[u8], now: u64) -> Wrote {
+    /// The next frame of a group, as it goes over the wire. On a deflated track, `inflated_size` is how long it is without that.
+    pub fn append(&mut self, key: u64, ts: u64, bytes: &[u8], inflated_size: Option<u32>, now: u64) -> Wrote {
         let Some(parts) = self.parts() else { return Wrote::Unwanted };
         let Some(source) = parts.local else { return Wrote::Unwanted };
-        let payload = Payload::copy(&mut parts.slab, bytes);
-        let (bridge, _, mut desk) = parts.desk(Instant::from_nanos(now));
+        let payload = if parts.fits(inflated_size) { Payload::copy(&mut parts.slab, bytes) } else { None };
+        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
         let Some(payload) = payload else {
             // Without this frame, none that follows may take its place.
             bridge.end(source, key, Finish::Cut, &mut desk);
             return Wrote::Cut;
         };
-        let frame = Frame { ts, payload, inflated_size: None, ext: None };
-        if bridge.frame(source, key, frame, None, &mut desk) == Took::Kept { Wrote::Kept } else { Wrote::Unwanted }
+        let frame = Frame { ts, payload, inflated_size, ext: None };
+        if bridge.frame(source, key, frame, monitor, &mut desk) == Took::Kept { Wrote::Kept } else { Wrote::Unwanted }
     }
 
     /// The group has all of its frames.
     pub fn end(&mut self, key: u64, finish: Finish, now: u64) {
         let Some(parts) = self.parts() else { return };
         let Some(source) = parts.local else { return };
-        let (bridge, _, mut desk) = parts.desk(Instant::from_nanos(now));
+        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
         bridge.end(source, key, finish, &mut desk);
     }
 
@@ -1575,7 +2229,7 @@ impl Track {
     pub fn skip(&mut self, key: u64, prev: Prev, now: u64) {
         let Some(parts) = self.parts() else { return };
         let (Some(source), Some(id)) = (parts.local, Id::new(key, prev)) else { return };
-        let (bridge, _, mut desk) = parts.desk(Instant::from_nanos(now));
+        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
         bridge.skip(source, id, &mut desk);
     }
 
@@ -1583,8 +2237,96 @@ impl Track {
     pub fn finish(&mut self, last_key: Option<u64>, end_ts: Option<u64>, now: u64) {
         let Some(parts) = self.parts() else { return };
         let Some(source) = parts.local else { return };
-        let (bridge, _, mut desk) = parts.desk(Instant::from_nanos(now));
-        bridge.finish(source, TrackEnd { last_key, end_ts }, None, &mut desk);
+        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
+        bridge.finish(source, TrackEnd { last_key, end_ts }, monitor, &mut desk);
+        if parts.is_listed {
+            parts.is_ended = true;
+            parts.is_due = true;
+        }
+    }
+
+    // ---- What isn't held here any more
+
+    /// From now on the publisher here has a handler for the groups that aren't held any more, which gets each
+    /// [`Request::Open`]. Without one, nobody has them.
+    pub fn handle(&mut self, is_handled: bool) {
+        let Some(parts) = self.parts() else { return };
+        if is_handled && parts.local.is_some() {
+            parts.is_handled = true;
+        } else {
+            parts.unhandle();
+        }
+    }
+
+    /// Where a fetch starts, which may be known long before its first group is: with this one, or with none. None that follows is
+    /// at `end` or above. That is all there is to say to one that is a probe.
+    pub fn locate(&mut self, fetch: u64, start: Option<u64>, end: Option<u64>, now: u64) {
+        let Some(parts) = self.parts() else { return };
+        parts.pulls.resolve(fetch, start, end, parts.bridge.line(Which::Primary), &mut parts.slab);
+        parts.step(Instant::from_nanos(now));
+    }
+
+    /// A fetch goes on with this group, from its frame `first` on. The one before it may still be open.
+    pub fn open_past(&mut self, fetch: u64, key: u64, prev: Prev, first: u64, now: u64) -> Wrote {
+        let Some(parts) = self.parts() else { return Wrote::Unwanted };
+        match parts.pulls.pause_of(fetch) {
+            None => return Wrote::Unwanted,
+            Some(Pause::None) => {}
+            Some(Pause::Opens | Pause::All) => return Wrote::Paused,
+        }
+        parts.pulls.open_group(fetch, key, cached(prev), first, parts.bridge.line(Which::Primary), &mut parts.slab);
+        parts.step(Instant::from_nanos(now));
+        Wrote::Kept
+    }
+
+    /// The next frame of a group of a fetch, which its readers get at once.
+    pub fn append_past(&mut self, fetch: u64, key: u64, ts: u64, bytes: &[u8], inflated_size: Option<u32>, now: u64) -> Wrote {
+        let Some(parts) = self.parts() else { return Wrote::Unwanted };
+        match parts.pulls.pause_of(fetch) {
+            None => return Wrote::Unwanted,
+            Some(Pause::All) => return Wrote::Paused,
+            Some(Pause::None | Pause::Opens) => {}
+        }
+        let is_kept = if parts.fits(inflated_size) {
+            parts.pulls.frame(fetch, key, ts, bytes, inflated_size, &mut parts.slab)
+        } else {
+            parts.pulls.end_group(fetch, key, State::Incomplete(Cut::Truncated), &mut parts.slab);
+            false
+        };
+        parts.step(Instant::from_nanos(now));
+        if is_kept { Wrote::Kept } else { Wrote::Cut }
+    }
+
+    /// A group of a fetch is over. With [`Finish::Closed`] nobody has more of it, and with [`Finish::Cut`] the handler may have it
+    /// another time.
+    pub fn end_past(&mut self, fetch: u64, key: u64, finish: Finish, now: u64) {
+        let Some(parts) = self.parts() else { return };
+        let state = match finish {
+            Finish::Whole { end_ts } => State::Complete { end_ts },
+            Finish::Closed => State::Incomplete(Cut::Declared),
+            Finish::Cut => State::Incomplete(Cut::Truncated),
+        };
+        parts.pulls.end_group(fetch, key, state, &mut parts.slab);
+        parts.step(Instant::from_nanos(now));
+    }
+
+    /// A fetch gets none of the groups from `start` up to `end`. If that is permanent, there are none. Otherwise the handler may
+    /// have them another time.
+    pub fn skip_past(&mut self, fetch: u64, start: u64, end: u64, permanent: bool, now: u64) {
+        let Some(parts) = self.parts() else { return };
+        parts.pulls.skip(fetch, start, end, permanent, parts.bridge.line(Which::Primary), &mut parts.slab);
+        parts.step(Instant::from_nanos(now));
+    }
+
+    /// A fetch has all that there is of it, or, if it `is_failed`, all that the handler can bring now.
+    pub fn end_fetch(&mut self, fetch: u64, is_failed: bool, now: u64) {
+        let Some(parts) = self.parts() else { return };
+        if is_failed {
+            parts.pulls.fail(fetch, &mut parts.slab);
+        } else {
+            parts.pulls.end(fetch, &mut parts.slab);
+        }
+        parts.step(Instant::from_nanos(now));
     }
 
     // ---- Readers here
@@ -1597,8 +2339,8 @@ impl Track {
         let at = parts.readers.next();
         let viewer = Viewer::new((at as u64).saturating_mul(WAITERS), want);
         let ask = viewer.ask;
-        let (bridge, _, mut desk) = parts.desk(now);
-        bridge.attach(None, ask, None, &mut origin.routes, None, &mut desk);
+        let (bridge, monitor, mut desk) = parts.desk(now);
+        bridge.attach(None, ask, None, &mut origin.routes, monitor, &mut desk);
         let place = Place { reading: Reading::Here(viewer), seat: None, due: None };
         if let Some(Place { reading, seat: _, due: _ }) = parts.readers.put(at, place) {
             // A free place has nobody.
@@ -1607,6 +2349,13 @@ impl Track {
         parts.is_awake = true;
         parts.sync(number, origin);
         Some(at)
+    }
+
+    /// A reader here wants a group to begin at this key or later, which only the publisher can do.
+    pub fn refresh(&mut self, key: u64) {
+        if let Some(parts) = self.parts() {
+            parts.want_group(key);
+        }
     }
 
     /// Has a reader want it otherwise from now on.
@@ -1676,13 +2425,37 @@ impl Track {
     pub fn unserve(&mut self, reader: usize, session: &mut Session, origin: &mut Origin, now: u64) {
         let number = self.number;
         let Some(parts) = self.parts() else { return };
+        let may_have_datagrams = parts.may_have_datagrams(origin);
         let Some(serve) = parts.readers.peer(reader) else { return };
         if serve.conn != session.conn {
             return;
         }
-        match serve.over {
-            Some(Did::Done) => session.wire.finish(serve.request),
-            _ => session.wire.refuse(serve.request, serve.why.unwrap_or(Refusal::Unroutable)),
+        let (request, priority) = (serve.request, serve.serving.ask().map_or(0, |ask| ask.priority));
+        // A version whose tracks have both kinds may ask for one that only has datagrams.
+        let is_alone = parts.info.is_none()
+            && serve.over != Some(Did::Done)
+            && serve.why != Some(Refusal::Unauthorized)
+            && session.wire.has_legacy_datagrams()
+            && !session.wire.is_fetch(request)
+            && may_have_datagrams;
+        if is_alone {
+            session.aside(number, Aside::Alone { request, priority }, origin);
+        } else {
+            match serve.over {
+                Some(Did::Done) => session.wire.finish(request),
+                _ => {
+                    // With a way to go it is the track that failed, and no other way would bring it.
+                    let why = match (serve.why, origin.routes.answer(parts.names.broadcast.id(), Some(serve.peer))) {
+                        (Some(why), _) => why,
+                        (None, Answer::Local(_) | Answer::Upstream(_, _)) => Refusal::Cancelled,
+                        (None, _) => Refusal::Unroutable,
+                    };
+                    session.wire.refuse(request, why);
+                }
+            }
+            if session.views.contains_key(&request) {
+                session.aside(number, Aside::Gone { request }, origin);
+            }
         }
         if let Some((_, request)) = parts.remove(reader, origin, Instant::from_nanos(now)) {
             session.requests.remove(&request);
@@ -1718,11 +2491,26 @@ impl Track {
             if !parts.is_fetching(fetch, conn, sub) {
                 return Heard::Stop;
             }
-            return parts.fetches.said(fetch, said, &mut parts.slab);
+            match said {
+                Response::Start { .. } | Response::End { .. } => {}
+                Response::Drop { start, end } | Response::Old { start, end, .. } | Response::Skip { start, end } => {
+                    parts.give_up_past(fetch, start, end);
+                }
+            }
+            return parts.pulls.wire.said(fetch, said, &mut parts.slab);
+        }
+        if let Some(at) = parts.source(conn, sub) {
+            match said {
+                Response::Start { .. } => {}
+                Response::End { .. } => parts.give_up(at, 0, u64::MAX, now),
+                Response::Drop { start, end } | Response::Old { start, end, .. } | Response::Skip { start, end } => {
+                    parts.give_up(at, start, end, now);
+                }
+            }
         }
         let Some(at) = parts.source(conn, sub) else { return Heard::Stop };
         let mut desk = Desk { slab: &mut parts.slab, shard: &mut parts.shard, number: 0, now, woken: &mut parts.woken };
-        parts.sources[at].feed.said(said, &mut parts.bridge, routes, None, &mut desk)
+        parts.sources[at].feed.said(said, &mut parts.bridge, routes, parts.monitor.as_mut(), &mut desk)
     }
 
     pub(crate) fn come(&mut self, conn: u64, sub: u64, fetch: Option<u64>, key: u64, first: u64, now: Instant) -> Heard {
@@ -1731,11 +2519,11 @@ impl Track {
             if !parts.is_fetching(fetch, conn, sub) {
                 return Heard::Stop;
             }
-            return parts.fetches.open(fetch, key, first, &mut parts.slab);
+            return parts.pulls.wire.open(fetch, key, first, &mut parts.slab);
         }
         let Some(at) = parts.source(conn, sub) else { return Heard::Stop };
         let mut desk = Desk { slab: &mut parts.slab, shard: &mut parts.shard, number: 0, now, woken: &mut parts.woken };
-        parts.sources[at].feed.open(key, first, &mut parts.bridge, &mut desk)
+        parts.sources[at].feed.open(key, first, &mut parts.bridge, parts.monitor.as_mut(), &mut desk)
     }
 
     pub(crate) fn begin(
@@ -1754,11 +2542,11 @@ impl Track {
             if !parts.is_fetching(fetch, conn, sub) {
                 return Heard::Stop;
             }
-            return parts.fetches.begin(fetch, key, ts, len, inflated_size);
+            return parts.pulls.wire.begin(fetch, key, ts, len, inflated_size);
         }
         let Some(at) = parts.source(conn, sub) else { return Heard::Stop };
         let mut desk = Desk { slab: &mut parts.slab, shard: &mut parts.shard, number: 0, now, woken: &mut parts.woken };
-        parts.sources[at].feed.begin(key, ts, len, inflated_size, &mut parts.bridge, None, &mut desk)
+        parts.sources[at].feed.begin(key, ts, len, inflated_size, &mut parts.bridge, parts.monitor.as_mut(), &mut desk)
     }
 
     pub(crate) fn bytes(&mut self, conn: u64, sub: u64, fetch: Option<u64>, key: u64, bytes: &[u8], now: Instant) -> Heard {
@@ -1767,11 +2555,11 @@ impl Track {
             if !parts.is_fetching(fetch, conn, sub) {
                 return Heard::Stop;
             }
-            return parts.fetches.bytes(fetch, key, bytes, &mut parts.slab);
+            return parts.pulls.wire.bytes(fetch, key, bytes, &mut parts.slab);
         }
         let Some(at) = parts.source(conn, sub) else { return Heard::Stop };
         let mut desk = Desk { slab: &mut parts.slab, shard: &mut parts.shard, number: 0, now, woken: &mut parts.woken };
-        parts.sources[at].feed.bytes(key, bytes, &mut parts.bridge, None, &mut desk)
+        parts.sources[at].feed.bytes(key, bytes, &mut parts.bridge, parts.monitor.as_mut(), &mut desk)
     }
 
     pub(crate) fn done(&mut self, conn: u64, sub: u64, fetch: Option<u64>, key: u64, over: Over, now: Instant) {
@@ -1780,12 +2568,41 @@ impl Track {
             if !parts.is_fetching(fetch, conn, sub) {
                 return;
             }
-            parts.fetches.done(fetch, key, over, &mut parts.closes, &mut parts.slab);
+            if over == Over::Cut && !parts.pulls.wire.is_counted() && parts.pulls.wire.is_unnamed(fetch, key) {
+                if let Some(until) = nanos(now.saturating_add(NAMING)) {
+                    parts.cut.push((fetch, key, until));
+                    if parts.cut.len() > MAX_UNNAMED {
+                        let Some((fetch, key, _)) = parts.cut.first().copied() else { return };
+                        parts.give_up_past(fetch, key, key.saturating_add(1));
+                    }
+                    return;
+                }
+            }
+            parts.pulls.wire.done(fetch, key, over, &mut parts.closes, &mut parts.slab);
             return;
         }
         let Some(at) = parts.source(conn, sub) else { return };
+        if over == Over::Cut && parts.sources[at].is_told && !parts.sources[at].feed.is_named(key) {
+            if let Some(until) = nanos(now.saturating_add(NAMING)) {
+                parts.sources[at].cut.push((key, until));
+                if parts.sources[at].cut.len() <= MAX_UNNAMED {
+                    return;
+                }
+                let Some((key, _)) = parts.unnamed(at) else { return };
+                parts.give_up(at, key, key.saturating_add(1), now);
+                return;
+            }
+        }
         let mut desk = Desk { slab: &mut parts.slab, shard: &mut parts.shard, number: 0, now, woken: &mut parts.woken };
-        parts.sources[at].feed.done(key, over, &mut parts.closes, &mut parts.bridge, None, &mut desk);
+        parts.sources[at].feed.done(key, over, &mut parts.closes, &mut parts.bridge, parts.monitor.as_mut(), &mut desk);
+    }
+
+    /// A probe's subscription has a frame of this time.
+    pub(crate) fn timing(&mut self, probe: ProbeId, ts: u64, now: Instant) {
+        let Some(parts) = self.parts() else { return };
+        if let Some(monitor) = &mut parts.monitor {
+            monitor.timing(now, probe, ts);
+        }
     }
 
     pub(crate) fn hear(&mut self, session: &mut Session, event: Event, origin: &mut Origin, now: Instant) {

@@ -264,6 +264,18 @@ impl Peer {
         self.events.pop_front()
     }
 
+    /// What the peer said that this track is, if that is among the events yet to come.
+    pub fn coming_info(&self, sub: u64) -> Option<TrackInfo> {
+        'events: for event in self.events.iter() {
+            if let Event::Info { sub: of, info } = event {
+                if *of == sub {
+                    return Some(*info);
+                }
+            }
+        }
+        None
+    }
+
     pub fn is_closed(&self) -> bool {
         self.out.is_closed()
     }
@@ -1008,7 +1020,7 @@ impl Peer {
                             let list = *list;
                             self.listing.remove(&list);
                             self.out.cancel(stream, Refusal::Cancelled.code());
-                            self.events.push_back(Event::TracksLost { list });
+                            self.events.push_back(Event::TracksLost { list, is_unrouted: false });
                             return Ok(Then::Over);
                         }
                         if !names.take(&change) {
@@ -1093,7 +1105,7 @@ impl Peer {
                 // Only the track is broken.
                 self.out.stop(stream, Refusal::Malformed.code());
                 self.unsubscribe(id);
-                self.events.push_back(Event::Lost { sub: id });
+                self.events.push_back(Event::Lost { sub: id, is_unrouted: false });
                 Ok(Then::Over)
             }
         }
@@ -1131,14 +1143,14 @@ impl Peer {
                     self.events.push_back(Event::Gone { stream });
                 }
             }
-            Kind::Answers { sub } => self.lost(sub),
-            Kind::Info { sub } => self.lost(sub),
+            Kind::Answers { sub } => self.lost(sub, false),
+            Kind::Info { sub } => self.lost(sub, false),
             Kind::Carried { sub } => {
                 if self.carried.get(&sub).is_some_and(|carried| carried.is_known) {
                     self.unsubscribe(sub);
                     self.events.push_back(Event::Ended { sub });
                 } else {
-                    self.lost(sub);
+                    self.lost(sub, false);
                 }
             }
             Kind::Listing { list, names } => {
@@ -1169,15 +1181,15 @@ impl Peer {
         }
     }
 
-    fn lost(&mut self, sub: u64) {
+    fn lost(&mut self, sub: u64, is_unrouted: bool) {
         if self.asked.contains_key(&sub) || self.carried.contains_key(&sub) {
             self.unsubscribe(sub);
-            self.events.push_back(Event::Lost { sub });
+            self.events.push_back(Event::Lost { sub, is_unrouted });
         }
     }
 
-    /// The peer reset a stream.
-    pub fn reset<H: Host>(&mut self, stream: u64, host: &mut H) {
+    /// The peer reset a stream with this code.
+    pub fn reset<H: Host>(&mut self, stream: u64, code: u64, host: &mut H) {
         let Some(reading) = self.reading.remove(stream) else { return };
         match reading.kind {
             Kind::Group(Some(Coming { header, frames: Some(_) })) => host.done(header.id, header.key, Over::Cut),
@@ -1196,12 +1208,14 @@ impl Peer {
                 self.out.reset(stream, Refusal::Cancelled.code());
                 self.events.push_back(Event::Withdrawn { stream });
             }
-            Kind::Answers { sub } | Kind::Info { sub } | Kind::Carried { sub } => self.lost(sub),
+            Kind::Answers { sub } | Kind::Info { sub } | Kind::Carried { sub } => {
+                self.lost(sub, code == Refusal::Unroutable.code());
+            }
             Kind::Listing { list, names } => {
                 self.listed_total.release(names.len());
                 self.out.reset(stream, Refusal::Cancelled.code());
                 if self.listing.remove(&list).is_some() {
-                    self.events.push_back(Event::TracksLost { list });
+                    self.events.push_back(Event::TracksLost { list, is_unrouted: code == Refusal::Unroutable.code() });
                 }
             }
             Kind::Verdicts { is_known } => {

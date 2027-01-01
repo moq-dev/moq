@@ -28,7 +28,7 @@ its own `snek.toml`; the root [`snek.toml`](../snek.toml) pins what they share.
 | `moq_wire_lite06` | `moq-lite-01` to `-06`, and how two peers agree on a version if their transport doesn't say it |
 | `moq_wire_lite07` | `moq-lite-07`, with its routes |
 | `moq_lite08_wire` | Nothing yet: each message of `moq-lite-08` |
-| `moq_host` | Nothing yet: what a node keeps, as an origin, sessions and tracks that its workers lock one by one, for `rs/moq-net` to be the Rust around. It has moq-lite 01 to 07 so far, without datagram tracks and lists of tracks |
+| `moq_host` | Nothing yet: what a node keeps, as an origin, sessions and tracks that its workers lock one by one, for `rs/moq-net` to be the Rust around. It has all that a node does for its own publishers and readers, and for peers of moq-lite 01 to 07: groups, datagrams and lists of tracks, tracks made and groups brought on demand, deflate, one budget for all caches, and another source once one ends, leaves or stalls |
 | `moq_lite08` | Nothing yet: a session of `moq-lite-08` without I/O, between a peer and the tracks, cache and routes of a node |
 | `kixel_moq` | Nothing yet: what `moq-lite-08` adds between the relays of a mesh, which is the path that a stream took |
 | `moq_wire_ietf_wire` | The control messages of `rs/moq-net/src/ietf`, for `moq-transport` drafts 18, 20, 22, and 23 |

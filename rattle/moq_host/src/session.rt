@@ -3,24 +3,29 @@
 //! It reads and writes no socket. What came is given to [`Session::recv`], and [`Session::next`] has what goes out. What it takes
 //! from the peer about a track needs that one: [`Need`] names it, and whoever has the locks lends it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use health_monitor::ProbeId;
 use kio::clock::Instant;
 use kixel_net::{Prefix, Prefixes};
 use kixel_route::{NodeName, Port, Role as Routing};
 use moq_wire_lite::feed::{Heard, Over};
 use moq_wire_lite::range::Response;
 use moq_wire_lite::readings::Hold;
-use moq_wire_lite::session::{Declared, Event, Fault, Host, Refusal, Role};
+use moq_wire_lite::session::{DatagramsInfo, Declared, Event, Fault, Host, Refusal, Role, TrackInfo, TracksAnswer};
 use moq_wire_lite::stream::Out;
 use route_node::{Grants, PeerId, RouteNode, Rules, ScopeId};
 
+use crate::cast::Cast;
+use crate::list::List;
 use crate::origin::{Origin, nanos};
 use crate::track::Track;
 use crate::wire::{How, Wire};
 
 /// More messages than are told at once, so that whoever else has something to do gets to it.
 const MAX_SAID: usize = 1024;
+/// The most datagrams that wait for their tracks to be lent, as many as one of those keeps.
+const MAX_ARRIVED: usize = 256;
 
 /// What a session can't go on without.
 #[derive(Clone, Drop, Debug, PartialEq, Eq)]
@@ -32,6 +37,10 @@ pub enum Need {
     Act(u32),
     /// This track, for [`Session::resume`].
     Read(u32),
+    /// This datagram track, for [`Session::cast`].
+    Cast(u32),
+    /// This list, for [`Session::list`].
+    List(u32),
     /// What the peer may do, for [`Session::admit`], as its version has no tokens. `path` is the path and query that a client asks
     /// for, which may have a token, if the transport doesn't say. It means to do no more than what these say that it can.
     Admit { path: Option<String>, can_publish: bool, can_subscribe: bool },
@@ -51,6 +60,10 @@ pub enum Freed {
     Announce,
     /// What this reader of a track has next, by [`Track::serve`].
     Reader { number: u32, reader: usize },
+    /// The same for a datagram track, by [`Cast::serve`](crate::cast::Cast::serve).
+    Viewer { number: u32, reader: usize },
+    /// The same for a list, by [`List::serve`](crate::list::List::serve).
+    Lister { number: u32, reader: usize },
 }
 
 /// What a subscription of this side is for.
@@ -59,6 +72,41 @@ pub(crate) struct Use {
     pub(crate) number: u32,
     /// `None` for one that feeds the live track.
     pub(crate) fetch: Option<u64>,
+    /// For one that only says when the frames are.
+    pub(crate) probe: Option<ProbeId>,
+    /// It is for the datagram track of this number, not for the other one.
+    pub(crate) is_cast: bool,
+}
+
+/// What a datagram track has to hear of a session.
+#[derive(Drop)]
+pub(crate) enum Aside {
+    /// The peer wants it, or all that is of this name.
+    View { request: u64, priority: i8, is_beside: bool },
+    /// There is no other track of this name, so whoever wants all that there is gets this one alone.
+    Alone { request: u64, priority: i8 },
+    /// The same, for whoever asks what the track is.
+    Ask { stream: u64 },
+    /// The peer was told what the other track is, and may subscribe next.
+    Hold { stream: u64 },
+    Prioritize { request: u64, priority: i8 },
+    Gone { request: u64 },
+    Info { sub: u64, info: DatagramsInfo },
+    Ended { sub: u64 },
+    /// `is_unrouted` if its peer has no way to the broadcast now.
+    Lost { sub: u64, is_unrouted: bool },
+}
+
+/// What a list has to hear of a session.
+#[derive(Drop)]
+pub(crate) enum Heed {
+    /// The peer asks for it.
+    Ask { stream: u64 },
+    Gone { stream: u64 },
+    Told { list: u64, change: TracksAnswer },
+    Ended { list: u64 },
+    /// `is_unrouted` if its peer has no way to the broadcast now.
+    Lost { list: u64, is_unrouted: bool },
 }
 
 type Granted = (Prefixes, Prefixes);
@@ -72,6 +120,20 @@ pub struct Session {
     pub(crate) uses: BTreeMap<u64, Use>,
     /// The track that each request of the peer is about, and which of its readers that is.
     pub(crate) requests: BTreeMap<u64, (u32, Option<usize>)>,
+    /// The same for datagram tracks. One of a version whose tracks have both kinds may be in both.
+    pub(crate) views: BTreeMap<u64, (u32, Option<usize>)>,
+    /// The list that each request of the peer for one is about, and which of its readers that is, and the one that each list of the
+    /// peer is for.
+    pub(crate) listings: BTreeMap<u64, (u32, Option<usize>)>,
+    pub(crate) lists: BTreeMap<u64, u32>,
+    /// What each list has to hear next. Its number stays for that long.
+    heeds: VecDeque<(u32, Heed)>,
+    /// What each datagram track has to hear next. Its number stays for that long.
+    asides: VecDeque<(u32, Aside)>,
+    /// The last datagrams that came, each with the number of its track, and whether they have a subscription of their own.
+    arrived: VecDeque<(u32, bool, u64, Vec<u8>)>,
+    /// The readers of datagram tracks for whose next one there was no room.
+    pub(crate) stuck: BTreeSet<(u32, usize)>,
     /// The path that the peer declared, for those that decide what its tokens allow.
     path: Option<String>,
     /// What waits for its track.
@@ -113,6 +175,7 @@ fn union(grants: &BTreeMap<u64, Granted>, is_publish: bool) -> Prefixes {
 #[derive(Drop)]
 struct Taking<'a> {
     uses: &'a BTreeMap<u64, Use>,
+    arrived: &'a mut VecDeque<(u32, bool, u64, Vec<u8>)>,
     conn: u64,
     now: Instant,
     track: Option<&'a mut Track>,
@@ -134,6 +197,10 @@ impl Taking<'_> {
         let track = self.track.as_deref_mut()?;
         if track.number() == it.number { Some((track, it.fetch)) } else { None }
     }
+
+    fn probe(&self, sub: u64) -> Option<ProbeId> {
+        self.uses.get(&sub)?.probe
+    }
 }
 
 impl Host for Taking<'_> {
@@ -154,32 +221,58 @@ impl Host for Taking<'_> {
     fn said(&mut self, sub: u64, said: Response) -> Heard {
         let (conn, now) = (self.conn, self.now);
         let Some(it) = self.uses.get(&sub).copied() else { return Heard::Stop };
+        if it.probe.is_some() {
+            return Heard::Fine;
+        }
         let (Some(track), Some(routes)) = (self.track.as_deref_mut(), self.routes.as_deref_mut()) else { return Heard::Stop };
         track.said(conn, sub, it.fetch, said, routes, now)
     }
 
     fn open(&mut self, sub: u64, key: u64, first: u64) -> Heard {
         let (conn, now) = (self.conn, self.now);
+        if self.probe(sub).is_some() {
+            return Heard::Fine;
+        }
         let Some((track, fetch)) = self.lent(sub) else { return Heard::Stop };
         track.come(conn, sub, fetch, key, first, now)
     }
 
     fn begin(&mut self, sub: u64, key: u64, ts: u64, len: u64, inflated_size: Option<u64>) -> Heard {
         let (conn, now) = (self.conn, self.now);
+        let probe = self.probe(sub);
         let Some((track, fetch)) = self.lent(sub) else { return Heard::Stop };
+        if let Some(probe) = probe {
+            track.timing(probe, ts, now);
+            return Heard::Fine;
+        }
         track.begin(conn, sub, fetch, key, ts, len, inflated_size, now)
     }
 
     fn bytes(&mut self, sub: u64, key: u64, bytes: &[u8]) -> Heard {
         let (conn, now) = (self.conn, self.now);
+        if self.probe(sub).is_some() {
+            return Heard::Fine;
+        }
         let Some((track, fetch)) = self.lent(sub) else { return Heard::Stop };
         track.bytes(conn, sub, fetch, key, bytes, now)
     }
 
-    fn datagram(&mut self, _sub: u64, _ts: u64, _payload: &[u8]) {}
+    fn datagram(&mut self, sub: u64, ts: u64, payload: &[u8]) {
+        let Some(it) = self.uses.get(&sub).copied() else { return };
+        if it.fetch.is_some() || it.probe.is_some() {
+            return;
+        }
+        if self.arrived.len() >= MAX_ARRIVED {
+            self.arrived.pop_front();
+        }
+        self.arrived.push_back((it.number, it.is_cast, ts, payload.to_vec()));
+    }
 
     fn done(&mut self, sub: u64, key: u64, over: Over) {
         let (conn, now) = (self.conn, self.now);
+        if self.probe(sub).is_some() {
+            return;
+        }
         let Some((track, fetch)) = self.lent(sub) else { return };
         track.done(conn, sub, fetch, key, over, now);
     }
@@ -226,6 +319,13 @@ impl Session {
             peer: None,
             uses: BTreeMap::new(),
             requests: BTreeMap::new(),
+            views: BTreeMap::new(),
+            listings: BTreeMap::new(),
+            lists: BTreeMap::new(),
+            heeds: VecDeque::new(),
+            asides: VecDeque::new(),
+            arrived: VecDeque::new(),
+            stuck: BTreeSet::new(),
             path: None,
             event: None,
             pinned: None,
@@ -254,6 +354,9 @@ impl Session {
         if !was_full || self.wire.is_full(stream) {
             return None;
         }
+        if let Some((number, reader)) = self.listings.get(&stream).copied() {
+            return Some(Freed::Lister { number, reader: reader? });
+        }
         let Some(request) = self.wire.request_of(stream) else { return Some(Freed::Announce) };
         let (number, reader) = self.requests.get(&request).copied()?;
         Some(Freed::Reader { number, reader: reader? })
@@ -278,7 +381,7 @@ impl Session {
     /// These bytes came on a stream, and with `is_end` no more do.
     pub fn recv(&mut self, stream: u64, bytes: &[u8], is_end: bool, now: u64) -> Need {
         let mut taking =
-            Taking { uses: &self.uses, conn: self.conn, now: Instant::from_nanos(now), track: None, routes: None };
+            Taking { uses: &self.uses, arrived: &mut self.arrived, conn: self.conn, now: Instant::from_nanos(now), track: None, routes: None };
         self.wire.recv(stream, bytes, is_end, &mut taking);
         self.need(stream)
     }
@@ -286,15 +389,61 @@ impl Session {
     /// The same, for a stream of frames of this track.
     pub fn read(&mut self, track: &mut Track, stream: u64, bytes: &[u8], is_end: bool, now: u64) -> Need {
         let mut taking =
-            Taking { uses: &self.uses, conn: self.conn, now: Instant::from_nanos(now), track: Some(track), routes: None };
+            Taking { uses: &self.uses, arrived: &mut self.arrived, conn: self.conn, now: Instant::from_nanos(now), track: Some(track), routes: None };
         self.wire.recv(stream, bytes, is_end, &mut taking);
         self.need(stream)
+    }
+
+    /// This datagram came. Whatever comes may leave some, for [`Session::arrived`].
+    pub fn recv_datagram(&mut self, bytes: &[u8], now: u64) {
+        let mut taking = Taking {
+            uses: &self.uses,
+            arrived: &mut self.arrived,
+            conn: self.conn,
+            now: Instant::from_nanos(now),
+            track: None,
+            routes: None,
+        };
+        self.wire.recv_datagram(bytes, &mut taking);
+    }
+
+    /// The datagram track that the next one is for, for [`Session::deliver`].
+    pub fn arrived(&self) -> Option<u32> {
+        Some(self.arrived.front()?.0)
+    }
+
+    /// Gives a datagram track all of its next ones. Without that, nobody wants them.
+    pub fn deliver(&mut self, cast: Option<&mut Cast>, now: u64) {
+        let Some(number) = self.arrived() else { return };
+        let now = Instant::from_nanos(now);
+        let mut cast = cast;
+        'arrived: for _ in 0..self.arrived.len() {
+            if self.arrived() != Some(number) {
+                return;
+            }
+            let Some((_, is_own, ts, payload)) = self.arrived.pop_front() else { return };
+            if let Some(cast) = cast.as_deref_mut() {
+                if cast.number() == number {
+                    cast.came(is_own, ts, &payload, now);
+                }
+            }
+        }
+    }
+
+    /// What waited for room for a datagram, and has to go on now. Ask after [`Session::next`] had nothing more.
+    pub fn freed(&mut self) -> Option<Freed> {
+        if !self.wire.may_datagram() {
+            return None;
+        }
+        let (number, reader) = self.stuck.pop_first()?;
+        Some(Freed::Viewer { number, reader })
     }
 
     /// Reads on what waited for this track.
     pub fn resume(&mut self, track: &mut Track, origin: &mut Origin, now: u64) {
         let mut taking = Taking {
             uses: &self.uses,
+            arrived: &mut self.arrived,
             conn: self.conn,
             now: Instant::from_nanos(now),
             track: Some(track),
@@ -320,10 +469,10 @@ impl Session {
         nanos(self.wire.deadline()?)
     }
 
-    /// The peer gave up a stream. Its track has to be there if it has one.
-    pub fn reset(&mut self, track: Option<&mut Track>, stream: u64, now: u64) {
-        let mut taking = Taking { uses: &self.uses, conn: self.conn, now: Instant::from_nanos(now), track, routes: None };
-        self.wire.reset(stream, &mut taking);
+    /// The peer gave up a stream with this code. Its track has to be there if it has one.
+    pub fn reset(&mut self, track: Option<&mut Track>, stream: u64, code: u64, now: u64) {
+        let mut taking = Taking { uses: &self.uses, arrived: &mut self.arrived, conn: self.conn, now: Instant::from_nanos(now), track, routes: None };
+        self.wire.reset(stream, code, &mut taking);
     }
 
     fn need(&self, stream: u64) -> Need {
@@ -343,8 +492,14 @@ impl Session {
     pub fn hear(&mut self, origin: &mut Origin, now: u64) -> Need {
         // What came before it was known who the peer is had to wait.
         let mut taking =
-            Taking { uses: &self.uses, conn: self.conn, now: Instant::from_nanos(now), track: None, routes: None };
+            Taking { uses: &self.uses, arrived: &mut self.arrived, conn: self.conn, now: Instant::from_nanos(now), track: None, routes: None };
         self.wire.go_on(&mut taking);
+        if let Some((number, _)) = self.asides.front() {
+            return Need::Cast(*number);
+        }
+        if let Some((number, _)) = self.heeds.front() {
+            return Need::List(*number);
+        }
         if let Some(Event::Ready { node: _, declared }) = &self.event {
             return admission(declared);
         }
@@ -357,6 +512,7 @@ impl Session {
         let Some(event) = self.wire.event() else {
             return if self.wire.is_closed() && !self.is_gone { Need::Closed } else { Need::Nothing };
         };
+        self.also(&event, origin);
         match event {
             Event::Ready { node, declared } => {
                 if self.wire.has_auth() {
@@ -419,13 +575,30 @@ impl Session {
                 }
                 Err(why) => self.deny(stream, why),
             },
-            // TODO: datagram tracks and lists of tracks.
-            Event::Tracks { stream, .. } | Event::Datagrams { stream, .. } => self.deny(stream, Refusal::NotSupported),
-            Event::Prioritize { .. }
-            | Event::DatagramsInfo { .. }
-            | Event::Listed { .. }
-            | Event::TracksEnded { .. }
-            | Event::TracksLost { .. } => Need::Again,
+            Event::Datagrams { stream, wanted, priority } => match origin.find(self.peer, &wanted) {
+                Ok(number) => {
+                    self.aside(number, Aside::View { request: stream, priority, is_beside: false }, origin);
+                    Need::Again
+                }
+                Err(why) => self.deny(stream, why),
+            },
+            Event::Tracks { stream, path, identity, node: _ } => match origin.find_list(self.peer, path, identity) {
+                Ok(number) => {
+                    self.heed(number, Heed::Ask { stream }, origin);
+                    Need::Again
+                }
+                Err(why) => self.deny(stream, why),
+            },
+            Event::Listed { list, change } => self.of_list(list, Heed::Told { list, change }, origin),
+            Event::TracksEnded { list } => self.of_list(list, Heed::Ended { list }, origin),
+            Event::TracksLost { list, is_unrouted } => self.of_list(list, Heed::Lost { list, is_unrouted }, origin),
+            Event::Prioritize { .. } | Event::DatagramsInfo { .. } => Need::Again,
+            Event::Gone { stream } if self.listings.contains_key(&stream) => {
+                if let Some((number, _)) = self.listings.get(&stream).copied() {
+                    self.heed(number, Heed::Gone { stream }, origin);
+                }
+                Need::Again
+            }
             event => match self.about(&event) {
                 Some(number) => {
                     self.event = Some(event);
@@ -481,7 +654,7 @@ impl Session {
         match origin.routes.connect(port, self.grants) {
             Ok(peer) => {
                 self.peer = Some(peer);
-                origin.conns.insert(peer.0, (self.conn, self.wire.has_auth()));
+                origin.conns.insert(peer.0, (self.conn, self.wire.kinds()));
                 if self.is_leaving {
                     origin.routes.leave(peer);
                 }
@@ -508,6 +681,97 @@ impl Session {
         Need::Again
     }
 
+    /// Has a datagram track hear something.
+    pub(crate) fn aside(&mut self, number: u32, aside: Aside, origin: &mut Origin) {
+        origin.pin(number);
+        self.asides.push_back((number, aside));
+    }
+
+    /// Has a list hear something.
+    fn heed(&mut self, number: u32, heed: Heed, origin: &mut Origin) {
+        origin.pin(number);
+        self.heeds.push_back((number, heed));
+    }
+
+    fn of_list(&mut self, list: u64, heed: Heed, origin: &mut Origin) -> Need {
+        if let Some(number) = self.lists.get(&list).copied() {
+            self.heed(number, heed, origin);
+        }
+        Need::Again
+    }
+
+    /// Has the list of [`Need::List`] hear all that comes next for it.
+    pub fn list(&mut self, list: &mut List, origin: &mut Origin) {
+        let number = list.number();
+        'heeds: for _ in 0..self.heeds.len() {
+            if self.heeds.front().is_none_or(|it| it.0 != number) {
+                return;
+            }
+            let Some((_, heed)) = self.heeds.pop_front() else { return };
+            list.heed(self, heed, origin);
+            origin.unpin(number);
+        }
+    }
+
+    /// Has a datagram track hear what concerns it of what the peer said.
+    fn also(&mut self, event: &Event, origin: &mut Origin) {
+        let (number, aside) = match event {
+            Event::Edit { stream, add, retune, .. } => {
+                let Some(priority) = retune.last().map(|it| it.priority).or(add.last().map(|it| it.priority)) else { return };
+                let Some((number, _)) = self.views.get(stream).copied() else { return };
+                (number, Aside::Prioritize { request: *stream, priority })
+            }
+            Event::Prioritize { stream, priority } => {
+                let Some((number, _)) = self.views.get(stream).copied() else { return };
+                (number, Aside::Prioritize { request: *stream, priority: *priority })
+            }
+            Event::Gone { stream } => {
+                let Some((number, _)) = self.views.get(stream).copied() else { return };
+                (number, Aside::Gone { request: *stream })
+            }
+            Event::DatagramsInfo { sub, info } => {
+                let Some(it) = self.uses.get(sub).copied() else { return };
+                (it.number, Aside::Info { sub: *sub, info: *info })
+            }
+            Event::Ended { sub } | Event::Lost { sub, .. } => {
+                let Some(it) = self.uses.get(sub).copied() else { return };
+                if !it.is_cast {
+                    return;
+                }
+                let sub = *sub;
+                (it.number, match event {
+                    Event::Lost { is_unrouted, .. } => Aside::Lost { sub, is_unrouted: *is_unrouted },
+                    _ => Aside::Ended { sub },
+                })
+            }
+            _ => return,
+        };
+        self.aside(number, aside, origin);
+    }
+
+    /// Has the datagram track of [`Need::Cast`] hear all that comes next for it.
+    pub fn cast(&mut self, cast: &mut Cast, origin: &mut Origin, now: u64) {
+        let number = cast.number();
+        let now = Instant::from_nanos(now);
+        // What is here for it came before that. What is for others stays in line.
+        'arrived: for _ in 0..self.arrived.len() {
+            let Some(it) = self.arrived.pop_front() else { break };
+            if it.0 == number {
+                cast.came(it.1, it.2, &it.3, now);
+            } else {
+                self.arrived.push_back(it);
+            }
+        }
+        'asides: for _ in 0..self.asides.len() {
+            if self.asides.front().is_none_or(|it| it.0 != number) {
+                return;
+            }
+            let Some((_, aside)) = self.asides.pop_front() else { return };
+            cast.hear(self, aside, origin, now);
+            origin.unpin(number);
+        }
+    }
+
     /// The track that something is about which the peer says of a request or of a subscription.
     fn about(&self, event: &Event) -> Option<u32> {
         match event {
@@ -518,8 +782,19 @@ impl Session {
             | Event::Finish { stream }
             | Event::Gone { stream }
             | Event::Stopped { stream, .. } => Some(self.requests.get(stream)?.0),
-            Event::Info { sub, .. } | Event::Ended { sub } | Event::Lost { sub } => Some(self.uses.get(sub)?.number),
+            Event::Info { sub, .. } | Event::Ended { sub } | Event::Lost { sub, .. } => {
+                let it = self.uses.get(sub)?;
+                if it.is_cast { None } else { Some(it.number) }
+            }
             _ => None,
+        }
+    }
+
+    /// What its peer said that this track is, though that is yet to be heard.
+    pub(crate) fn coming_info(&self, sub: u64) -> Option<TrackInfo> {
+        match &self.event {
+            Some(Event::Info { sub: of, info }) if *of == sub => Some(*info),
+            _ => self.wire.coming_info(sub),
         }
     }
 
@@ -529,7 +804,19 @@ impl Session {
             return;
         }
         let Some(event) = self.event.take() else { return };
+        let beside = match &event {
+            // Those have the datagrams of this name too.
+            Event::Subscribe { stream, wanted, ranges } if self.wire.has_legacy_datagrams() && !wanted.is_meta => {
+                if self.wire.is_fetch(*stream) { None } else { Some((*stream, ranges.first().map_or(0, |it| it.priority))) }
+            }
+            _ => None,
+        };
         track.hear(self, event, origin, Instant::from_nanos(now));
+        if let Some((request, priority)) = beside {
+            if self.requests.contains_key(&request) {
+                self.aside(track.number(), Aside::View { request, priority, is_beside: true }, origin);
+            }
+        }
         self.unpin(origin);
     }
 
@@ -597,8 +884,85 @@ impl Session {
         if let Some((_, it)) = self.requests.first_key_value() {
             return Some(it.0);
         }
-        let (_, it) = self.uses.first_key_value()?;
-        Some(it.number)
+        'uses: for it in self.uses.values() {
+            if !it.is_cast {
+                return Some(it.number);
+            }
+        }
+        None
+    }
+
+    /// The same for datagram tracks, for [`Session::untie_cast`].
+    pub fn tied_cast(&self) -> Option<u32> {
+        if let Some((_, it)) = self.views.first_key_value() {
+            return Some(it.0);
+        }
+        'uses: for it in self.uses.values() {
+            if it.is_cast {
+                return Some(it.number);
+            }
+        }
+        None
+    }
+
+    /// What [`Session::untie`] is for a track.
+    pub fn untie_cast(&mut self, number: u32, cast: Option<&mut Cast>, origin: &mut Origin) {
+        if let Some(cast) = cast {
+            if cast.number() == number {
+                cast.leave(self, origin);
+            }
+        }
+        let (mut views, mut uses) = (Vec::new(), Vec::new());
+        for (request, it) in self.views.iter() {
+            if it.0 == number {
+                views.push(*request);
+            }
+        }
+        for (sub, it) in self.uses.iter() {
+            if it.is_cast && it.number == number {
+                uses.push(*sub);
+            }
+        }
+        'views: for request in views {
+            self.views.remove(&request);
+        }
+        'uses: for sub in uses {
+            self.uses.remove(&sub);
+        }
+    }
+
+    /// The same for lists, for [`Session::untie_list`].
+    pub fn tied_list(&self) -> Option<u32> {
+        if let Some((_, it)) = self.listings.first_key_value() {
+            return Some(it.0);
+        }
+        Some(*self.lists.first_key_value()?.1)
+    }
+
+    /// What [`Session::untie`] is for a track.
+    pub fn untie_list(&mut self, number: u32, list: Option<&mut List>, origin: &mut Origin) {
+        if let Some(list) = list {
+            if list.number() == number {
+                list.leave(self, origin);
+            }
+        }
+        let (mut listings, mut lists) = (Vec::new(), Vec::new());
+        for (stream, it) in self.listings.iter() {
+            if it.0 == number {
+                listings.push(*stream);
+            }
+        }
+        for (list, it) in self.lists.iter() {
+            if *it == number {
+                lists.push(*list);
+            }
+        }
+        'listings: for stream in listings {
+            self.listings.remove(&stream);
+        }
+        'lists: for list in lists {
+            self.lists.remove(&list);
+        }
     }
 
     /// The session is over, so nothing of it is left at the track of this number, which is `None` if that is gone.
@@ -616,7 +980,7 @@ impl Session {
             }
         }
         for (sub, it) in self.uses.iter() {
-            if it.number == number {
+            if it.number == number && !it.is_cast {
                 uses.push(*sub);
             }
         }
@@ -635,6 +999,16 @@ impl Session {
         }
         self.event = None;
         self.unpin(origin);
+        'asides: for _ in 0..self.asides.len() {
+            let Some((number, _)) = self.asides.pop_front() else { break };
+            origin.unpin(number);
+        }
+        'heeds: for _ in 0..self.heeds.len() {
+            let Some((number, _)) = self.heeds.pop_front() else { break };
+            origin.unpin(number);
+        }
+        self.arrived.clear();
+        self.stuck.clear();
         if let Some(peer) = self.peer.take() {
             origin.conns.remove(&peer.0);
             origin.routes.disconnect(peer);

@@ -74,6 +74,8 @@ pub struct TrackReader {
     /// which keep `ask().max_delay` exempt so `Line::open` never trims them while read.
     historical_live: Vec<u64>,
     drops: u64,
+    /// Nobody could be asked for some that it wanted, though the track is over.
+    is_short: bool,
     over: Option<Over>,
     ghost met: { specs.Meets boundary stop past.limit live },
 }
@@ -136,6 +138,7 @@ impl TrackReader {
             rest: VecDeque::new(),
             historical_live: Vec::new(),
             drops: 0,
+            is_short: false,
             over: None,
         }
     }
@@ -293,7 +296,7 @@ impl TrackReader {
             return Item::Pending;
         }
         if self.is_at_end() {
-            return self.finish(Over::End);
+            return self.finish(if self.is_short { Over::Failed } else { Over::End });
         }
         if line.status() == Status::Failed {
             return self.finish(Over::Failed);
@@ -413,11 +416,9 @@ impl TrackReader {
                 }
             }
             Step::Refused { start, end } => {
-                // On a live track that is a gap like any other. But one that is over has no live groups to go on with, so a reader
-                // that skipped these would take the rest for all there is.
-                if line.has_ended() {
-                    return Err(self.finish(Over::Failed));
-                }
+                // On a live track that is a gap like any other. But whoever has all of one that is over would take that for all there
+                // is, so it fails once it had the rest.
+                self.is_short = self.is_short || line.has_ended();
                 Err(self.give_up(line, start, end))
             }
             Step::Waiting => {
@@ -625,6 +626,7 @@ impl TrackReader {
             rest: _,
             historical_live: _,
             drops: _,
+            is_short: _,
             over: _,
         } = self;
         past.close(coalescer, desk);

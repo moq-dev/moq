@@ -8,7 +8,7 @@ Non-goals: changing `moq-lite-05..07` wire framing, altering `moq_lite08::Serve`
 
 ## Plan
 
-Settled triage decision (2026-12-31, `/quest-import` [#15118](https://github.com/moq-dev/moq/issues/15118)): ✅ fix this verified `rattle/moq_wire_lite` open-group refusal bug in its own `[S]` quest after [moq-host-features.md](/quest/0.23/moq-net-redesign/moq-host-features.md) gating [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) (rejected: churning non-draft PR `#15091`; folding into parallel quests; deferring to `0.23.x`).
+Settled triage decision (2026-12-31, `/quest-import` [#15118](https://github.com/moq-dev/moq/issues/15118)): ✅ fix this verified `rattle/moq_wire_lite` open-group refusal bug in its own `[S]` quest after moq-host-features.md gating [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) (rejected: churning non-draft PR `#15091`; folding into parallel quests; deferring to `0.23.x`).
 
 ### Root cause
 
@@ -43,10 +43,6 @@ Public API: none. Wire: none.
 ## Role
 
 - advice - Rattle protocol state machine in `moq-net-redesign`
-
-## Required
-
-- [Add datagrams, track lists, on-demand tracks, FetchHandler, deflate, and the cache governor to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-features.md) - introduces the `crossing.rs` multi-version test harness
 
 ## Closes
 

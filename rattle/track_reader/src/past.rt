@@ -944,6 +944,11 @@ impl Past {
             }
         }
         'asked: for it in std::mem::take(&mut self.asked) {
+            if is_refused && it.is_early {
+                // Nor could that say where it ends, which not every publisher can be asked for. It knows by now.
+                self.is_probed = false;
+                continue;
+            }
             if !is_refused && !it.is_whole {
                 // It only knows now what others fetch.
                 self.is_probed = false;

@@ -1,0 +1,60 @@
+//! What readers want of whoever publishes a track here.
+
+use fetch_coalesce::span::{self, Span};
+use track_bridge::Line;
+
+use crate::viewer::Since;
+
+/// What a publisher here is asked for. Nothing else says so, so take each after every call.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Someone wants the track, which nobody made yet: make it or refuse it. Whoever comes until then waits for the same answer.
+    Make,
+    /// Nobody waits for it any more, so it needs no answer.
+    Unmade,
+    /// A subscriber wants a group to begin at this key or later.
+    Refresh { key: u64 },
+    /// Someone wants groups that aren't held here any more, for the handler of a track that has one. It answers with those from
+    /// `start` on and below `end`, the lowest first. `None` is as far as they go. One that `is_probe` only wants to know which
+    /// group that starts with.
+    Open { fetch: u64, start: Since, end: Option<u64>, is_probe: bool, priority: i8 },
+    /// A fetch is as urgent as that now.
+    Update { fetch: u64, priority: i8 },
+    /// Whoever reads a fetch is slow, so it begins no other group, and with `is_all` sends no more frames either.
+    Pause { fetch: u64, is_all: bool },
+    /// It goes on after a [`Request::Pause`].
+    More { fetch: u64 },
+    /// Nobody waits for a fetch any more.
+    Cancel { fetch: u64 },
+}
+
+impl Request {
+    /// The fetch that it is about.
+    pub(crate) fn fetch(self) -> Option<u64> {
+        match self {
+            Request::Make | Request::Unmade | Request::Refresh { .. } => None,
+            Request::Open { fetch, .. }
+            | Request::Update { fetch, .. }
+            | Request::Pause { fetch, .. }
+            | Request::More { fetch }
+            | Request::Cancel { fetch } => Some(fetch),
+        }
+    }
+}
+
+/// Where a fetch starts and ends, for a handler that knows nothing of the live edge.
+pub(crate) fn bounds(span: Span, line: Option<&Line>) -> (Since, Option<u64>) {
+    let start = match span.from {
+        span::Start::Key(group) => Since::Position { group, frame: 0 },
+        span::Start::Position { key, frame } => Since::Position { group: key, frame },
+        span::Start::Time(ts) => Since::Time(ts),
+        span::Start::LiveBack(millis) => Since::Live { max_delay: Some(millis.saturating_mul(1_000_000)) },
+    };
+    let latest = line.and_then(|line| line.live_key()).flatten();
+    let end = match span.end {
+        span::End::Before(key) => Some(key),
+        span::End::Latest => latest.map(|key| key.saturating_add(1)),
+        span::End::BeforeLatest => latest,
+    };
+    (start, end)
+}

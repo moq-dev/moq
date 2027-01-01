@@ -165,6 +165,14 @@ impl Coalescer {
         owed::is_waiting(&self.waits, waiter)
     }
 
+    /// Whether nobody waits for anything, nor has any of it left to read. Then [`Self::next_action`] and [`Self::settled`] have
+    /// nothing, and whoever drives this after each of many calls may leave them out.
+    pub fn is_idle(&self) -> bool
+        ensures { result ≡ true → (self.now.table.lanes ≡ []) × (self.now.settled ≡ []) }
+    {
+        self.table.lanes().is_empty() && self.settled.is_empty() && self.inflight.is_empty()
+    }
+
     /// The waiters that what `fetch` brings is for.
     pub fn readers(&self, fetch: u64) -> Vec<u64> {
         owed::readers(&self.waits, fetch)

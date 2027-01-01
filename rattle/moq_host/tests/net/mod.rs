@@ -3,12 +3,23 @@
 
 #![allow(dead_code)]
 
+mod inflate;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use inflate::Inflater;
 use moq_host::{
-	End, Finish, Freed, Got, Need, Order, Origin, Out, Prev, Read, Served, Session, Since, Stir, Track, Wake, Want,
-	Wrote,
+	Cast, Caught, End, Finish, Freed, Got, Governor, List, Listed, Need, Order, Origin, Out, Prev, Read, Request,
+	Served, Session, Since, Stir, Told, Totals, Track, TrackKind, TracksAnswer, Wake, Want, Wrote,
 };
+
+/// Miri takes the first alone, for a node of its own takes it seconds.
+pub fn few<T>(all: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
+	all.into_iter().take(if cfg!(miri) { 1 } else { usize::MAX })
+}
+
+/// What a peer of moq-lite-07 resets a stream with if it has no way to the broadcast.
+pub const UNROUTABLE: u64 = 0x36;
 
 /// More than anything here does before it waits.
 const ROUNDS: usize = 10_000;
@@ -19,12 +30,22 @@ struct Link {
 	peer: (usize, u64),
 	out: VecDeque<Out>,
 	ready: BTreeSet<(u32, usize)>,
+	/// The same for datagram tracks.
+	castable: BTreeSet<(u32, usize)>,
+	/// The same for lists.
+	listable: BTreeSet<(u32, usize)>,
 	is_over: bool,
+	/// Of each stream whose peer takes nothing deflated.
+	inflaters: BTreeMap<u64, Inflater>,
 }
 
 pub struct Node {
 	pub origin: Origin,
 	tracks: BTreeMap<u32, Track>,
+	pub casts: BTreeMap<u32, Cast>,
+	pub lists: BTreeMap<u32, List>,
+	/// What all tracks here may cache together, if anything says so.
+	pub governor: Option<Governor>,
 	links: BTreeMap<u64, Link>,
 	/// The last group of each track that is published here.
 	wrote: BTreeMap<u32, u64>,
@@ -35,6 +56,18 @@ pub struct Node {
 	pub tokens: Vec<Vec<u8>>,
 	/// The path that each of them came with.
 	pub paths: Vec<Option<String>>,
+	/// Datagrams get to their tracks only once all else was heard that came with them.
+	pub is_late: bool,
+	/// What the publisher here was asked for, by track, and by datagram track.
+	pub requests: Vec<(u32, Request)>,
+	pub cast_requests: Vec<(u32, Request)>,
+	/// What the cache of a track that is made from now on has, and how many slabs of 4 KiB there are for all of its bytes.
+	pub cache: u64,
+	pub slabs: u32,
+	/// Whoever does what a track wants of a session has to lock that first, and others may come before it.
+	pub lazy: Option<Random>,
+	/// The tracks that wait for that.
+	pub late: BTreeSet<u32>,
 }
 
 impl Node {
@@ -42,24 +75,106 @@ impl Node {
 		Node {
 			origin: Origin::new(name, 1).expect("a node"),
 			tracks: BTreeMap::new(),
+			casts: BTreeMap::new(),
+			lists: BTreeMap::new(),
+			governor: None,
 			links: BTreeMap::new(),
 			wrote: BTreeMap::new(),
 			now: 1,
 			admits: Some((vec![String::new()], vec![String::new()])),
 			tokens: Vec::new(),
 			paths: Vec::new(),
+			is_late: false,
+			requests: Vec::new(),
+			cast_requests: Vec::new(),
+			cache: 1 << 20,
+			slabs: if cfg!(miri) { 64 } else { 1024 },
+			lazy: None,
+			late: BTreeSet::new(),
 		}
 	}
 
 	fn track(&mut self, number: u32) -> &mut Track {
-		let origin = &mut self.origin;
-		self.tracks
-			.entry(number)
-			.or_insert_with(|| Track::new(origin, number, 1 << 20, 4096, 1024).expect("a track"))
+		if !self.tracks.contains_key(&number) {
+			let cache = if self.governor.is_some() { 0 } else { self.cache };
+			let track = Track::new(&mut self.origin, number, cache, 4096, self.slabs).expect("a track");
+			self.tracks.insert(number, track);
+			self.govern(number);
+		}
+		self.tracks.get_mut(&number).unwrap()
 	}
 
-	/// Does all that a track wants of others, after any call of it.
+	/// Has the governor hear of a track, and visits all that this makes give back or get.
+	fn govern(&mut self, number: u32) {
+		let Some(governor) = &mut self.governor else { return };
+		let mut next = Some(number);
+		while let Some(number) = next {
+			match self.tracks.get_mut(&number) {
+				Some(track) => track.govern(governor),
+				None => governor.leave(number),
+			}
+			assert!(governor.granted() <= governor.totals().capacity);
+			next = governor.next();
+		}
+	}
+
+	fn cast(&mut self, number: u32) -> &mut Cast {
+		let origin = &mut self.origin;
+		self.casts
+			.entry(number)
+			.or_insert_with(|| Cast::new(origin, number).expect("a datagram track"))
+	}
+
+	/// Does all that a track wants of others, after any call of it, or of the datagram track of its number.
 	fn settle(&mut self, number: u32) {
+		self.settle_track(number);
+		for round in 0.. {
+			assert!(round < ROUNDS, "datagram track {number} is never quiet");
+			let Some(cast) = self.casts.get_mut(&number) else {
+				return;
+			};
+			let mut is_busy = false;
+			if cast.step() {
+				is_busy = true;
+				cast.carry(&mut self.origin);
+			}
+			while let Some(conn) = cast.errand() {
+				is_busy = true;
+				match self.links.get_mut(&conn) {
+					Some(link) if !link.is_over => cast.run(&mut link.session, &mut self.origin),
+					_ => cast.left(conn),
+				}
+			}
+			while let Some(wake) = cast.woken() {
+				if let Wake::Session { conn, reader } = wake {
+					if let Some(link) = self.links.get_mut(&conn) {
+						link.castable.insert((number, reader));
+					}
+				}
+			}
+			while let Some(request) = cast.request() {
+				self.cast_requests.push((number, request));
+			}
+			if cast.is_unpaired() {
+				is_busy = true;
+				self.pair(number);
+				self.settle_track(number);
+			}
+			if !is_busy {
+				return;
+			}
+		}
+	}
+
+	fn pair(&mut self, number: u32) {
+		self.track(number);
+		let track = self.tracks.get_mut(&number).unwrap();
+		if let Some(cast) = self.casts.get_mut(&number) {
+			track.pair(cast, &mut self.origin, self.now);
+		}
+	}
+
+	fn settle_track(&mut self, number: u32) {
 		for round in 0.. {
 			assert!(round < ROUNDS, "track {number} is never quiet");
 			let Some(track) = self.tracks.get_mut(&number) else {
@@ -70,6 +185,10 @@ impl Node {
 			}
 			let mut is_busy = false;
 			while let Some(conn) = track.errand() {
+				if self.lazy.as_mut().is_some_and(|random| random.below(3) == 0) {
+					self.late.insert(number);
+					break;
+				}
 				is_busy = true;
 				match self.links.get_mut(&conn) {
 					Some(link) if !link.is_over => track.run(&mut link.session, &mut self.origin, self.now),
@@ -77,11 +196,29 @@ impl Node {
 				}
 			}
 			while let Some(wake) = track.woken() {
-				if let Wake::Session { conn, reader } = wake {
-					if let Some(link) = self.links.get_mut(&conn) {
-						link.ready.insert((number, reader));
+				match wake {
+					Wake::Session { conn, reader } => {
+						if let Some(link) = self.links.get_mut(&conn) {
+							link.ready.insert((number, reader));
+						}
 					}
+					Wake::Cast => {
+						if let Some(cast) = self.casts.get_mut(&number) {
+							is_busy = true;
+							track.pair(cast, &mut self.origin, self.now);
+						}
+					}
+					Wake::Governor => {
+						self.govern(number);
+						is_busy = true;
+						break;
+					}
+					Wake::Reader(_) => {}
 				}
+			}
+			let track = self.tracks.get_mut(&number).unwrap();
+			while let Some(request) = track.request() {
+				self.requests.push((number, request));
 			}
 			if track.is_unread() {
 				// Here it isn't kept for whoever may come back.
@@ -92,6 +229,54 @@ impl Node {
 				return;
 			}
 		}
+	}
+
+	fn list(&mut self, number: u32) -> &mut List {
+		let origin = &mut self.origin;
+		self.lists
+			.entry(number)
+			.or_insert_with(|| List::new(origin, number).expect("a list"))
+	}
+
+	/// Does all that a list wants of others, after any call of it.
+	fn settle_list(&mut self, number: u32) {
+		for round in 0.. {
+			assert!(round < ROUNDS, "list {number} is never quiet");
+			let Some(list) = self.lists.get_mut(&number) else {
+				return;
+			};
+			let mut is_busy = false;
+			if list.step() {
+				is_busy = true;
+				list.carry(&mut self.origin);
+			}
+			while let Some(conn) = list.errand() {
+				is_busy = true;
+				match self.links.get_mut(&conn) {
+					Some(link) if !link.is_over => list.run(&mut link.session),
+					_ => list.left(conn),
+				}
+			}
+			while let Some(wake) = list.woken() {
+				if let Wake::Session { conn, reader } = wake {
+					if let Some(link) = self.links.get_mut(&conn) {
+						link.listable.insert((number, reader));
+					}
+				}
+			}
+			if !is_busy {
+				return;
+			}
+		}
+	}
+
+	/// Does what was left for later. Whether that was anything.
+	fn catch_up(&mut self) -> bool {
+		let late = std::mem::take(&mut self.late);
+		let lazy = self.lazy.take();
+		late.iter().for_each(|number| self.settle(*number));
+		self.lazy = lazy;
+		!late.is_empty()
 	}
 
 	fn stir(&mut self) -> bool {
@@ -109,6 +294,36 @@ impl Node {
 					if let Some(track) = self.tracks.get_mut(&number) {
 						track.vet();
 						self.settle(number);
+					}
+				}
+				Stir::Cast { number, ticket } => {
+					if let Some(cast) = self.casts.get_mut(&number) {
+						cast.routed(ticket);
+						self.settle(number);
+					}
+				}
+				Stir::VetCast { number } => {
+					if let Some(cast) = self.casts.get_mut(&number) {
+						cast.vet();
+						self.settle(number);
+					}
+				}
+				Stir::List { number, ticket } => {
+					if let Some(list) = self.lists.get_mut(&number) {
+						list.routed(ticket);
+						self.settle_list(number);
+					}
+				}
+				Stir::VetList { number } => {
+					if let Some(list) = self.lists.get_mut(&number) {
+						list.vet();
+						self.settle_list(number);
+					}
+				}
+				Stir::Listed { number } => {
+					if let Some(list) = self.lists.get_mut(&number) {
+						list.changed(&mut self.origin);
+						self.settle_list(number);
 					}
 				}
 				Stir::Session { conn } => {
@@ -137,6 +352,9 @@ impl Node {
 					// Nobody has it yet, so it may be let go of just now.
 					if self.is_idle(number) {
 						let mut track = self.tracks.remove(&number).unwrap();
+						if let Some(governor) = &mut self.governor {
+							track.ungovern(governor);
+						}
 						assert!(track.close(&mut self.origin, self.now));
 					}
 					self.track(number);
@@ -148,6 +366,26 @@ impl Node {
 					// Its groups may have waited for that.
 					link.session.resume(track, &mut self.origin, self.now);
 					self.settle(number);
+				}
+				Need::Cast(number) => {
+					if self.casts.get(&number).is_some_and(|cast| cast.is_idle()) {
+						let mut cast = self.casts.remove(&number).unwrap();
+						assert!(cast.close(&mut self.origin));
+					}
+					self.cast(number);
+					let (link, cast) = (self.links.get_mut(&conn).unwrap(), self.casts.get_mut(&number).unwrap());
+					link.session.cast(cast, &mut self.origin, self.now);
+					self.settle(number);
+				}
+				Need::List(number) => {
+					if self.lists.get(&number).is_some_and(|list| list.is_idle()) {
+						let mut list = self.lists.remove(&number).unwrap();
+						list.close(&mut self.origin);
+					}
+					self.list(number);
+					let (link, list) = (self.links.get_mut(&conn).unwrap(), self.lists.get_mut(&number).unwrap());
+					link.session.list(list, &mut self.origin);
+					self.settle_list(number);
 				}
 				Need::Verdict { stream, token, path } => {
 					self.paths.push(path);
@@ -185,11 +423,28 @@ impl Node {
 		let Some(link) = self.links.get_mut(&conn) else { return };
 		link.is_over = true;
 		link.session.leave(&mut self.origin);
+		if self.lazy.is_some() {
+			// Others know before the tracks of this session do.
+			self.catch_up();
+			self.stir();
+		}
 		while let Some(number) = self.links.get(&conn).and_then(|link| link.session.tied()) {
 			let link = self.links.get_mut(&conn).unwrap();
 			let track = self.tracks.get_mut(&number);
 			link.session.untie(number, track, &mut self.origin, self.now);
 			self.settle(number);
+		}
+		while let Some(number) = self.links.get(&conn).and_then(|link| link.session.tied_cast()) {
+			let link = self.links.get_mut(&conn).unwrap();
+			let cast = self.casts.get_mut(&number);
+			link.session.untie_cast(number, cast, &mut self.origin);
+			self.settle(number);
+		}
+		while let Some(number) = self.links.get(&conn).and_then(|link| link.session.tied_list()) {
+			let link = self.links.get_mut(&conn).unwrap();
+			link.session
+				.untie_list(number, self.lists.get_mut(&number), &mut self.origin);
+			self.settle_list(number);
 		}
 	}
 
@@ -225,14 +480,89 @@ impl Node {
 		panic!("session {conn} serves for ever");
 	}
 
+	/// Sends all that may go of the datagram tracks.
+	fn send(&mut self, conn: u64) -> bool {
+		let mut is_busy = false;
+		for _ in 0..ROUNDS {
+			let Some(link) = self.links.get_mut(&conn).filter(|link| !link.is_over) else {
+				return is_busy;
+			};
+			while let Some(freed) = link.session.freed() {
+				if let Freed::Viewer { number, reader } = freed {
+					link.castable.insert((number, reader));
+				}
+			}
+			let Some((number, reader)) = link.castable.pop_first() else {
+				return is_busy;
+			};
+			is_busy = true;
+			let Some(cast) = self.casts.get_mut(&number) else {
+				continue;
+			};
+			match cast.serve(reader, &mut link.session, &self.origin, self.now) {
+				Served::Again => {
+					link.castable.insert((number, reader));
+				}
+				Served::Pending | Served::Gone => {}
+				Served::Over => cast.unserve(reader, &mut link.session, &mut self.origin),
+				Served::Routes => unreachable!("only a track needs them"),
+			}
+			self.settle(number);
+		}
+		panic!("session {conn} sends for ever");
+	}
+
+	/// Tells all that may be told of the lists.
+	fn tell(&mut self, conn: u64) -> bool {
+		let mut is_busy = false;
+		for _ in 0..usize::MAX {
+			let Some(link) = self.links.get_mut(&conn).filter(|link| !link.is_over) else {
+				return is_busy;
+			};
+			let Some((number, reader)) = link.listable.pop_first() else {
+				return is_busy;
+			};
+			is_busy = true;
+			let Some(list) = self.lists.get_mut(&number) else {
+				continue;
+			};
+			match list.serve(reader, &mut link.session, &self.origin) {
+				Served::Again => {
+					link.listable.insert((number, reader));
+				}
+				Served::Pending | Served::Gone => {}
+				Served::Over => list.unserve(reader, &mut link.session, &mut self.origin),
+				Served::Routes => unreachable!("only a track needs them"),
+			}
+			self.settle_list(number);
+		}
+		is_busy
+	}
+
+	/// Gives the datagram tracks what came for them.
+	fn deliver(&mut self, conn: u64) {
+		while let Some(link) = self.links.get_mut(&conn) {
+			let Some(number) = link.session.arrived() else { return };
+			link.session.deliver(self.casts.get_mut(&number), self.now);
+			self.settle(number);
+		}
+	}
+
 	/// Does all there is to do here. Whether that was anything.
 	fn turn(&mut self) -> bool {
-		let mut is_busy = self.stir();
+		// Or only after others had their turn.
+		let is_later = self.lazy.as_mut().is_some_and(|random| random.below(2) == 0);
+		let mut is_busy = !is_later && self.catch_up();
+		is_busy |= self.stir();
 		let conns: Vec<_> = self.links.keys().copied().collect();
 		for conn in conns {
 			is_busy |= self.resume(conn);
 			is_busy |= self.hear(conn);
+			self.deliver(conn);
+			// A subscription for both ends with the groups, so the datagrams go first.
+			is_busy |= self.send(conn);
 			is_busy |= self.serve(conn);
+			is_busy |= self.tell(conn);
 			let link = self.links.get_mut(&conn).unwrap();
 			while !link.is_over && link.session.announce(&mut self.origin) {}
 			while let Some(out) = link.session.next() {
@@ -242,14 +572,30 @@ impl Node {
 						Some(Freed::Reader { number, reader }) => {
 							link.ready.insert((number, reader));
 						}
+						Some(Freed::Lister { number, reader }) => {
+							link.listable.insert((number, reader));
+						}
 						// It is asked for that in the next round.
-						Some(Freed::Announce) | None => {}
+						Some(Freed::Announce | Freed::Viewer { .. }) | None => {}
 					}
 				}
+				let out = match out {
+					Out::Inflate {
+						stream,
+						bytes,
+						size,
+						is_last,
+					} => {
+						let inflater = link.inflaters.entry(stream).or_insert_with(Inflater::new);
+						let bytes = inflater.next(&bytes, size, is_last).expect("a frame of that size");
+						Out::Write { stream, bytes }
+					}
+					out => out,
+				};
 				link.out.push_back(out);
 			}
 		}
-		is_busy
+		is_busy | self.catch_up()
 	}
 
 	fn recv(&mut self, conn: u64, stream: u64, bytes: &[u8], is_end: bool) {
@@ -274,11 +620,25 @@ impl Node {
 		}
 	}
 
-	fn take(&mut self, conn: u64, out: Out) {
+	/// Something that the peer sent gets there.
+	pub fn take(&mut self, conn: u64, out: Out) {
+		self.take_in(conn, out);
+		if !self.is_late {
+			self.deliver(conn);
+		}
+	}
+
+	fn take_in(&mut self, conn: u64, out: Out) {
 		match out {
+			Out::Datagram { bytes, .. } => {
+				let now = self.now;
+				if let Some(link) = self.links.get_mut(&conn).filter(|link| !link.is_over) {
+					link.session.recv_datagram(&bytes, now);
+				}
+			}
 			Out::Write { stream, bytes } => self.recv(conn, stream ^ 1, &bytes, false),
 			Out::Fin { stream } => self.recv(conn, stream ^ 1, &[], true),
-			Out::Reset { stream, .. } => {
+			Out::Reset { stream, code } => {
 				let now = self.now;
 				let Some(link) = self.links.get_mut(&conn) else { return };
 				if link.is_over {
@@ -286,7 +646,7 @@ impl Node {
 				}
 				let number = link.session.track_of(stream ^ 1);
 				let track = number.and_then(|number| self.tracks.get_mut(&number));
-				link.session.reset(track, stream ^ 1, now);
+				link.session.reset(track, stream ^ 1, code, now);
 				if let Some(number) = number {
 					self.settle(number);
 				}
@@ -297,8 +657,8 @@ impl Node {
 				}
 			}
 			Out::Close { .. } => self.leave(conn),
-			Out::Inflate { .. } => panic!("nothing here is compressed"),
-			Out::Open { .. } | Out::Tune { .. } | Out::Datagram { .. } => {}
+			Out::Inflate { .. } => unreachable!("it goes out inflated"),
+			Out::Open { .. } | Out::Tune { .. } => {}
 		}
 	}
 
@@ -306,13 +666,168 @@ impl Node {
 
 	pub fn publish(&mut self, path: &str, identity: &str, track: &str) -> u32 {
 		self.origin.publish(path, identity).expect("a broadcast");
+		self.create(path, identity, track, false)
+	}
+
+	/// Another track of a broadcast that is there.
+	pub fn create(&mut self, path: &str, identity: &str, track: &str, is_deflated: bool) -> u32 {
 		let number = self.origin.number(path, identity, track).expect("a track");
-		let now = self.now;
 		self.track(number);
-		let track = self.tracks.get_mut(&number).unwrap();
-		assert!(track.publish(&mut self.origin, 0, 1000, None, false, now));
-		self.settle(number);
+		let made = self.with(number, |track, origin, now| {
+			track.publish(origin, 0, 1000, None, is_deflated, now)
+		});
+		assert!(made);
 		number
+	}
+
+	/// Makes a call of a track, and does what that wants then.
+	pub fn with<T>(&mut self, number: u32, call: impl FnOnce(&mut Track, &mut Origin, u64) -> T) -> T {
+		let track = self.tracks.get_mut(&number).expect("a track");
+		let result = call(track, &mut self.origin, self.now);
+		self.settle(number);
+		result
+	}
+
+	/// As if a peer that reads a track had asked for a group at `key` or later.
+	pub fn want_group(&mut self, path: &str, identity: &str, track: &str, key: u64) {
+		let number = self.origin.number(path, identity, track).expect("a track");
+		self.with(number, |track, _, _| track.refresh(key));
+	}
+
+	/// The same for the datagram track of this name, or whichever broadcast is there without an identity.
+	pub fn cast_number(&mut self, path: &str, identity: Option<&str>, track: &str) -> u32 {
+		let number = match identity {
+			Some(identity) => self.origin.number(path, identity, track),
+			None => self.origin.latest_number(path, track),
+		};
+		let number = number.expect("a broadcast");
+		self.cast(number);
+		number
+	}
+
+	pub fn with_cast<T>(&mut self, number: u32, call: impl FnOnce(&mut Cast, &mut Origin, u64) -> T) -> T {
+		let cast = self.casts.get_mut(&number).expect("a datagram track");
+		let result = call(cast, &mut self.origin, self.now);
+		self.settle(number);
+		result
+	}
+
+	/// Another datagram track of a broadcast that is there.
+	pub fn create_cast(&mut self, path: &str, identity: &str, track: &str, timescale: u64) -> u32 {
+		let number = self.cast_number(path, Some(identity), track);
+		assert!(self.with_cast(number, |cast, origin, _| cast.publish(origin, 0, timescale)));
+		number
+	}
+
+	pub fn send_datagram(&mut self, number: u32, ts: u64, bytes: &[u8]) -> Wrote {
+		self.with_cast(number, |cast, _, now| cast.send(ts, bytes, now))
+	}
+
+	pub fn listen(&mut self, path: &str, track: &str, priority: i8) -> (u32, usize) {
+		let number = self.cast_number(path, None, track);
+		let reader = self.with_cast(number, |cast, origin, _| cast.subscribe(origin, priority, None));
+		(number, reader.expect("a reader"))
+	}
+
+	pub fn unlisten(&mut self, (number, reader): (u32, usize)) {
+		self.with_cast(number, |cast, origin, _| cast.leave_here(origin, reader));
+	}
+
+	/// The datagrams that a reader has now, and what it gets then.
+	pub fn catch(&mut self, (number, reader): (u32, usize)) -> (Vec<(u64, Vec<u8>)>, Caught) {
+		let mut caught = Vec::new();
+		let last = loop {
+			let mut bytes = Vec::new();
+			let got = self.with_cast(number, |cast, _, now| cast.poll(reader, now, &mut bytes));
+			match got {
+				Caught::Datagram { ts } => caught.push((ts, bytes)),
+				got => break got,
+			}
+		};
+		(caught, last)
+	}
+
+	/// What the cache of a track has and did.
+	pub fn cached(&mut self, path: &str, track: &str) -> Totals {
+		let number = self.origin.latest_number(path, track).expect("a broadcast");
+		self.tracks[&number].cached()
+	}
+
+	/// This side of a session goes, and says so.
+	pub fn goaway(&mut self, conn: u64) {
+		let link = self.links.get_mut(&conn).unwrap();
+		link.session.goaway(&mut self.origin, "https://elsewhere.example");
+	}
+
+	/// Lists the tracks of whichever broadcast is there.
+	pub fn enumerate(&mut self, path: &str) -> (u32, usize) {
+		let number = self.origin.latest_list_number(path).expect("a broadcast");
+		let origin = &mut self.origin;
+		let list = self
+			.lists
+			.entry(number)
+			.or_insert_with(|| List::new(origin, number).expect("a list"));
+		let reader = list.subscribe(&mut self.origin).unwrap();
+		self.settle_list(number);
+		(number, reader)
+	}
+
+	pub fn forget(&mut self, (number, reader): (u32, usize)) {
+		self.lists
+			.get_mut(&number)
+			.unwrap()
+			.leave_here(&mut self.origin, reader);
+		self.settle_list(number);
+	}
+
+	/// All that is new to a reader of a list, and how it goes on: `+` for a track that is there, `-` for one that isn't any more and
+	/// `.` for one that ended, each with its kind and its name, `=` once that is all, and `~` if it isn't any more.
+	pub fn news(&mut self, (number, reader): (u32, usize)) -> (Vec<String>, Told) {
+		let mut news = Vec::new();
+		let list = self.lists.get_mut(&number).unwrap();
+		loop {
+			let kind = |kind| {
+				if kind == TrackKind::Groups {
+					"groups"
+				} else {
+					"datagrams"
+				}
+			};
+			news.push(match list.poll(reader) {
+				Told::Change(TracksAnswer::Add { name, info }) => format!(
+					"+{} {name}",
+					kind(match info {
+						Listed::Groups(_) => TrackKind::Groups,
+						Listed::Datagrams(_) => TrackKind::Datagrams,
+					})
+				),
+				Told::Change(TracksAnswer::Remove { kind: of, name }) => format!("-{} {name}", kind(of)),
+				Told::Change(TracksAnswer::Finish { kind: of, name }) => format!(".{} {name}", kind(of)),
+				Told::Change(TracksAnswer::Synced) => "=".to_string(),
+				Told::Change(TracksAnswer::Incomplete) => "~".to_string(),
+				last => return (news, last),
+			});
+		}
+	}
+
+	/// What the publisher was asked for since the last time.
+	pub fn asked(&mut self) -> Vec<(u32, Request)> {
+		std::mem::take(&mut self.requests)
+	}
+
+	/// The publisher makes nothing that it is asked for, of either kind. A session that has both on one subscription asks for the
+	/// datagrams once there are no groups.
+	pub fn refuse_all(&mut self) {
+		for (number, request) in std::mem::take(&mut self.requests) {
+			if request == Request::Make {
+				self.with(number, |track, origin, now| track.refuse(origin, now));
+			}
+		}
+		for (number, request) in std::mem::take(&mut self.cast_requests) {
+			if request == Request::Make {
+				self.with_cast(number, |cast, _, _| cast.refuse());
+			}
+		}
 	}
 
 	pub fn write(&mut self, number: u32, key: u64, frames: &[&[u8]]) {
@@ -321,10 +836,45 @@ impl Node {
 		let track = self.tracks.get_mut(&number).unwrap();
 		assert!(track.open(key, prev, now));
 		for (index, bytes) in frames.iter().enumerate() {
-			assert_eq!(track.append(key, key + index as u64, bytes, now), Wrote::Kept);
+			assert_eq!(track.append(key, key + index as u64, bytes, None, now), Wrote::Kept);
 		}
 		track.end(key, Finish::Whole { end_ts: None }, now);
 		self.settle(number);
+	}
+
+	/// One more frame of a group, which begins with the first.
+	pub fn append(&mut self, number: u32, key: u64, index: u64, bytes: &[u8], inflated_size: Option<u32>) {
+		let prev = self.wrote.get(&number).copied().map_or(Prev::First, Prev::Group);
+		if index == 0 {
+			self.wrote.insert(number, key);
+		}
+		self.with(number, |track, _, now| {
+			assert!(index > 0 || track.open(key, prev, now));
+			assert_eq!(track.append(key, key + index, bytes, inflated_size, now), Wrote::Kept);
+		});
+	}
+
+	pub fn end(&mut self, number: u32, key: u64) {
+		self.with(number, |track, _, now| {
+			track.end(key, Finish::Whole { end_ts: None }, now)
+		});
+	}
+
+	/// Whether the first frame of a live group isn't here any more.
+	pub fn is_gone(&mut self, number: u32, key: u64) -> bool {
+		let start = Since::Position { group: key, frame: 0 };
+		let track = self.tracks.get_mut(&number).unwrap();
+		let reader = track
+			.subscribe(&mut self.origin, want(start, End::None), self.now)
+			.expect("a reader");
+		let got = self.poll((number, reader));
+		self.unsubscribe((number, reader));
+		!matches!(got, Got::Group { frame: 0, .. })
+	}
+
+	/// The publisher here has nothing any more up to this group, so what it writes next comes after that one.
+	pub fn passed(&mut self, number: u32, key: u64) {
+		self.wrote.insert(number, key);
 	}
 
 	pub fn finish(&mut self, number: u32, last: Option<u64>) {
@@ -413,6 +963,28 @@ impl Node {
 		session.tied().is_none()
 	}
 
+	/// Has a peer ask for a track that it may not have until that is refused, all before the session is heard any further.
+	pub fn refuse_before_cast(&mut self, conn: u64, stream: u64, bytes: &[u8]) {
+		let bytes = bytes.to_vec();
+		self.take(conn, Out::Write { stream, bytes });
+		let link = self.links.get_mut(&conn).unwrap();
+		let number = loop {
+			match link.session.hear(&mut self.origin, self.now) {
+				Need::Act(number) => break number,
+				Need::Again => {}
+				need => panic!("{need:?}"),
+			}
+		};
+		let track = self.tracks.get_mut(&number).unwrap();
+		link.session.act(track, &mut self.origin, self.now);
+		let other = vec!["other".to_string()];
+		link.session.admit(&mut self.origin, Some((other.clone(), other)));
+		self.settle(number);
+		while self.serve(conn) {}
+		let link = self.links.get_mut(&conn).unwrap();
+		link.session.admit(&mut self.origin, self.admits.clone());
+	}
+
 	/// Whether nobody has or wants anything of a track.
 	pub fn is_idle(&self, number: u32) -> bool {
 		self.tracks.get(&number).is_some_and(|track| track.is_idle())
@@ -444,9 +1016,26 @@ impl Node {
 		got
 	}
 
+	/// The next frame of a group, whose bytes go to the end of `bytes`.
+	pub fn read(&mut self, (number, reader): (u32, usize), key: u64, bytes: &mut Vec<u8>) -> Read {
+		let read = self.tracks.get_mut(&number).unwrap().read(reader, key, self.now, bytes);
+		self.settle(number);
+		read
+	}
+
 	/// The frames of a group that the reader got, as far as they are here, and whether it is whole.
-	pub fn frames(&mut self, (number, reader): (u32, usize), key: u64) -> (Vec<Vec<u8>>, bool) {
-		let mut frames = Vec::new();
+	pub fn frames(&mut self, reader: (u32, usize), key: u64) -> (Vec<Vec<u8>>, bool) {
+		let (frames, _, is_whole) = self.frames_and_sizes(reader, key);
+		(frames, is_whole)
+	}
+
+	/// The same, and how long each deflated one is once inflated.
+	pub fn frames_and_sizes(
+		&mut self,
+		(number, reader): (u32, usize),
+		key: u64,
+	) -> (Vec<Vec<u8>>, Vec<Option<u32>>, bool) {
+		let (mut frames, mut sizes) = (Vec::new(), Vec::new());
 		let is_whole = loop {
 			let mut bytes = Vec::new();
 			match self
@@ -455,13 +1044,16 @@ impl Node {
 				.unwrap()
 				.read(reader, key, self.now, &mut bytes)
 			{
-				Read::Frame { .. } => frames.push(bytes),
+				Read::Frame { inflated_size, .. } => {
+					frames.push(bytes);
+					sizes.push(inflated_size);
+				}
 				Read::End { is_complete, .. } => break is_complete,
 				Read::Lost | Read::Pending => break false,
 			}
 		};
 		self.settle(number);
-		(frames, is_whole)
+		(frames, sizes, is_whole)
 	}
 
 	/// Gives everything back. Whether that was all.
@@ -472,7 +1064,20 @@ impl Node {
 		}
 		let mut is_clean = true;
 		for (_, mut track) in std::mem::take(&mut self.tracks) {
+			if let Some(governor) = &mut self.governor {
+				track.ungovern(governor);
+			}
 			is_clean &= track.close(&mut self.origin, self.now);
+		}
+		for (_, mut cast) in std::mem::take(&mut self.casts) {
+			is_clean &= cast.close(&mut self.origin);
+		}
+		for (_, mut list) in std::mem::take(&mut self.lists) {
+			list.close(&mut self.origin);
+		}
+		if let Some(governor) = &mut self.governor {
+			is_clean &= governor.granted() == 0 && governor.totals().used == 0;
+			governor.close();
 		}
 		is_clean && self.origin.waiting() == 0 && self.origin.permits() == 0
 	}
@@ -486,6 +1091,18 @@ pub struct Net {
 	pub deaf: BTreeSet<usize>,
 	/// What they didn't get.
 	pub unheard: Vec<(usize, Out)>,
+	/// The sessions that bring nothing, though they aren't over.
+	pub stalled: BTreeSet<u64>,
+	/// The streams of sessions of which nothing gets there.
+	pub held: BTreeSet<(u64, u64)>,
+	/// Nor of any stream of these sessions that begins with these bytes.
+	pub holds: Vec<(u64, Vec<u8>)>,
+	/// What gets there first, if that isn't what was sent first.
+	pub random: Option<Random>,
+	/// How many bytes each session carried on its streams, both ways.
+	pub carried: BTreeMap<u64, usize>,
+	/// What is on its way: to which node, over which session.
+	coming: Vec<(usize, u64, Out)>,
 	next: u64,
 }
 
@@ -496,6 +1113,12 @@ impl Net {
 			is_reordered: false,
 			deaf: BTreeSet::new(),
 			unheard: Vec::new(),
+			stalled: BTreeSet::new(),
+			held: BTreeSet::new(),
+			holds: Vec::new(),
+			random: None,
+			carried: BTreeMap::new(),
+			coming: Vec::new(),
 			next: 0,
 		}
 	}
@@ -537,7 +1160,10 @@ impl Net {
 				peer: (other, conn),
 				out: VecDeque::new(),
 				ready: BTreeSet::new(),
+				castable: BTreeSet::new(),
+				listable: BTreeSet::new(),
 				is_over: false,
+				inflaters: BTreeMap::new(),
 			};
 			node.links.insert(conn, link);
 		}
@@ -557,11 +1183,17 @@ impl Net {
 	}
 
 	pub fn cut(&mut self, conn: u64) {
+		self.sever(conn);
+		self.run();
+	}
+
+	/// The same, and nobody did anything about it yet.
+	pub fn sever(&mut self, conn: u64) {
 		for node in &mut self.nodes {
 			node.leave(conn);
 			node.links.remove(&conn);
 		}
-		self.run();
+		self.coming.retain(|it| it.1 != conn);
 	}
 
 	/// Some time goes by.
@@ -583,38 +1215,156 @@ impl Net {
 	/// Until nobody has anything to do.
 	pub fn run(&mut self) {
 		for _ in 0..ROUNDS {
-			let mut is_busy = false;
-			for at in 0..self.nodes.len() {
-				is_busy |= self.nodes[at].turn();
-				let mut sent = Vec::new();
-				for link in self.nodes[at].links.values_mut() {
-					let (peer, conn) = link.peer;
-					sent.extend(link.out.drain(..).map(|out| (peer, conn, out)));
-				}
-				if self.is_reordered {
-					sent.sort_by_key(|(_, _, out)| match out {
-						Out::Write { stream, .. } | Out::Fin { stream } | Out::Reset { stream, .. } => stream / 2 % 2,
-						_ => 0,
-					});
-				}
-				for (peer, conn, out) in sent {
-					is_busy = true;
-					if tracing() {
-						eprintln!("{at} -> {peer} {out:?}");
-					}
-					if self.deaf.contains(&peer) {
-						self.unheard.push((peer, out));
-					} else {
-						self.nodes[peer].take(conn, out);
-					}
-				}
-			}
-			if !is_busy {
+			if !self.round() {
 				return;
 			}
 		}
 		panic!("the net is never quiet");
 	}
+
+	/// Whatever is there for each node to do now, and some of what is on its way. Whether that was anything.
+	pub fn round(&mut self) -> bool {
+		let mut is_busy = false;
+		for at in 0..self.nodes.len() {
+			is_busy |= self.nodes[at].turn();
+			let mut sent = Vec::new();
+			for link in self.nodes[at].links.values_mut() {
+				let (peer, conn) = link.peer;
+				sent.extend(link.out.drain(..).map(|out| (peer, conn, out)));
+			}
+			if self.is_reordered {
+				sent.sort_by_key(|(_, _, out)| match out {
+					Out::Write { stream, .. } | Out::Fin { stream } | Out::Reset { stream, .. } => stream / 2 % 2,
+					_ => 0,
+				});
+			}
+			for (peer, conn, out) in &sent {
+				if tracing() {
+					eprintln!("{at} -> {peer} {out:?}");
+				}
+				*self.carried.entry(*conn).or_default() += match out {
+					Out::Write { bytes, .. } => bytes.len(),
+					_ => 0,
+				};
+				if let Out::Write { stream, bytes } = out {
+					if self.holds.iter().any(|(of, start)| of == conn && start == bytes) {
+						self.held.insert((*conn, *stream));
+					}
+				}
+			}
+			self.coming.extend(sent);
+			is_busy |= self.arrive();
+		}
+		is_busy
+	}
+
+	fn is_stuck(&self, conn: u64, out: &Out) -> bool {
+		self.stalled.contains(&conn) || lane(out).is_some_and(|stream| self.held.contains(&(conn, stream)))
+	}
+
+	/// What is on its way gets there, unless its session is stalled. With `random`, it is only some of that, and only the order of
+	/// what is on one stream stays. Whether anything did, or may in the next round.
+	fn arrive(&mut self) -> bool {
+		let mut count = self.coming.len();
+		if let Some(random) = &mut self.random {
+			count = random.below(count as u64 + 1) as usize;
+		}
+		let mut stuck = Vec::new();
+		let mut is_busy = false;
+		for _ in 0..count {
+			let mut at = 0;
+			if let Some(random) = &mut self.random {
+				let picked = &self.coming[random.below(self.coming.len() as u64) as usize];
+				let lane = (picked.0, picked.1, lane(&picked.2));
+				at = self
+					.coming
+					.iter()
+					.position(|it| (it.0, it.1, self::lane(&it.2)) == lane)
+					.unwrap();
+			}
+			let (peer, conn, out) = self.coming.remove(at);
+			if self.is_stuck(conn, &out) {
+				stuck.push((peer, conn, out));
+				continue;
+			}
+			is_busy = true;
+			if self.deaf.contains(&peer) {
+				self.unheard.push((peer, out));
+			} else {
+				self.nodes[peer].take(conn, out);
+			}
+		}
+		is_busy |= !self.coming.is_empty() && self.coming.iter().any(|it| !self.is_stuck(it.1, &it.2));
+		stuck.append(&mut self.coming);
+		self.coming = stuck;
+		is_busy
+	}
+}
+
+/// What of a session has an order.
+fn lane(out: &Out) -> Option<u64> {
+	match out {
+		Out::Open { stream }
+		| Out::Write { stream, .. }
+		| Out::Inflate { stream, .. }
+		| Out::Tune { stream, .. }
+		| Out::Fin { stream }
+		| Out::Reset { stream, .. }
+		| Out::Stop { stream, .. } => Some(*stream),
+		_ => None,
+	}
+}
+
+/// The same numbers for the same seed.
+pub struct Random(u64);
+
+impl Random {
+	pub fn new(seed: u64) -> Self {
+		Random(seed.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+	}
+
+	/// Always zero.
+	pub fn none() -> Self {
+		Random(0)
+	}
+
+	pub fn below(&mut self, count: u64) -> u64 {
+		self.0 ^= self.0 << 13;
+		self.0 ^= self.0 >> 7;
+		self.0 ^= self.0 << 17;
+		(self.0 >> 8) % count
+	}
+}
+
+/// Deflates the frames of one group, as they go over the wire.
+pub struct Deflater(flate2::Compress);
+
+impl Deflater {
+	pub fn new() -> Self {
+		Deflater(flate2::Compress::new(flate2::Compression::default(), false))
+	}
+
+	pub fn next(&mut self, frame: &[u8]) -> Vec<u8> {
+		if frame.is_empty() {
+			return Vec::new();
+		}
+		let mut out = Vec::with_capacity(frame.len() + 1024);
+		self.0
+			.compress_vec(frame, &mut out, flate2::FlushCompress::Sync)
+			.expect("deflate");
+		// Every sync flush ends with the same four bytes, which nobody sends.
+		out.truncate(out.len() - 4);
+		out
+	}
+}
+
+/// What the frames of one group inflate to.
+pub fn inflate(frames: &[Vec<u8>], sizes: &[u32]) -> Vec<Vec<u8>> {
+	let mut inflater = Inflater::new();
+	let frames = frames.iter().zip(sizes);
+	frames
+		.map(|(frame, size)| inflater.next(frame, *size, true).expect("a frame of that size"))
+		.collect()
 }
 
 /// Whether to print what goes through the pipes.

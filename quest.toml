@@ -557,6 +557,7 @@ paths = [
     "rattle/kixel_node/",
     "rattle/kixel_relay/",
     "rattle/kixel_route/",
+    "rattle/live_datagrams/",
     "rattle/live_track/",
     "rattle/moq_coding/",
     "rattle/moq_host/",

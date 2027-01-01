@@ -35,7 +35,10 @@ impl Room {
 	fn write(&mut self, key: u64, frames: &[&[u8]]) {
 		assert!(self.track.open(key, Prev::Unknown, NOW));
 		for (index, bytes) in frames.iter().enumerate() {
-			assert_eq!(self.track.append(key, key + index as u64, bytes, NOW), Wrote::Kept);
+			assert_eq!(
+				self.track.append(key, key + index as u64, bytes, None, NOW),
+				Wrote::Kept
+			);
 		}
 		self.track.end(key, Finish::Whole { end_ts: None }, NOW);
 	}
@@ -61,6 +64,7 @@ impl Room {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_reader_gets_each_group_and_its_frames() {
 	let mut room = Room::new();
 	let reader = room.track.subscribe(&mut room.origin, LIVE, NOW).expect("a reader");
@@ -105,6 +109,7 @@ fn a_reader_gets_each_group_and_its_frames() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn only_those_that_wait_are_woken_and_once() {
 	let mut room = Room::new();
 	let idle = room.track.subscribe(&mut room.origin, LIVE, NOW).expect("a reader");
@@ -188,7 +193,7 @@ fn a_group_that_goes_on_wakes_whoever_reads_it() {
 	assert!(room.track.open(0, Prev::First, NOW));
 	assert_eq!(room.poll(reader), Got::Group { key: 0, frame: 0 });
 	assert_eq!(room.read(reader, 0).0, Read::Pending);
-	assert_eq!(room.track.append(0, 0, b"one", NOW), Wrote::Kept);
+	assert_eq!(room.track.append(0, 0, b"one", None, NOW), Wrote::Kept);
 	assert_eq!(room.woken(), [Wake::Reader(reader)]);
 	assert_eq!(room.read(reader, 0).1, b"one");
 	room.close();
@@ -227,10 +232,10 @@ fn a_group_that_lost_a_frame_is_never_whole() {
 	let mut room = Room::new();
 	let reader = room.track.subscribe(&mut room.origin, LIVE, NOW).expect("a reader");
 	assert!(room.track.open(0, Prev::First, NOW));
-	assert_eq!(room.track.append(0, 0, b"one", NOW), Wrote::Kept);
+	assert_eq!(room.track.append(0, 0, b"one", None, NOW), Wrote::Kept);
 	// More than all of the slabs have.
-	assert_eq!(room.track.append(0, 1, &[7; 65 * 4096], NOW), Wrote::Cut);
-	assert_eq!(room.track.append(0, 2, b"three", NOW), Wrote::Unwanted);
+	assert_eq!(room.track.append(0, 1, &[7; 65 * 4096], None, NOW), Wrote::Cut);
+	assert_eq!(room.track.append(0, 2, b"three", None, NOW), Wrote::Unwanted);
 	room.track.end(0, Finish::Whole { end_ts: None }, NOW);
 	assert_eq!(room.poll(reader), Got::Group { key: 0, frame: 0 });
 	assert_eq!(room.read(reader, 0).1, b"one");

@@ -1,5 +1,6 @@
-//! What a track wants of a session, which is done once both are locked.
+//! What a track, a datagram track or a list of tracks wants of a session, which is done once both are locked.
 
+use health_monitor::ProbeId;
 use kixel_route::NodeName;
 use moq_wire_lite::session::Refusal;
 use moq_wire_lite::range::{Range, Retune};
@@ -9,6 +10,8 @@ use track_bridge::{Ask, Start};
 pub(crate) enum Errand {
     /// Has the peer bring what is live.
     Subscribe { source: u64, start: Start, ask: Ask, node: Option<NodeName> },
+    /// Has the peer say when each frame is of that it has.
+    Probe { probe: ProbeId },
     Retune { sub: u64, retune: Retune },
     Unsubscribe { sub: u64 },
     /// Has the peer bring what is over. `node` is whom it follows.
@@ -22,4 +25,22 @@ pub(crate) enum Errand {
     /// Answers whoever asked what the track is.
     Describe,
     Refuse { request: u64, why: Refusal },
+}
+
+#[derive(Drop)]
+pub(crate) enum Casting {
+    /// Has the peer bring it.
+    Subscribe { node: Option<NodeName> },
+    Prioritize { sub: u64, priority: i8 },
+    Unsubscribe { sub: u64 },
+    /// Answers whoever asked what the track is.
+    Describe,
+    Refuse { stream: u64, why: Refusal },
+}
+
+#[derive(Drop)]
+pub(crate) enum Listening {
+    /// Has the peer list the tracks.
+    Ask { node: Option<NodeName> },
+    Stop { list: u64 },
 }

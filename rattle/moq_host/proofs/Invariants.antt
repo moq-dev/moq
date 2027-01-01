@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.moq_host.crate.given use track-impl-Parts-close-given, track-settle-given, viewer-impl-Viewer-close-given
+from Rattle.moq_host.crate.given use cast-impl-Parts-close-given, governor-impl-Governor-close-given, list-impl-Parts-close-given, pulls-impl-Pulls-close-given, track-impl-Parts-close-given, track-settle-given, viewer-impl-Viewer-close-given
 from RattleGenerated.Prelude use length, ⊤
 
 abbrev pub track-settle {𝓁} : track-settle-given {𝓁, _}
@@ -26,4 +26,30 @@ abbrev pub viewer-impl-Viewer-close {𝓁} : viewer-impl-Viewer-close-given {�
 viewer-impl-Viewer-close = record {
   groups = λ now. ⊤;
   groups-measure = λ now. length now.groups;
+}
+
+abbrev pub pulls-impl-Pulls-close {𝓁} : pulls-impl-Pulls-close-given {𝓁, _}
+pulls-impl-Pulls-close = record {
+  answers = λ now. ⊤;
+  answers-measure = λ now. length now.answers;
+}
+
+abbrev pub cast-impl-Parts-close {𝓁} : cast-impl-Parts-close-given {𝓁, _}
+cast-impl-Parts-close = record {
+  places = λ now. ⊤;
+  places-measure = λ now. length now.places;
+  asking = λ now. ⊤;
+  asking-measure = λ now. length now.asking;
+}
+
+abbrev pub list-impl-Parts-close {𝓁} : list-impl-Parts-close-given {𝓁, _}
+list-impl-Parts-close = record {
+  readers = λ now. ⊤;
+  readers-measure = λ now. length now.readers;
+}
+
+abbrev pub governor-impl-Governor-close {𝓁} : governor-impl-Governor-close-given {𝓁, _}
+governor-impl-Governor-close = record {
+  tickets = λ now. ⊤;
+  tickets-measure = λ now. length now.tickets;
 }

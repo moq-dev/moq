@@ -13,8 +13,8 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `remove-deprecated-apis`.
 - **Wave 1 (Core Model, Wire, & Relay/Auth/Tokio)**: `moq-net-redesign/*` (clean-slate
   native-Rattle `moq-net` + `moq-wire*` + `moq-lite-08` unified streaming
-  `SUBSCRIBE` redesign across Rust and JS, including `moq-host-features`,
-  `moq-host-protocols`, `cutover-rs`, `bump-snek-v0-3-0`, and `cutover-js`;
+  `SUBSCRIBE` redesign across Rust and JS, including `moq-host-protocols`,
+  `cutover-rs`, `bump-snek-v0-3-0`, and `cutover-js`;
   `moq-auth-rattle` cutovers live in [0.24](/quest/0.24/moq-auth-rattle/README.md)), `origin-scope/*` (with settled `origin::View`,
   listing options, `RouteMeta`, and route-drop closes broadcast),
   `routes-start-hidden` (compile-time visible), `group-finish-end`,

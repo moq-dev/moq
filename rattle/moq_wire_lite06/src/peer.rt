@@ -430,6 +430,18 @@ impl Peer {
         self.events.pop_front()
     }
 
+    /// What the peer said that this track is, if that is among the events yet to come.
+    pub fn coming_info(&self, sub: u64) -> Option<TrackInfo> {
+        'events: for event in self.events.iter() {
+            if let Event::Info { sub: of, info } = event {
+                if *of == sub {
+                    return Some(*info);
+                }
+            }
+        }
+        None
+    }
+
     pub fn is_closed(&self) -> bool {
         self.out.is_closed()
     }
@@ -538,7 +550,7 @@ impl Peer {
         let sub = self.next_sub;
         self.next_sub = sub.saturating_add(1);
         if !self.discovery.has(&wanted.path, &wanted.identity) {
-            self.events.push_back(Event::Lost { sub });
+            self.events.push_back(Event::Lost { sub, is_unrouted: false });
             return sub;
         }
         let asks = if range.order == Order::Descending && range.end == Anchor::None {
@@ -549,7 +561,7 @@ impl Peer {
             None
         };
         let Some((bounds, until)) = asks else {
-            self.events.push_back(Event::Lost { sub });
+            self.events.push_back(Event::Lost { sub, is_unrouted: false });
             return sub;
         };
         let stream = self.request(SUBSCRIBE, Kind::Answers { sub });
@@ -587,7 +599,7 @@ impl Peer {
         let sub = self.next_sub;
         self.next_sub = sub.saturating_add(1);
         if !self.discovery.has(&wanted.path, &wanted.identity) {
-            self.events.push_back(Event::Lost { sub });
+            self.events.push_back(Event::Lost { sub, is_unrouted: false });
             return Some(sub);
         }
         let bounds = Bounds { priority, max_age: Some(Duration::ZERO), start: None, end: None };
@@ -617,7 +629,7 @@ impl Peer {
         let sub = self.next_sub;
         self.next_sub = sub.saturating_add(1);
         if !self.discovery.has(&wanted.path, &wanted.identity) {
-            self.events.push_back(Event::Lost { sub });
+            self.events.push_back(Event::Lost { sub, is_unrouted: false });
             return sub;
         }
         let info = self.ask_info(sub, wanted);
@@ -1658,7 +1670,7 @@ impl Peer {
     fn lost(&mut self, sub: u64) {
         if self.asked.contains_key(&sub) {
             self.unsubscribe(sub);
-            self.events.push_back(Event::Lost { sub });
+            self.events.push_back(Event::Lost { sub, is_unrouted: false });
         }
     }
 

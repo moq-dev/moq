@@ -404,10 +404,10 @@ impl Wire {
         }
     }
 
-    pub fn reset<H: Host>(&mut self, stream: u64, host: &mut H) {
+    pub fn reset<H: Host>(&mut self, stream: u64, code: u64, host: &mut H) {
         match self {
             Wire::Hello { hello, .. } => hello.close(Fault::Violation),
-            Wire::Seven(peer) => peer.reset(stream, host),
+            Wire::Seven(peer) => peer.reset(stream, code, host),
             Wire::Older(peer) => peer.reset(stream, host),
         }
     }
