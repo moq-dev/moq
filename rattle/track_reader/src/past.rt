@@ -75,6 +75,8 @@ struct Asked {
     is_early: bool,
     /// It asked directly for `Start::Time(t)`, so a matching `Resolved.start` resolves its lower edge.
     is_time: bool,
+    /// Upstream is asked for exactly the time that it starts at. Another's request may say nothing of that.
+    is_own: bool,
 }
 
 /// Why no group of a part comes.
@@ -91,6 +93,14 @@ struct Lost {
     start: u64,
     end: u64,
     reason: Reason,
+}
+
+/// An in-flight pulled group that waits to be opened.
+#[derive(Clone, Copy, Drop)]
+struct Streaming {
+    info: StreamInfo,
+    /// How it ended, once it did. Until then nobody knows which times it holds.
+    state: Option<State>,
 }
 
 /// It has to be [closed](Past::close), since it holds groups.
@@ -124,6 +134,8 @@ pub struct Past {
     begun: Option<u64>,
     /// Resolved start key for a direct non-probe `Start::Time(t)` fetch, so large holder groups stream immediately.
     time_start: Option<u64>,
+    /// Upstream was asked for exactly the time that it starts at, and that is over.
+    is_time_answered: bool,
     is_refused: bool,
     /// It asked before the live edge was known, or for where it starts.
     is_early: bool,
@@ -132,7 +144,9 @@ pub struct Past {
     first: Option<Group>,
     ready: VecDeque<Group>,
     /// In-flight pulled groups queued to open for streaming via `Step::Stream`.
-    streaming: VecDeque<StreamInfo>,
+    streaming: VecDeque<Streaming>,
+    /// The latest group that it let go of while nobody knew whether it holds the time to start at.
+    shed: Option<u64>,
     /// Groups that were cut, in what it is asking for. They may have been open when that was answered, maybe to someone else before
     /// it came, and be whole by now. So it asks for each once more, and `again` has those that it did that for.
     stale: Vec<u64>,
@@ -182,12 +196,14 @@ impl Past {
             is_said: false,
             begun: None,
             time_start: None,
+            is_time_answered: false,
             is_refused: false,
             is_early: false,
             is_probed: false,
             first: None,
             ready: VecDeque::new(),
             streaming: VecDeque::new(),
+            shed: None,
             stale: Vec::new(),
             again: Vec::new(),
             spilled: None,
@@ -241,6 +257,7 @@ impl Past {
     {
         coalescer.leave(self.waiter, desk.slab);
         self.streaming.clear();
+        self.shed = None;
         self.asked.clear();
         self.stale.clear();
         self.is_refused = false;
@@ -266,6 +283,7 @@ impl Past {
         self.from = None;
         self.begun = None;
         self.time_start = None;
+        self.is_time_answered = false;
         self.is_probed = false;
     }
 
@@ -383,15 +401,15 @@ impl Past {
                 }
             }
             Delivered::GroupFrame { key: _ } => {}
-            Delivered::GroupEnd { key, state: _, sealed } => match sealed {
+            Delivered::GroupEnd { key, state, sealed } => match sealed {
                 Some(group) => {
                     self.note(group.prev().floor(group.key()), group.key());
-                    let is_streaming = self.streaming.iter().any(|it| it.key == group.key());
-                    if !is_streaming {
+                    if !self.end_stream(*key, *state) {
                         self.keep(group, desk);
                     }
                 }
                 None => {
+                    let is_streaming = self.end_stream(*key, *state);
                     let covered = self.asked.iter().any(|it| {
                         if !it.is_whole || *key >= it.to {
                             return false;
@@ -405,7 +423,9 @@ impl Past {
                     });
                     let known = self.is_locating
                         || self.ledger.has(*key)
-                        || self.streaming.iter().any(|it| it.key == *key)
+                        || is_streaming
+                        || self.shed == Some(*key)
+                        || self.stale.contains(key)
                         || self.ready.iter().any(|it| it.key() == *key);
                     if covered && !known && !self.is_out_of_range(*key) {
                         self.lose(Lost { start: *key, end: key.saturating_add(1), reason: Reason::Retryable });
@@ -442,7 +462,7 @@ impl Past {
         ensures settled { specs.Settled self.old.limit self.new.limit }
     {
         self.note(info.prev.floor(info.key), info.key);
-        if self.streaming.iter().any(|it| it.key == info.key) {
+        if self.streaming.iter().any(|it| it.info.key == info.key) {
             return;
         }
         let waiter = self.waiter;
@@ -466,7 +486,21 @@ impl Past {
             }
             return;
         }
-        self.streaming.push_back(info);
+        self.streaming.push_back(Streaming { info, state: None });
+    }
+
+    /// Notes how a group ended that waits to be opened. False if there is none at this key.
+    fn end_stream(&mut self, key: u64, state: State) -> bool
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        for it in self.streaming.iter_mut() {
+            if it.info.key == key {
+                it.state = Some(state);
+                return true;
+            }
+        }
+        false
     }
 
     /// Nothing is there. That is worth little once there is too much of it.
@@ -593,7 +627,11 @@ impl Past {
         }
         // Only the last one of those may have the time.
         match self.first.take() {
-            Some(before) if before.key() >= key => {
+            // One that upstream has more of is worth less than what it then brings.
+            Some(before)
+                if before.key() > key
+                    || before.key() == key && before.state() != State::Incomplete(Cut::Truncated) =>
+            {
                 group.release(desk.slab);
                 self.set_first(before, desk);
             }
@@ -648,6 +686,7 @@ impl Past {
             self.limit = self.bound(live, desk);
         }
         self.resolve(live, desk);
+        self.sift(coalescer, desk);
         if let (true, false, Some(start), Some(end)) = (self.is_served, self.is_said, self.from, self.limit) {
             self.is_said = true;
             return Step::Span { start, end: end.max(start) };
@@ -773,6 +812,7 @@ impl Past {
         self.start = span::normalize(self.start, live, desk.shard, desk.number, desk.now);
         if was_back && matches!(self.start, Start::Time(_)) {
             self.time_start = None;
+            self.is_time_answered = false;
             // Some that came already may be from before that.
             'sift: for _ in 0..self.ready.len() {
                 let Some(group) = self.ready.pop_front() else { break };
@@ -792,8 +832,50 @@ impl Past {
         };
         let Some(from) = from else { return };
         self.from = Some(from);
+        if let Some(key) = self.shed.take() {
+            if key >= from {
+                // It is one of its span after all, and it asks for that again.
+                self.stale.push(key);
+            }
+        }
         if let Some(group) = self.first.take() {
             self.ready.push_front(group);
+        }
+    }
+
+    /// Lets go of the streams that it need not wait with until it knows which group holds its time, since it reads none of them
+    /// before that, and upstream waits for its readers.
+    fn sift(&mut self, coalescer: &mut Coalescer, desk: &mut Desk<'_>)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        let (None, None, Start::Time(t)) = (self.from, self.time_start, self.start) else { return };
+        let mut last = self.first.as_ref().map(|group| group.key());
+        for it in self.streaming.iter() {
+            if it.info.key <= t && last.is_none_or(|key| it.info.key > key) {
+                last = Some(it.info.key);
+            }
+        }
+        'streaming: for _ in 0..self.streaming.len() {
+            let Some(it) = self.streaming.pop_front() else { break };
+            let key = it.info.key;
+            // Only the last one of those may have the time.
+            let is_before = key <= t && last.is_some_and(|last| key < last);
+            let is_held_up = key <= t
+                && match it.state {
+                    None => it.info.fetch.is_some_and(|fetch| coalescer.is_held_up(self.waiter, fetch, key)),
+                    // Upstream may have all of it.
+                    Some(state) => state == State::Incomplete(Cut::Truncated),
+                };
+            if !is_before && !is_held_up {
+                self.streaming.push_back(it);
+                continue;
+            }
+            if !is_before {
+                // It asks for the time itself, once what it shares is over.
+                self.shed = Some(key);
+            }
+            coalescer.detach_pull(self.waiter, key, desk.slab);
         }
     }
 
@@ -815,21 +897,38 @@ impl Past {
         }
     }
 
-    /// The key to start at for a time, if what came says so.
+    /// The key to start at for a time, if what came proves it. As for what is [held](group_cache::resolve::time), a group that is
+    /// open or was cut doesn't say which times it holds, so nor does it hold this one.
     fn holder(&self, t: u64) -> Option<u64> {
         let mut best = self.first.as_ref().map(|g| (g.key(), Some(g.state())));
-        for info in self.streaming.iter() {
-            if info.key <= t && best.is_none_or(|(key, _)| info.key > key) {
-                best = Some((info.key, None));
+        for it in self.streaming.iter() {
+            if it.info.key <= t && best.is_none_or(|(key, _)| it.info.key > key) {
+                best = Some((it.info.key, it.state));
+            }
+        }
+        if let Some(shed) = self.shed {
+            if shed <= t && best.is_none_or(|(key, _)| shed > key) {
+                best = Some((shed, None));
             }
         }
         let Some((key, state)) = best else { return if self.is_probed { Some(t) } else { None } };
-        if let Some(State::Complete { end_ts: Some(end) }) = state {
-            // Nothing exists from there up to its end.
-            return Some(if end > t { key } else { end.max(key.saturating_add(1)) });
+        if key == t {
+            return Some(key);
         }
-        // Nor any other between it and the time.
-        if self.is_probed || self.ledger.is_done(key.saturating_add(1), t.saturating_add(1)) { Some(key) } else { None }
+        let Some(State::Complete { end_ts }) = state else {
+            // Only upstream knows, and has to be asked for this very time. If it has no group to start with, or can't say, then this
+            // one isn't it.
+            return if self.is_probed && self.is_time_answered { Some(t) } else { None };
+        };
+        // Nothing exists from the group up to its end.
+        let next = key.saturating_add(1);
+        let (start, empty) = match end_ts {
+            Some(end) if end > t => return Some(key),
+            Some(end) => (end.max(next), end.max(next)),
+            None => (key, next),
+        };
+        // Nor may there be any other between that and the time.
+        if self.is_probed || self.ledger.is_done(empty, t.saturating_add(1)) { Some(start) } else { None }
     }
 
     /// Whether this group may go now. Single-stream ordered fetches go in order; streaming readers and uni-stream adapters
@@ -845,18 +944,24 @@ impl Past {
         }
     }
 
+    /// Whether it has yet to learn where it starts, and can't tell which of the groups that came are before that. They stay until then.
+    fn is_unplaced(&self) -> bool {
+        self.from.is_none() && matches!(self.start, Start::LiveBack(_))
+    }
+
     fn next_stream(&mut self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Option<StreamInfo>
         ensures grows { specs.Grows self.old.ledger self.new.ledger }
         ensures fresh { (info : _) → result ≡ Some info → specs.Fresh info.key self.old.ledger self.new.ledger }
         ensures settled { specs.Settled self.old.limit self.new.limit }
     {
-        if self.limit.is_none() {
+        if self.limit.is_none() || self.is_unplaced() {
             return None;
         }
         'streaming: for _ in 0..self.streaming.len() {
-            let info = self.streaming.pop_front()?;
+            let it = self.streaming.pop_front()?;
+            let info = it.info;
             if !self.is_next(info.key) {
-                self.streaming.push_back(info);
+                self.streaming.push_back(it);
                 continue;
             }
             if self.wants(info.key) {
@@ -867,7 +972,7 @@ impl Past {
                 continue;
             }
             if self.from.is_none() && matches!(self.start, Start::Time(t) if info.key <= t) {
-                self.streaming.push_back(info);
+                self.streaming.push_back(it);
                 continue;
             }
             coalescer.detach_pull(self.waiter, info.key, desk.slab);
@@ -880,7 +985,7 @@ impl Past {
         ensures fresh { (group : _) → result ≡ Some group → specs.Fresh group.key self.old.ledger self.new.ledger }
         ensures settled { specs.Settled self.old.limit self.new.limit }
     {
-        if self.limit.is_none() {
+        if self.limit.is_none() || self.is_unplaced() {
             return None;
         }
         'ready: for _ in 0..self.ready.len() {
@@ -949,6 +1054,12 @@ impl Past {
                 self.is_probed = false;
                 continue;
             }
+            self.is_time_answered = self.is_time_answered || it.is_own;
+            if is_refused && it.is_time && !it.is_own && self.from.is_none() {
+                // Another's request failed, and upstream has yet to be asked for this time.
+                self.is_probed = false;
+                continue;
+            }
             if !is_refused && !it.is_whole {
                 // It only knows now what others fetch.
                 self.is_probed = false;
@@ -1010,7 +1121,8 @@ impl Past {
             .len()
             .saturating_add(self.streaming.len())
             .saturating_add(self.lost.len())
-            .saturating_add(self.stale.len());
+            .saturating_add(self.stale.len())
+            .saturating_add(1);
         'held: for _ in 0..=steps {
             let Some((start, end)) = self.held(from, to) else { break };
             self.ledger.mark(from, start);
@@ -1028,11 +1140,14 @@ impl Past {
         for group in self.ready.iter() {
             found = nearer(found, group.key(), group.key().saturating_add(1), from, to);
         }
-        for info in self.streaming.iter() {
-            found = nearer(found, info.key, info.key.saturating_add(1), from, to);
+        for it in self.streaming.iter() {
+            found = nearer(found, it.info.key, it.info.key.saturating_add(1), from, to);
         }
         for it in self.lost.iter() {
             found = nearer(found, it.start, it.end, from, to);
+        }
+        if let Some(key) = self.shed {
+            found = nearer(found, key, key.saturating_add(1), from, to);
         }
         for key in self.stale.iter() {
             found = nearer(found, *key, key.saturating_add(1), from, to);
@@ -1181,7 +1296,7 @@ impl Past {
         }
         if self.limit.is_some()
             && (!self.empty.is_empty()
-                || self.streaming.iter().any(|info| self.is_next(info.key))
+                || self.streaming.iter().any(|it| self.is_next(it.info.key))
                 || self.plan.iter().any(|key| self.is_next(*key)))
         {
             return Step::Again;
@@ -1384,6 +1499,7 @@ impl Past {
             is_whole,
             is_early: self.limit.is_none(),
             is_time: matches!(from, Start::Time(_)),
+            is_own: matches!(from, Start::Time(t) if coalescer.asks_for(self.waiter, t)),
         });
         if self.is_served && self.limit.is_none() {
             // It may share one that was answered before.
@@ -1427,12 +1543,14 @@ impl Past {
             is_said: _,
             begun: _,
             time_start: _,
+            is_time_answered: _,
             is_refused: _,
             is_early: _,
             is_probed: _,
             first,
             mut ready,
             streaming: _,
+            shed: _,
             stale: _,
             again: _,
             spilled: _,

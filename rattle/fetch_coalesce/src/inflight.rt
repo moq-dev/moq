@@ -538,6 +538,16 @@ impl InFlight {
         false
     }
 
+    /// Whether the open group `key` on `fetch` has no room for more until `waiter` reads it, or shed what that has yet to read.
+    pub(crate) fn is_held_up(&self, waiter: u64, fetch: u64, key: u64) -> bool {
+        let Some(at) = self.find_open(fetch, key) else { return false };
+        let group = &self.groups[at];
+        match group.cursors.get(&waiter) {
+            Some(&(cursor, _)) => group.bytes >= self.window || group.first_frame > cursor,
+            None => false,
+        }
+    }
+
     /// Whether `key` on `fetch` is currently open and still holds frame 0 intact.
     pub(crate) fn has_frame_zero(&self, fetch: u64, key: u64) -> bool {
         match self.find_open(fetch, key) {

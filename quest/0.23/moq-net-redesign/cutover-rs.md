@@ -70,7 +70,6 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 ## Required
 
 - [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) - the versions that a node can't speak yet
-- [Fix LiveBack pre-SUBSCRIBE_OK loss, Past::holder soundness, and Lane::time_start in Rattle](/quest/0.23/moq-net-redesign/rattle-past-coalescer-fixes.md) - data-loss and cache-honesty fixes before cutover
 - [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) - liveness, peer-bound, wakeup, and slab-leak fixes before cutover
 - [Fix stalled-source failover track-end delivery and post-end monitoring](/quest/0.23/moq-net-redesign/moq-host-stalled-failover-end.md) - delivers finished-track failover end cleanly and unfollows `health_monitor` after track end before cutover
 

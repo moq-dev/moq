@@ -41,7 +41,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix LiveBack pre-SUBSCRIBE_OK loss, Past::holder soundness, and Lane::time_start in Rattle](/quest/0.23/moq-net-redesign/rattle-past-coalescer-fixes.md) - immediate `0.23` bug fixes that this quest proves mechanically in MIR
 - [Prove moq_lite08 span accounting, stream credit, liveness, and host bounds in Rattle MIR](/quest/0.23.x/rattle-moq-lite08-proofs.md) - sibling Rattle MIR spec closure
 
 ## Hosts

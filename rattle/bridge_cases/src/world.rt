@@ -29,7 +29,7 @@ use track_reader::past::{Past, Step as Read};
 use track_reader::{End as Last, Item, Start as First, Subscription, TrackReader, Waiting, pump};
 use waiters::{Owed, Seat};
 
-/// The ticks of each track are milliseconds.
+/// The ticks of each track are milliseconds, unless [`Op::Timescale`] says otherwise.
 const TIMESCALE: u64 = 1000;
 
 /// Where a reader begins, with times in milliseconds.
@@ -79,6 +79,8 @@ pub enum Call {
 pub enum Op {
     /// So many milliseconds pass.
     Advance(u64),
+    /// So many ticks a second has each track that opens from now on, or 0 if its timestamps have no scale.
+    Timescale(u64),
 
     // The routes.
     /// A peer comes that has nothing yet.
@@ -337,6 +339,7 @@ struct Parts {
     woken: Vec<Owed>,
     ready: VecDeque<u64>,
     now: Instant,
+    timescale: u64,
 }
 
 /// It has to be closed, or all that it holds leaks.
@@ -841,6 +844,7 @@ impl Parts {
             route: None,
             bridge,
             coalescer: Coalescer::with_window(pull_window),
+            timescale: TIMESCALE,
             upstream: Upstream { told: VecDeque::new(), answers: VecDeque::new() },
             waiting: Numbered { readers: Vec::new(), fetches: Vec::new() },
             views: BTreeMap::new(),
@@ -871,6 +875,7 @@ impl Parts {
             served: _,
             woken,
             ready: _,
+            timescale: _,
             now,
         } = self;
         let mut coalescer = coalescer;
@@ -1161,9 +1166,13 @@ impl Parts {
                 Reply::Got(got)
             }
             Op::Action => Reply::Action(self.bridge.action().map(call)),
+            Op::Timescale(timescale) => {
+                self.timescale = timescale;
+                Reply::Done
+            }
             Op::Opened { source, live_key, max_age, has_ended } => {
                 let info = Info { compression: Compression::None, ext: None };
-                let opening = Opening { info, live_key, timescale: TIMESCALE, max_age: max_age.map(millis), has_ended };
+                let opening = Opening { info, live_key, timescale: self.timescale, max_age: max_age.map(millis), has_ended };
                 self.bridge.opened(source, opening, &mut self.routes, self.monitor.as_mut(), &mut desk);
                 Reply::Done
             }

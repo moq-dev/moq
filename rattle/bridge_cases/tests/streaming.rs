@@ -4,7 +4,7 @@
 
 mod net;
 
-use bridge_cases::{Action as Fetch, End, Got, Join, Op, Order, Prev, Reply, Sent, Span, Start, State, Stop, To, World};
+use bridge_cases::{Action as Fetch, Cut, End, Got, Join, Op, Order, Prev, Reply, Sent, Span, Start, State, Stop, To, World};
 use net::{Net, calls, drain, ending, fetches, neighbour, opened, want};
 
 const BIG: u64 = 1 << 24;
@@ -1681,4 +1681,348 @@ fn review_edge_case_regressions() {
 		);
 		assert!(world.close());
 	}
+}
+
+/// A world with a live track whose latest group is at `live_key`, and so many ticks a second.
+fn live_world(live_key: u64, timescale: u64) -> World {
+	let mut world = World::new(1, BIG, Some(5000), None);
+	let Reply::Peer(up) = world.take(Op::Connect) else { unreachable!() };
+	world.take(Op::Announce { peer: up, node: 40, cost: 1 });
+	world.take(Op::Timescale(timescale));
+	world.take(Op::Read { reader: 1, want: want(Join::Latest) });
+	let _ = world.take(Op::Action);
+	world.take(Op::Opened { source: 0, live_key: Some(live_key), max_age: None, has_ended: false });
+	let _ = poll_all(&mut world, 1);
+	world
+}
+
+/// The only fetch that upstream is newly asked for.
+fn one_fetch(world: &mut World) -> (u64, Span) {
+	match take_fetches(world).as_slice() {
+		[(Fetch::Open { fetch, span, is_probe: false, .. }, _)] => (*fetch, *span),
+		other => panic!("{other:?}"),
+	}
+}
+
+/// The groups that a reader got any of, once it has nothing more to read for now.
+fn keys_of(got: &[Got]) -> Vec<u64> {
+	got.iter()
+		.filter_map(|it| match *it {
+			Got::Group { key, .. } | Got::PullOpen { key, .. } | Got::Open { key, .. } => Some(key),
+			_ => None,
+		})
+		.collect()
+}
+
+/// Upstream brings a whole group of one frame as a stream.
+fn pull(world: &mut World, fetch: u64, key: u64, prev: u64, state: State) {
+	world.take(Op::PullOpen { fetch, key, prev: Prev::Group(prev), frame_start: 0 });
+	world.take(Op::PullFrame { fetch, key, index: 0, len: 32 });
+	world.take(Op::PullEnd { fetch, key, state });
+	assert_eq!(take_fetches(world), []);
+}
+
+/// Streams overtake `SUBSCRIBE_OK`, and until that says where a look back starts, no group is known to be before it. Without a
+/// scale the live edge doesn't say so either.
+#[test]
+fn groups_before_a_look_back_resolves_are_kept() {
+	for is_streamed in [true, false] {
+		let mut world = live_world(90, 0);
+		world.take(Op::Read { reader: 2, want: want(net::live(5000)) });
+		assert_eq!(poll_all(&mut world, 2), []);
+		let (fetch, span) = one_fetch(&mut world);
+		assert_eq!(span.from, Start::LiveBack(5000));
+
+		if is_streamed {
+			pull(&mut world, fetch, 80, 70, WHOLE);
+		} else {
+			world.take(Op::Bring { fetch, key: 80, prev: Prev::Group(70), state: WHOLE, frames: 1, len: 32 });
+			assert_eq!(take_fetches(&mut world), []);
+		}
+		assert_eq!(poll_all(&mut world, 2), [], "nobody knows yet where it starts");
+
+		world.take(Op::Resolve { fetch, start: Some(80), end: Some(90), largest: Some(90) });
+		world.take(Op::FinishFetch { fetch, is_failed: false });
+		assert_eq!(take_fetches(&mut world), []);
+		assert_eq!(keys_of(&poll_all(&mut world, 2)), [80], "is_streamed: {is_streamed}");
+		assert_eq!(take_fetches(&mut world), []);
+		assert!(world.close());
+	}
+}
+
+/// Readers 2 and 3 share a fetch for the time 10, of which the group at 10 is open and the one after it is at 25. Reader 3 wants
+/// the time 20, which nobody knows yet whether the open group holds. Returns what it got so far too.
+fn time_shared(stop: u64) -> (World, u64, Vec<Got>) {
+	let mut world = live_world(100, 1000);
+	world.take(Op::Read { reader: 2, want: ending(Join::Time(10), Stop::BeforeKey(stop)) });
+	world.take(Op::Read { reader: 3, want: ending(Join::Time(20), Stop::BeforeKey(stop)) });
+	assert_eq!(poll_all(&mut world, 2), []);
+	assert_eq!(poll_all(&mut world, 3), []);
+	let (fetch, span) = one_fetch(&mut world);
+	assert_eq!(span.from, Start::Time(10));
+	world.take(Op::Resolve { fetch, start: Some(10), end: Some(stop), largest: Some(100) });
+	world.take(Op::PullOpen { fetch, key: 10, prev: Prev::Group(0), frame_start: 0 });
+	world.take(Op::PullFrame { fetch, key: 10, index: 0, len: 32 });
+	if stop > 25 {
+		pull(&mut world, fetch, 25, 10, WHOLE);
+	}
+	assert_eq!(take_fetches(&mut world), []);
+	assert!(keys_of(&poll_all(&mut world, 2)).contains(&10));
+	let early = poll_all(&mut world, 3);
+	assert!(!keys_of(&early).contains(&10), "an open group doesn't say that it holds the time: {early:?}");
+	(world, fetch, early)
+}
+
+/// An open group proves nothing of a later time, and once it ends only its own end does.
+#[test]
+fn an_open_group_holds_no_later_time_yet() {
+	for (end_ts, keys) in [(Some(15), vec![25]), (Some(21), vec![10, 25]), (None, vec![10, 25])] {
+		let (mut world, fetch, mut got) = time_shared(28);
+		world.take(Op::PullEnd { fetch, key: 10, state: State::Complete { end_ts } });
+		world.take(Op::FinishFetch { fetch, is_failed: false });
+		assert_eq!(take_fetches(&mut world), []);
+		// It may ask for what is still unproven before the group at 25.
+		for _ in 0..4 {
+			if got.last() == Some(&Got::Finished) {
+				break;
+			}
+			got.extend(poll_all(&mut world, 3));
+			for (told, _) in take_fetches(&mut world) {
+				let Fetch::Open { fetch, .. } = told else { continue };
+				world.take(Op::Resolve { fetch, start: None, end: Some(28), largest: Some(100) });
+				world.take(Op::FinishFetch { fetch, is_failed: false });
+				assert_eq!(take_fetches(&mut world), []);
+			}
+		}
+		let mut seen = keys_of(&got);
+		seen.sort();
+		assert_eq!(seen, keys, "end_ts: {end_ts:?}, {got:?}");
+		assert_eq!(got.last(), Some(&Got::Finished), "end_ts: {end_ts:?}");
+		assert!(world.close());
+	}
+}
+
+/// How the group at 10 is cut: by its publisher, on its way, or since the whole fetch fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Short {
+	Declared,
+	Truncated,
+	Failed,
+}
+
+/// A group that was cut never says which times it holds, and nor does another's fetch that failed, so upstream is asked for the
+/// time itself, and once is enough.
+#[test]
+fn a_cut_group_has_upstream_asked_for_the_time() {
+	// Where upstream says that the time 20 starts, or that it can't say.
+	for answer in [Ok(Some(25)), Ok(Some(10)), Ok(None), Err(())] {
+		for short in [Short::Declared, Short::Truncated, Short::Failed] {
+			let case = format!("{answer:?}, {short:?}");
+			let stop = if answer == Ok(None) { 24 } else { 28 };
+			let (mut world, fetch, mut got) = time_shared(stop);
+			match short {
+				Short::Declared => world.take(Op::PullEnd { fetch, key: 10, state: State::Incomplete(Cut::Declared) }),
+				Short::Truncated => world.take(Op::PullEnd { fetch, key: 10, state: State::Incomplete(Cut::Truncated) }),
+				Short::Failed => Reply::Done,
+			};
+			world.take(Op::FinishFetch { fetch, is_failed: short == Short::Failed });
+			assert_eq!(take_fetches(&mut world), []);
+			got.extend(poll_all(&mut world, 3));
+			assert!(!keys_of(&got).contains(&10), "{case}: {got:?}");
+			let (fetch, span) = one_fetch(&mut world);
+			assert_eq!(span.from, Start::Time(20), "{case}");
+			if let Ok(start) = answer {
+				world.take(Op::Resolve { fetch, start, end: Some(stop), largest: Some(100) });
+			}
+			if answer == Ok(Some(10)) {
+				world.take(Op::PullOpen { fetch, key: 10, prev: Prev::Group(0), frame_start: 0 });
+				world.take(Op::PullFrame { fetch, key: 10, index: 0, len: 32 });
+				world.take(Op::PullFrame { fetch, key: 10, index: 1, len: 32 });
+				world.take(Op::PullEnd { fetch, key: 10, state: WHOLE });
+			}
+			world.take(Op::FinishFetch { fetch, is_failed: answer.is_err() });
+			assert_eq!(take_fetches(&mut world), []);
+			got.extend(poll_all(&mut world, 3));
+			if short == Short::Failed && got.last() != Some(&Got::Finished) {
+				// Nor did the one that failed say what is after the group at 25.
+				let (fetch, span) = one_fetch(&mut world);
+				assert_eq!(span.from, Start::Key(26), "{case}");
+				if answer.is_ok() {
+					world.take(Op::Resolve { fetch, start: None, end: Some(stop), largest: Some(100) });
+				}
+				world.take(Op::FinishFetch { fetch, is_failed: answer.is_err() });
+				assert_eq!(take_fetches(&mut world), []);
+				got.extend(poll_all(&mut world, 3));
+			}
+			let seen = keys_of(&got);
+			assert_eq!(seen.contains(&10), answer == Ok(Some(10)), "{case}: {got:?}");
+			assert_eq!(seen.contains(&25), stop > 25, "{case}: {got:?}");
+			if seen.contains(&10) && short != Short::Declared {
+				assert!(got.contains(&Got::End { key: 10, frames: 2, state: WHOLE }), "{case}: {got:?}");
+			}
+			assert!(!got.iter().any(|it| matches!(it, Got::PermanentDrop { .. })), "{case}: {got:?}");
+			// A shared fetch that came to its end did say all that there is from the time 20 on.
+			let is_gap = answer.is_err() && short == Short::Failed;
+			assert_eq!(got.iter().any(|it| matches!(it, Got::Dropped { .. })), is_gap, "{case}: {got:?}");
+			assert_eq!(got.last(), Some(&Got::Finished), "{case}: {got:?}");
+			assert_eq!(take_fetches(&mut world), [], "{case}");
+			assert!(world.close());
+		}
+	}
+}
+
+/// Another's fetch may have the first group, so a reader asks where its time starts. If upstream can't say, asking again while that
+/// fetch goes on wouldn't help either.
+#[test]
+fn a_refused_start_is_asked_for_once() {
+	let mut world = live_world(100, 1000);
+	world.take(Op::Read { reader: 2, want: ending(Join::Key(0), Stop::BeforeKey(50)) });
+	assert_eq!(poll_all(&mut world, 2), []);
+	let (other, _) = one_fetch(&mut world);
+	world.take(Op::Resolve { fetch: other, start: Some(0), end: Some(50), largest: Some(100) });
+	assert_eq!(take_fetches(&mut world), []);
+
+	world.take(Op::Read { reader: 3, want: ending(Join::Time(40), Stop::BeforeKey(50)) });
+	assert_eq!(poll_all(&mut world, 3), []);
+	let told = take_fetches(&mut world);
+	let [(Fetch::Open { fetch, span, is_probe: true, .. }, _)] = told.as_slice() else { panic!("{told:?}") };
+	assert_eq!(span.from, Start::Time(40));
+	world.take(Op::FinishFetch { fetch: *fetch, is_failed: true });
+	assert_eq!(take_fetches(&mut world), []);
+	assert_eq!(poll_all(&mut world, 3), [Got::Dropped { start: 40, end: 50 }, Got::Finished]);
+	assert_eq!(take_fetches(&mut world), []);
+	assert!(world.close());
+}
+
+/// Upstream says where the time starts before anyone knows the live edge. The group there fills the window, and still comes.
+#[test]
+fn a_proven_start_waits_for_the_live_edge() {
+	let mut world = World::with_window(1, BIG, Some(5000), None, 1024, 256, 1024);
+	let Reply::Peer(up) = world.take(Op::Connect) else { unreachable!() };
+	world.take(Op::Announce { peer: up, node: 40, cost: 1 });
+	world.take(Op::Read { reader: 2, want: want(Join::Time(20)) });
+	let _ = world.take(Op::Action);
+	assert_eq!(poll_all(&mut world, 2), []);
+	let (fetch, span) = one_fetch(&mut world);
+	assert_eq!(span.from, Start::Time(20));
+	world.take(Op::Resolve { fetch, start: Some(10), end: Some(30), largest: Some(30) });
+	world.take(Op::PullOpen { fetch, key: 10, prev: Prev::Group(0), frame_start: 0 });
+	for index in 0..4 {
+		world.take(Op::PullFrame { fetch, key: 10, index, len: 256 });
+		let _ = take_fetches(&mut world);
+		assert_eq!(poll_all(&mut world, 2), []);
+	}
+	world.take(Op::Opened { source: 0, live_key: Some(30), max_age: None, has_ended: false });
+	let mut got = poll_all(&mut world, 2);
+	for index in 4..12 {
+		let _ = take_fetches(&mut world);
+		assert_eq!(world.take(Op::IsPullPaused { fetch }), Reply::Pause(bridge_cases::Pause::None));
+		world.take(Op::PullFrame { fetch, key: 10, index, len: 256 });
+		let _ = take_fetches(&mut world);
+		got.extend(poll_all(&mut world, 2));
+	}
+	world.take(Op::PullEnd { fetch, key: 10, state: WHOLE });
+	world.take(Op::FinishFetch { fetch, is_failed: false });
+	let _ = take_fetches(&mut world);
+	got.extend(poll_all(&mut world, 2));
+	assert!(got.contains(&Got::End { key: 10, frames: 12, state: WHOLE }), "{got:?}");
+	assert!(!got.iter().any(|it| matches!(it, Got::Dropped { .. } | Got::Lost { .. })), "{got:?}");
+	assert!(world.close());
+}
+
+/// Whoever can't tell yet whether a group holds its time doesn't read it, so it may not keep that from getting on either: not one
+/// open group that is longer than the window, nor more groups before the time than upstream may have waiting.
+#[test]
+fn a_reader_that_seeks_a_time_holds_nothing_up() {
+	// The first one shares its fetch, and then leaves.
+	let start = |t: u64, stop: u64| {
+		let mut world = World::with_window(1, BIG, Some(5000), None, 1024, 256, 1024);
+		let Reply::Peer(up) = world.take(Op::Connect) else { unreachable!() };
+		world.take(Op::Announce { peer: up, node: 40, cost: 1 });
+		world.take(Op::Read { reader: 1, want: want(Join::Latest) });
+		let _ = world.take(Op::Action);
+		world.take(Op::Opened { source: 0, live_key: Some(1000), max_age: None, has_ended: false });
+		let _ = poll_all(&mut world, 1);
+		for (reader, t) in [(2, 10), (3, t)] {
+			world.take(Op::Read { reader, want: ending(Join::Time(t), Stop::BeforeKey(stop)) });
+			assert_eq!(poll_all(&mut world, reader), []);
+		}
+		let (fetch, _) = one_fetch(&mut world);
+		world.take(Op::Resolve { fetch, start: Some(10), end: Some(stop), largest: Some(1000) });
+		assert_eq!(take_fetches(&mut world), []);
+		world.take(Op::Stop { reader: 2 });
+		(world, fetch)
+	};
+
+	for has_next in [false, true] {
+		let (mut world, fetch) = start(20, 28);
+		let mut got = Vec::new();
+		world.take(Op::PullOpen { fetch, key: 10, prev: Prev::Group(0), frame_start: 0 });
+		if has_next {
+			pull(&mut world, fetch, 25, 10, WHOLE);
+		}
+		for index in 0..12 {
+			world.take(Op::PullFrame { fetch, key: 10, index, len: 256 });
+			let _ = take_fetches(&mut world);
+			got.extend(poll_all(&mut world, 3));
+			let _ = take_fetches(&mut world);
+			assert_eq!(world.take(Op::IsPullPaused { fetch }), Reply::Pause(bridge_cases::Pause::None), "{has_next}");
+		}
+		world.take(Op::PullEnd { fetch, key: 10, state: WHOLE });
+		if !has_next {
+			pull(&mut world, fetch, 25, 10, WHOLE);
+		}
+		world.take(Op::FinishFetch { fetch, is_failed: false });
+		let _ = take_fetches(&mut world);
+		got.extend(poll_all(&mut world, 3));
+		assert!(!keys_of(&got).contains(&10), "{got:?}");
+
+		// The group did hold the time, and comes whole from a fetch that says so.
+		let (fetch, span) = one_fetch(&mut world);
+		assert_eq!(span.from, Start::Time(20));
+		let End::Before(end) = span.end else { panic!("{span:?}") };
+		world.take(Op::Resolve { fetch, start: Some(10), end: Some(end), largest: Some(1000) });
+		world.take(Op::PullOpen { fetch, key: 10, prev: Prev::Group(0), frame_start: 0 });
+		for index in 0..12 {
+			world.take(Op::PullFrame { fetch, key: 10, index, len: 256 });
+			let _ = take_fetches(&mut world);
+			got.extend(poll_all(&mut world, 3));
+			let _ = take_fetches(&mut world);
+		}
+		world.take(Op::PullEnd { fetch, key: 10, state: WHOLE });
+		world.take(Op::FinishFetch { fetch, is_failed: false });
+		let _ = take_fetches(&mut world);
+		got.extend(poll_all(&mut world, 3));
+		assert!(got.contains(&Got::End { key: 10, frames: 12, state: WHOLE }), "{has_next}: {got:?}");
+		assert_eq!(keys_of(&got).iter().filter(|&&key| key == 25).count(), 1, "{got:?}");
+		assert_eq!(got.last(), Some(&Got::Finished), "{has_next}: {got:?}");
+		assert!(world.close());
+	}
+
+	// Only the last of many that are before the time may hold it.
+	let (mut world, fetch) = start(500, 600);
+	let mut got = Vec::new();
+	for key in 10..50 {
+		let prev = if key == 10 { 0 } else { key - 1 };
+		world.take(Op::PullOpen { fetch, key, prev: Prev::Group(prev), frame_start: 0 });
+		world.take(Op::PullFrame { fetch, key, index: 0, len: 32 });
+		world.take(Op::PullEnd { fetch, key, state: WHOLE });
+		let _ = take_fetches(&mut world);
+		got.extend(poll_all(&mut world, 3));
+		let _ = take_fetches(&mut world);
+		assert_eq!(world.take(Op::IsPullPaused { fetch }), Reply::Pause(bridge_cases::Pause::None), "{key}");
+	}
+	world.take(Op::FinishFetch { fetch, is_failed: false });
+	let _ = take_fetches(&mut world);
+	got.extend(poll_all(&mut world, 3));
+	// What is between that and the time is still to be proven empty.
+	let (fetch, span) = one_fetch(&mut world);
+	assert_eq!((span.from, span.end), (Start::Key(50), End::Before(500)));
+	world.take(Op::Resolve { fetch, start: None, end: Some(500), largest: Some(1000) });
+	world.take(Op::FinishFetch { fetch, is_failed: false });
+	let _ = take_fetches(&mut world);
+	got.extend(poll_all(&mut world, 3));
+	assert_eq!(keys_of(&got), [49]);
+	assert_eq!(got.last(), Some(&Got::Finished));
+	assert!(world.close());
 }

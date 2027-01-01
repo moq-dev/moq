@@ -125,9 +125,15 @@ impl Lane {
             return Some(self.at);
         }
         match self.asked_from {
-            Start::Time(asked) if t <= asked && (self.at <= t || asked < self.at) => Some(self.at),
+            // No group begins between what upstream was asked for and what it began with.
+            Start::Time(asked) if (self.at <= t && t <= asked) || (asked <= t && t <= self.at) => Some(self.at),
             _ => None,
         }
+    }
+
+    /// Whether upstream is asked for exactly this time, if only where that starts, so that asking again would say no more of it.
+    pub(crate) fn asks_for(self, t: u64) -> bool {
+        self.asked_from == Start::Time(t)
     }
 
     fn is_sought(self, seek: Seek) -> bool

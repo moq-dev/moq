@@ -1626,3 +1626,29 @@ fn disconnect_while_paused_with_opens_resumes_on_next_route() {
 		assert!(world.close());
 	}
 }
+
+/// A fetch for the time 20 says where another time starts only if that is between the two: at 30 nothing proves what is before 20.
+#[test]
+fn a_fetch_for_a_time_says_little_of_others() {
+	let resolved = |asked: u64, start: u64| {
+		let mut world = World::new(1, 0);
+		world.take(Op::Open { track: 0, max_age: None });
+		let asking = span(Start::Time(asked), End::Before(40));
+		world.take(Op::Request { waiter: 0, span: asking, priority: 0 });
+		assert!(matches!(world.take(Op::Pump), Reply::Told(Action::Open { fetch: 0, .. })));
+		world.take(Op::Resolve { fetch: 0, start: Some(start), end: Some(40), largest: Some(50) });
+		while world.take(Op::Pump) != Reply::Idle {}
+		world
+	};
+	let check = |mut world: World, times: &[(u64, Option<u64>)]| {
+		for &(t, start) in times {
+			assert_eq!(world.take(Op::TimeStart { waiter: 0, t }), Reply::At(start), "time {t}");
+		}
+		world.take(Op::Leave { waiter: 0 });
+		assert!(world.close());
+	};
+	// The time is in a gap, and a group at 10 may hold 12.
+	check(resolved(20, 30), &[(12, None), (19, None), (20, Some(30)), (25, Some(30)), (30, Some(30)), (31, None)]);
+	// The group at 10 holds the time, and so all before that too.
+	check(resolved(20, 10), &[(9, None), (10, Some(10)), (15, Some(10)), (20, Some(10)), (21, None)]);
+}

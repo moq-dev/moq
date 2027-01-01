@@ -76,7 +76,7 @@ Execution waves:
   14c. Done: [`rattle/`](/rattle/README.md) has `moq_host`, what a node keeps between its sessions, tracks, and routes, for `moq-lite-01` to `-07` ([#15076](https://github.com/moq-dev/moq/pull/15076))
   14d. Done: `rattle/moq_host` has datagram tracks, track lists, tracks on demand, `FetchHandler`, deflate, a cache governor, and failover for `moq-lite-01` to `-07` ([#15091](https://github.com/moq-dev/moq/pull/15091))
   14e. [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) (`[L]`, gates 15)
-  14f. [Fix LiveBack pre-SUBSCRIBE_OK loss, Past::holder soundness, and Lane::time_start in Rattle](/quest/0.23/moq-net-redesign/rattle-past-coalescer-fixes.md) (`[S]`, gates 15)
+  14f. Done: `rattle/track_reader` and `rattle/fetch_coalesce` keep the groups that come before `SUBSCRIBE_OK` says where a look back starts, and start a `Time` only at a proven group ([#15135](https://github.com/moq-dev/moq/pull/15135))
   14g. [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) (`[M]`, gates 15)
   14h. Done: `rattle/moq_wire_lite` serves the groups of a past range that its publisher is yet to end, or that only the live track has, once each, instead of `SUBSCRIBE_DROP`
   14i. [Fix stalled-source failover track-end delivery and post-end monitoring](/quest/0.23/moq-net-redesign/moq-host-stalled-failover-end.md) (`[S]`, after 14d and 14e, gates 15)

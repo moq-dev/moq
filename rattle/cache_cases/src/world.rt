@@ -60,6 +60,8 @@ pub enum Op {
     Leave { waiter: u64 },
     Update { waiter: u64, priority: i8 },
     IsWaiting { waiter: u64 },
+    /// Where the fetches that it waits for say that a time starts.
+    TimeStart { waiter: u64, t: u64 },
     Settled,
     /// Takes a step between the coalescer and upstream.
     Pump,
@@ -399,6 +401,7 @@ impl Parts {
                 Reply::Done
             }
             Op::IsWaiting { waiter } => Reply::Was(self.coalescer.is_waiting(waiter)),
+            Op::TimeStart { waiter, t } => Reply::At(self.coalescer.time_start(waiter, t)),
             Op::Settled => Reply::Settled(match self.coalescer.settled() {
                 Some(it) => Some(it.redeem()),
                 None => None,

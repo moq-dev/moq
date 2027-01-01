@@ -223,6 +223,25 @@ impl Coalescer {
         self.table.find(fetch)?.time_start(t)
     }
 
+    /// Whether `waiter` waits for a fetch that asks for exactly `Start::Time(t)`, and not just for one that has it too.
+    pub fn asks_for(&self, waiter: u64, t: u64) -> bool {
+        for lane in owed::lanes(&self.waits, waiter) {
+            if self.find(lane).is_some_and(|lane| lane.asks_for(t)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the group `key`, of which `waiter` heard no end, gets no further unless that reads it or lets go: `fetch` is over, or
+    /// upstream answered it, and so says no more of where that starts, and there is no room for more of the group.
+    pub fn is_held_up(&self, waiter: u64, fetch: u64, key: u64) -> bool {
+        match self.table.find(fetch) {
+            Some(lane) => lane.said.is_some() && self.inflight.is_held_up(waiter, fetch, key),
+            None => true,
+        }
+    }
+
     /// Current pull backpressure state for `fetch`.
     pub fn pause(&self, fetch: u64) -> Pause {
         self.inflight.pause_state(fetch, &self.waits)
