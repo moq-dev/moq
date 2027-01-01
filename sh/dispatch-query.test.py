@@ -134,6 +134,8 @@ class QueryTests(unittest.TestCase):
             GIT_CONFIG_GLOBAL=os.devnull,
             BASH_ENV=os.devnull,
             CI_STRICT="1",
+            # Bash keeps an inherited value, so every host tests the Linux-only modules.
+            OSTYPE="linux-gnu",
         )
         self.cpus(8)
         self.git("init", "-q", "-b", "main")
@@ -1175,6 +1177,21 @@ esac
                 tasks = [word for call in local for word in call.split() if word.startswith("rattle_miri_")]
                 self.assertEqual(tasks, [f"rattle_miri_{harness}" for harness in harnesses])
                 self.assertEqual(queue, [] if crates is None else [f"rattle-rust miri {crates}".rstrip()])
+        # Another host skips every harness, in the dev shell and in the merge queue.
+        self.change("snek.toml")
+        for env in ({}, {"GITHUB_ACTIONS": "true"}):
+            with self.subTest(ostype="darwin24", env=env):
+                self.stub_ci()
+                result = subprocess.run(
+                    ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+                    cwd=self.repo,
+                    env=dict(self.env, OSTYPE="darwin24", **env),
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("rattle_miri: skipping; Miri gates on Linux", result.stdout + result.stderr)
+                self.assertNotRegex((self.root / "calls").read_text(), r"rattle-rust miri|rattle_miri_")
 
     def test_an_edit_to_ported_rust_selects_the_crate_that_pins_it(self):
         pins = self.repo / "rattle/kio/ported.txt"
@@ -1269,9 +1286,16 @@ esac
         self.assertIn("nix develop .#kani --command just rs kani kixel-net\n", calls)
         self.assertIn("nix develop .#verus --command just rs verify moq-relay\n", calls)
         # The proof shells exist only on Linux, so another host skips them rather than failing.
-        ran, result = self.proofs(OSTYPE="darwin24")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("skipping agda; its proof shell is Linux only", result.stdout + result.stderr)
+        for env in ({}, {"GITHUB_ACTIONS": "true"}):
+            with self.subTest(ostype="darwin24", env=env):
+                (self.root / "calls").write_text("")
+                ran, result = self.proofs(OSTYPE="darwin24", **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for name in ("kani_kixel_net", "verus_moq_relay", "agda"):
+                    self.assertIn(f"skipping {name}; its proof shell is Linux only", result.stdout + result.stderr)
+                calls = (self.root / "calls").read_text()
+                self.assertIn("gh check\n", calls)
+                self.assertNotRegex(calls, rf"just rs (kani|verify) |route-proof|\b({'|'.join(sorted(PROOFS))})\b")
         # The hosted release gate leaves them out by one name.
         ran, result = self.proofs(CHECK_MODULES="-proofs")
         self.assertEqual((ran, result.returncode), (set(), 0), result.stderr)
