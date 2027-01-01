@@ -43,6 +43,6 @@ Public API: potentially breaking in `rs/moq-auth` (`0.23`, allowed per [#13783](
 
 ## Hosts
 
-- linux - proving `rattle/moq_auth` and running `snek rs verify-package` with bwrap-free `snek-v0.2.0` runs on Linux (`x86_64` or `aarch64`)
+- linux - proving `rattle/moq_auth` and running `snek rs verify-package` with bwrap-free `snek-v0.3.0` runs on Linux (`x86_64` or `aarch64`)
 - x86_64
 - aarch64

@@ -48,8 +48,8 @@ Standing rules across all child quests:
 - **Implementer routing (maintainer, 2026-12-28):** Every quest in `quest/0.23/moq-net-redesign/` sets `## Role: advice` so `quest next` excludes it from the `astra-opus` A/B split and never puts Codex/Astra on its `models` list; when dispatching from `/quest-run` or `/quest-yolo`, run on **Claude Opus (`claude-opus-5-6`)** (never Codex/Astra; prefer Opus over Neon from the `advice` ladder).
 - **Modular single-owner Rattle crates:** Keep each new Rattle core/wire crate small (`<= ~1,000-1,500` LOC where practical), single-owner (`&mut self` + events), `#![never_panics]`, and `#![total]`, bounding every peer-controlled map, queue, and buffer by spent credit or a documented limit well above real use (`AGENTS.md`).
 - **Acyclic layering:** `rattle/kixel_{route,relay,node}` own link/mesh routing primitives with zero dependency on `rattle/moq_*`; core `moq` crates (`live_track`, `group_cache`, `route_node`, `health_monitor`, `track_bridge`, `track_reader`) have zero wire-version or IETF knowledge; wire adapters (`moq_lite08`, `moq_wire_lite{,06,07}`, `moq_wire_ietf`) sit cleanly above core.
-- **Trust boundary:** Rattle proves 64-bit MIR (`core`/`alloc`) only. `mir2rs`, `snek js` (`mir2wasmgc`), `rustc`, `klaw` liveness checks, ASan/Miri, and wire interop remain tested only. Every crate documents its proven-vs-tested boundary explicitly.
-- **Proving and MIR uploads:** Run `snek prove --check` on Linux (`x86_64` or `aarch64`) with bwrap-free `snek-v0.2.0`, upload new/updated MIR objects to `https://mir.moq.dev` via `snek upload` (`SNEK_R2_*` from `bws`), and verify `snek upload --check` and `just ci`.
+- **Trust boundary:** Rattle proves 64-bit MIR (`core`/`alloc`) only. `mir2rs`, `snek js` (`mir2llvm` `wasm32`), `rustc`, `klaw` liveness checks, ASan/Miri, and wire interop remain tested only. Every crate documents its proven-vs-tested boundary explicitly.
+- **Proving and MIR uploads:** Run `snek prove --check` on Linux (`x86_64` or `aarch64`) with bwrap-free `snek-v0.3.0`, upload new/updated MIR objects to `https://mir.moq.dev` via `snek upload` (`SNEK_R2_*` from `bws`), and verify `snek upload --check` and `just ci`.
 
 Execution waves:
 
@@ -80,7 +80,7 @@ Execution waves:
   14g. [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) (`[M]`, gates 15)
 - **Wave 4 (Host cutovers & legacy deletion):**
   15. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)
-  15b. [Bump snek toolchain pin to snek-v0.3.0 and refresh mir/ records](/quest/0.23/bump-snek-v0-3-0.md) (`[S]`, delivers `mir2llvm` `wasm32` ahead of 16; gates 16 unless the maintainer explicitly selects the thin edge TS contingency)
+  15b. [Bump snek toolchain pin to snek-v0.3.0 and refresh mir/ records](/quest/0.23/bump-snek-v0-3-0.md) (`[M]`, delivers `mir2llvm` `wasm32` ahead of 16; gates 16 unless the maintainer explicitly selects the thin edge TS contingency)
   16. [Cut @moq/net (js/net) over to Rattle wasm32 or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) (`[L]`)
 
 ### Closing task (this epic `README.md`, after all children merge)

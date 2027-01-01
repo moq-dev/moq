@@ -34,10 +34,6 @@ Public API: none. Wire: none.
 
 - [Bump snek toolchain pin to snek-v0.3.0 and refresh mir/ records](/quest/0.23/bump-snek-v0-3-0.md) - updates the synchronized `snek` pin, kebab-case `snek.toml` schema, and `mir/` records that `[release]` builds on
 
-## Waiting
-
-- kixel-ai/snek: publish a snek release carrying PRs #685, #781, and #805 (expected in snek-v0.3.0; check: snek release --help and snek ffi publish --help succeed on the pinned snek release)
-
 ## Related
 
 - [#15066](https://github.com/moq-dev/moq/issues/15066) - tracking issue (closed by [cutover.md](/quest/0.23.x/snek-release/cutover.md))
