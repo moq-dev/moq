@@ -90,5 +90,3 @@ Public API: none. Wire: none (in `moq-dev/moq`).
 
 - [Adopt MoQ 0.22.x in Pipecat](/quest/0.22.0/release/pipecat/README.md) -
   parent epic and wire decisions
-- [Port @pipecat-ai/moq-transport to @moq/* 0.22.x](/quest/0.22.0/release/pipecat/js-port.md) -
-  parallel browser-side port

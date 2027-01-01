@@ -15,9 +15,9 @@ Delete this quest once the paired E2E suite passes cleanly on the pushed
 
 ## Plan
 
-Because both Pipecat repos' existing unit suites mock out `moq-rs` and
-`@moq/*`, real-wire browser ↔ Python validation must pass before opening
-upstream PRs.
+Start with the [tested browser port](https://github.com/kixelated/pipecat-client-web-transports/commit/15f52652a6c5f1d53d54953aa86a20787d288a29)
+on `moq/0.22`. Its tests exercise real local JSON tracks but stub dialing and
+browser media. Verify the two peers over the wire before opening upstream PRs.
 
 1. **Paired Playwright E2E run (headless Chromium, modeled on
    `moq-dev/demos/voice/smoke.ts`):**
@@ -69,9 +69,6 @@ Public API: none. Wire: none (in `moq-dev/moq`).
 
 - [Port Pipecat Python MOQTransport to moq-rs 0.22.x](/quest/0.22.0/release/pipecat/python-port.md) -
   provides the tested `kixelated/pipecat` `moq/0.22` branch
-- [Port @pipecat-ai/moq-transport to @moq/* 0.22.x](/quest/0.22.0/release/pipecat/js-port.md) -
-  provides the tested `kixelated/pipecat-client-web-transports` `moq/0.22`
-  branch
 
 ## Related
 
