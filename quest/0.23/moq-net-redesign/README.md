@@ -62,7 +62,7 @@ Execution waves:
   5. Done: [`rattle/`](/rattle/README.md) has `route_node`, `scope_view`, and `health_monitor`, tested through `route_cases`. One rule in `kixel_relay` now decides what both clients and relays are told and where their requests go; cross-crate MIR proofs of that are deferred to `0.24` ([route-node-proofs.md](/quest/0.24/route-node-proofs.md), closing [#14811](https://github.com/moq-dev/moq/issues/14811))
   6. Done: [`rattle/`](/rattle/README.md) has `track_bridge` and `track_reader`, tested through `bridge_cases`, which joins all of these into relays. The docs of both say what a wire adapter has to do for them
 - **Wave 3 (Isolated wire protocol adapters & pre-cutover fixes, parallel):**
-  7. Done: [`rattle/`](/rattle/README.md) has `moq_lite08_wire`, `moq_lite08`, and `kixel_moq`, tested through `lite08_cases`, which joins sessions of both into relays. What joins a session to the route table, the bridge, and the cache lives in that harness (`hub.rt`, `node.rt`), which [moq-host-protocols.md](/quest/0.23/moq-net-redesign/moq-host-protocols.md) moves into `moq_host`
+  7. Done: [`rattle/`](/rattle/README.md) has `moq_lite08_wire`, `moq_lite08`, and `kixel_moq`, tested through `lite08_cases`, which joins sessions of both into relays. What joins a session to the route table, the bridge, and the cache lives in `moq_host` since 14e, and in that harness (`hub.rt`, `node.rt`)
   8. Done: [`rattle/`](/rattle/README.md) has `moq_wire_lite07`, `moq_wire_lite06`, and what they share in `moq_wire_lite`, tested through `lite07_cases` against the `rs/moq-net` that ships
   9. Done: [`rattle/`](/rattle/README.md) has the `moq-transport` adapter in the `moq_wire_ietf*` crates, tested through `ietf_cases`. The docs of `Link` say what a host has to do for it
   10. Done: `rattle/moq_wire_ietf` subgroup FIN honors `header.has_end` / `EndOfGroup` without masking resets, carrying `Cause::Closed` / `Finish::Closed` through `live_track`, `track_bridge`, `track_reader`, `moq_wire_lite{,06,07}`, `moq_lite08`, and `moq_wire_ietf`
@@ -75,7 +75,7 @@ Execution waves:
 - **Wave 3c (One node host & pre-cutover bug fixes, parallel; all gate 15):**
   14c. Done: [`rattle/`](/rattle/README.md) has `moq_host`, what a node keeps between its sessions, tracks, and routes, for `moq-lite-01` to `-07` ([#15076](https://github.com/moq-dev/moq/pull/15076))
   14d. Done: `rattle/moq_host` has datagram tracks, track lists, tracks on demand, `FetchHandler`, deflate, a cache governor, and failover for `moq-lite-01` to `-07` ([#15091](https://github.com/moq-dev/moq/pull/15091))
-  14e. [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) (`[L]`, gates 15)
+  14e. Done: `rattle/moq_host` speaks `moq-lite-08`, `kixel-00`, and `moq-transport` drafts 18, 20, 22, and 23 as well, and relays between any two versions ([#15092](https://github.com/moq-dev/moq/pull/15092))
   14f. Done: `rattle/track_reader` and `rattle/fetch_coalesce` keep the groups that come before `SUBSCRIBE_OK` says where a look back starts, and start a `Time` only at a proven group ([#15135](https://github.com/moq-dev/moq/pull/15135))
   14g. [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) (`[M]`, gates 15)
   14h. Done: `rattle/moq_wire_lite` serves the groups of a past range that its publisher is yet to end, or that only the live track has, once each, instead of `SUBSCRIBE_DROP`

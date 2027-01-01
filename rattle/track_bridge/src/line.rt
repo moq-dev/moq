@@ -70,6 +70,8 @@ pub struct Opening {
     /// The lowest key that the subscription brings, if the track has a group yet: that of the latest one, or for a `Position` that of
     /// the group which it names, or of a later one if the source can't bring that.
     pub live_key: Option<u64>,
+    /// The track's latest group, if the source said which one that is.
+    pub largest: Option<u64>,
     /// Whether the track ended already. Its last groups and its [`TrackEnd`] still come.
     pub has_ended: bool,
     /// The track's ticks a second, or 0 if its timestamps have no scale.
@@ -140,6 +142,9 @@ pub struct Line {
     hint: Option<(u64, u64)>,
     /// The latest group when upstream was asked for that, or the first one that came since. `None` until one of them is known.
     live_key: Option<Option<u64>>,
+    /// The latest group, as long as `live_key` isn't known, if upstream said that it comes before all that a source brings. So it
+    /// isn't in the track, and a later one may take for ever to come.
+    before: Option<u64>,
     /// Up to where groups were dropped.
     lost_to: u64,
     /// A source left while there was another one, whose drops nobody was told of.
@@ -191,6 +196,7 @@ impl Line {
             status: Status::Fine,
             hint,
             live_key: None,
+            before: None,
             lost_to: 0,
             is_unsaid: false,
             gaps: Gaps::new(),
@@ -237,7 +243,11 @@ impl Line {
         if !is_answered(self.active) && !is_answered(self.next) && self.ending.is_none() {
             return None;
         }
-        let said = self.live_key?;
+        let said = match (self.live_key, self.before) {
+            (Some(said), _) => said,
+            (None, Some(before)) => Some(before),
+            (None, None) => return None,
+        };
         let Some(track) = &self.track else { return Some(said) };
         let Some(came) = track.live_key() else { return Some(said) };
         Some(Some(match said {
@@ -475,6 +485,7 @@ impl Line {
         self.status = Status::Failed;
         // By then the live edge is elsewhere, and nobody misses what was in between.
         self.live_key = None;
+        self.before = None;
         self.hint = None;
         self.gaps = Gaps::new();
         'opens: for _ in 0..self.seam.opens.len() {
@@ -518,6 +529,7 @@ impl Line {
             if !source.is_latest && !source.is_done {
                 // It only goes on from the hint, and doesn't say where the track is.
                 self.hint = None;
+                self.before = None;
                 self.go(source.via, desk);
             }
         }
@@ -549,7 +561,7 @@ impl Line {
 
     /// The source is there. The first one says what the track is, which never changes.
     pub(crate) fn opened(&mut self, source: u64, opening: Opening, routes: &mut RouteNode, desk: &mut Desk<'_>) {
-        let Opening { info, live_key, has_ended, timescale, max_age } = opening;
+        let Opening { info, live_key, largest, has_ended, timescale, max_age } = opening;
         let Some(side) = self.side(source) else {
             release(info, desk.slab);
             return;
@@ -560,6 +572,7 @@ impl Line {
         };
         *seat = answered(*seat, live_key);
         let is_latest = seat.is_some_and(|it| it.is_latest);
+        let from = seat.map_or(0, |it| it.from);
         self.has_ended = self.has_ended || has_ended;
         if self.track.is_some() {
             release(info, desk.slab);
@@ -583,6 +596,8 @@ impl Line {
                 (Some(Some(before)), None) => Some(before),
                 (_, key) => key,
             });
+        } else if let Some(largest) = largest.filter(|largest| *largest < from) {
+            self.before = Some(self.before.map_or(largest, |before| before.max(largest)));
         }
         // Where it is live may be known now.
         self.waiters().wake(desk.woken);
@@ -1090,6 +1105,7 @@ impl Line {
             status: _,
             hint: _,
             live_key: _,
+            before: _,
             lost_to: _,
             is_unsaid: _,
             gaps: _,

@@ -1,0 +1,103 @@
+//! What a peer said that waits for whoever has the locks.
+
+use std::time::Duration;
+
+use kixel_net::{Identity, Path, Prefixes};
+use kixel_route::Msg;
+use moq_lite08_wire::subscribe::{End, Start, Subscribe, SubscribeUpdate};
+use moq_lite08_wire::{Mode, Order, Target};
+use moq_wire_ietf::About;
+use moq_wire_ietf_wire::message;
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_lite::session::{DatagramsInfo, TracksAnswer, Wanted};
+use route_node::RelayPath;
+
+use crate::lend::Loss;
+
+/// What a verdict on the connection itself is for, rather than one on a token.
+pub(crate) const CONNECTION: u64 = u64::MAX;
+
+#[derive(Drop)]
+pub(crate) enum Note {
+    /// It said who it is.
+    Setup { path: Option<String>, token: Option<Vec<u8>> },
+    Heard(Msg),
+    Token { stream: u64, token: Vec<u8> },
+    Withdrawn { stream: u64 },
+    Granted { stream: u64, grant: Option<(Prefixes, Prefixes)> },
+    Goaway { uri: String },
+    /// It wants no more of a request.
+    Gone { stream: u64 },
+    /// Nothing more comes of a subscription of this side.
+    Lost { sub: u64, loss: Loss },
+
+    /// What the track of datagrams is that this subscription of this side is to, and its `ext`.
+    Described { sub: u64, info: DatagramsInfo, ext: Option<Vec<u8>> },
+    /// The relays that those came through.
+    Path { sub: u64, path: RelayPath },
+    /// A list of this side has a change, and the `ext` of its track.
+    Listed { list: u64, change: TracksAnswer, ext: Option<Vec<u8>> },
+
+    // ---- Of moq-lite-08 and kixel-00
+
+    Subscribe { stream: u64, wanted: Wanted, want: Want },
+    Update { stream: u64, update: SubscribeUpdate },
+    /// It wants the datagrams of a track, which name this `id`.
+    Datagrams { stream: u64, wanted: Wanted, id: u64, priority: i8, max_delay: Option<Duration> },
+    Recast { stream: u64, priority: i8, max_delay: Option<Duration> },
+    /// It wants to know the tracks of a broadcast.
+    Tracks { stream: u64, path: Path, identity: Option<Identity> },
+
+    // ---- Of moq-transport, whose requests have numbers of their own
+
+    /// It wants something of a track.
+    Object { id: u64, wanted: Wanted, about: About, params: Params },
+    /// It wants the head of its subscription `of`.
+    Join { id: u64, of: u64, wanted: message::Wanted, params: Params },
+    /// It wants a request otherwise.
+    Retune { id: u64, update: u64, params: Params },
+    /// It said something of this subscription of this side, which that track has to hear.
+    Lend { sub: u64 },
+}
+
+/// What the peer wants of a track.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Want {
+    pub(crate) id: u64,
+    pub(crate) priority: i8,
+    order: Order,
+    pub(crate) mode: Mode,
+    pub(crate) start: Start,
+    pub(crate) end: End,
+    /// In milliseconds.
+    pub(crate) max_delay: Option<u64>,
+}
+
+impl Want {
+    pub(crate) fn of(ask: &Subscribe<'_>) -> Want {
+        Want {
+            id: ask.id,
+            priority: ask.priority,
+            order: ask.order,
+            mode: ask.mode,
+            start: ask.start,
+            end: ask.end,
+            max_delay: ask.max_delay,
+        }
+    }
+
+    /// The message that says so. Nobody reads the names again, for the track was found by them.
+    pub(crate) fn message(&self) -> Subscribe<'static> {
+        Subscribe {
+            id: self.id,
+            target: Target { path: "", identity: "", minted: false },
+            track: "",
+            priority: self.priority,
+            order: self.order,
+            mode: self.mode,
+            start: self.start,
+            end: self.end,
+            max_delay: self.max_delay,
+        }
+    }
+}

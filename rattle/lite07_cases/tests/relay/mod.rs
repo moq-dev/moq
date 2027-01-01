@@ -229,6 +229,12 @@ impl Conn {
 					}
 				}
 			}
+			Out::Prime { stream, bytes, size, is_last } => {
+				let Some(sending) = self.sending.get_mut(&stream) else { return };
+				let inflater = sending.inflater.get_or_insert_with(Inflater::new);
+				inflater.next(&bytes, size, is_last).expect("a frame of this relay");
+				sending.queue.push_back((Default::default(), bytes.len() as u64));
+			}
 			Out::Fin { stream } => {
 				if let Some(sending) = self.sending.get_mut(&stream) {
 					sending.is_over = true;

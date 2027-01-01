@@ -19,7 +19,7 @@ pub mod transport;
 
 pub use cast::Cast;
 pub use claims::Wanted;
-pub use engine::Engine;
+pub use engine::{Engine, Of};
 pub use facts::Facts;
 pub use gate::Pass;
 pub use listing::{Listing, MAX_TRACKS};

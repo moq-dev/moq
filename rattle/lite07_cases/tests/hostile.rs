@@ -80,7 +80,7 @@ impl Pair {
 						self.worlds[to].take(Op::Recv { conn: 0, stream, bytes, is_end: false });
 					}
 				}
-				Out::Inflate { .. } => panic!("nothing here is compressed"),
+				Out::Inflate { .. } | Out::Prime { .. } => panic!("nothing here is compressed"),
 				Out::Fin { stream } => {
 					if let Some(&stream) = self.numbers[from].get(&stream) {
 						self.worlds[to].take(Op::Recv { conn: 0, stream, bytes: Vec::new(), is_end: true });

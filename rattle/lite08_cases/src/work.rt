@@ -271,15 +271,14 @@ impl Hub {
         }
     }
 
-    /// Ends what a peer asked for on one stream, or all of it.
-    pub(crate) fn leave(&mut self, stream: Option<u64>, link: u64, mut streams: Option<&mut Streams>, wire: &mut Wire) {
+    /// Ends what a peer asked for on one stream, or all of it, with `error` for what isn't over yet.
+    pub(crate) fn leave(&mut self, stream: Option<u64>, link: u64, error: &StreamError, mut streams: Option<&mut Streams>, wire: &mut Wire) {
         let is_its = |at: At| at.0 == link && (stream.is_none() || stream == Some(at.1));
-        let error = StreamError::Cancel;
         for timing in [false, true] {
             let mut servers = std::mem::take(&mut self.shop(timing).servers.all);
             'servers: while let Some(server) = servers.pop() {
                 if is_its(server.at) {
-                    self.drop_server(server, timing, &error, streams.as_deref_mut(), wire);
+                    self.drop_server(server, timing, error, streams.as_deref_mut(), wire);
                 } else {
                     self.shop(timing).servers.all.push(server);
                 }
@@ -290,7 +289,7 @@ impl Hub {
         let mut listeners = std::mem::take(&mut self.listeners);
         'listeners: while let Some(listener) = listeners.pop() {
             if is_its(listener.at) {
-                listener.cast.close(&error, &mut self.routes, wire);
+                listener.cast.close(error, &mut self.routes, wire);
             } else {
                 self.listeners.push(listener);
             }
@@ -299,7 +298,7 @@ impl Hub {
         let mut lists = std::mem::take(&mut self.lists);
         'lists: while let Some(list) = lists.pop() {
             if is_its(list.at) {
-                list.listing.close(Some(&error), &mut self.routes, wire);
+                list.listing.close(Some(error), &mut self.routes, wire);
             } else {
                 self.lists.push(list);
             }
@@ -426,7 +425,7 @@ impl Hub {
                 if let Some(at) = find(links, link_num) {
                     if let Some(link) = links.get_mut(at) {
                         self.at.peer = link.peer;
-                        on!(&mut link.session, it => self.leave(Some(stream), link.number, Some(&mut it.streams), &mut link.wire));
+                        on!(&mut link.session, it => self.leave(Some(stream), link.number, &StreamError::Cancel, Some(&mut it.streams), &mut link.wire));
                     }
                 }
             }
@@ -542,20 +541,21 @@ impl Hub {
             match served {
                 Served::Again => is_busy = true,
                 Served::Pending => {}
-                Served::Over => done.push(server.at),
+                Served::Over => done.push((server.at, StreamError::Cancel)),
+                Served::Lost => done.push((server.at, StreamError::Unroutable)),
             }
         }
         self.done(done, links) || is_busy
     }
 
     /// Lets go of what is over.
-    fn done(&mut self, done: Vec<At>, links: &mut [Link]) -> bool {
+    fn done(&mut self, done: Vec<(At, StreamError)>, links: &mut [Link]) -> bool {
         let is_busy = !done.is_empty();
-        for (link, stream) in done {
+        for ((link, stream), why) in done {
             if let Some(at) = find(links, link) {
                 if let Some(link) = links.get_mut(at) {
                     self.at.peer = link.peer;
-                    on!(&mut link.session, it => self.leave(Some(stream), link.number, Some(&mut it.streams), &mut link.wire));
+                    on!(&mut link.session, it => self.leave(Some(stream), link.number, &why, Some(&mut it.streams), &mut link.wire));
                 }
             }
         }
@@ -605,7 +605,8 @@ impl Hub {
             match listener.cast.next(&self.routes, track, &self.slab, self.now, &mut link.wire) {
                 Served::Again => is_busy = true,
                 Served::Pending => {}
-                Served::Over => done.push(listener.at),
+                Served::Over => done.push((listener.at, StreamError::Cancel)),
+                Served::Lost => done.push((listener.at, StreamError::Unroutable)),
             }
         }
         self.done(done, links) || is_busy
@@ -617,7 +618,7 @@ impl Hub {
         let mut done = Vec::new();
         for list in self.lists.iter_mut() {
             if !list.listing.is_active(&self.routes) {
-                done.push(list.at);
+                done.push((list.at, StreamError::Cancel));
                 continue;
             }
             let (false, Some(facts)) = (list.is_told, &self.facts) else { continue };
@@ -642,6 +643,8 @@ impl Hub {
         }
         let Hub {
             mut slab,
+            strays,
+            spare,
             mut shard,
             mut routes,
             name,
@@ -682,7 +685,7 @@ impl Hub {
         shard.close(&mut slab);
         routes.release_track(track);
         routes.release(name);
-        slab.in_use() == 0 && routes.usage().tickets == 0 && routes.usage().permits == 0
+        strays == 0 && spare.in_use() == 0 && slab.in_use() == 0 && routes.usage().tickets == 0 && routes.usage().permits == 0
     }
 }
 

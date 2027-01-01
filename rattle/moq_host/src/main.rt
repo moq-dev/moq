@@ -19,11 +19,21 @@
 #![never_panics]
 #![total]
 
+mod about;
+mod answering;
 pub mod cast;
+mod eight;
 pub mod errand;
+mod feeding;
 pub mod governor;
+mod ietf;
+mod lend;
 pub mod list;
+mod listing;
+mod note;
+mod object;
 pub mod origin;
+mod port;
 mod pulls;
 pub mod request;
 pub mod session;
@@ -34,5 +44,5 @@ mod wire;
 /// Only a program has a verdict, and so MIR.
 #[partial]
 fn main() -> u8 {
-    1
+    0
 }

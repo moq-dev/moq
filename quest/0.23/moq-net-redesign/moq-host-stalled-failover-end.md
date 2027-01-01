@@ -8,7 +8,7 @@ Non-goals: changing `moq-lite-01..07` wire framing, altering `moq_lite08::Pull` 
 
 ## Plan
 
-Settled triage decision (2026-12-31, `/quest-import` [#15132](https://github.com/moq-dev/moq/issues/15132)): ✅ fix the unfixed `moq_wire_lite::Feed` `Start::Position` floor loss on finished tracks and `TrackBridge` post-end monitor leaks in a dedicated `[S]` quest after moq-host-features.md and [moq-host-protocols.md](/quest/0.23/moq-net-redesign/moq-host-protocols.md), gating [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) (rejected: fixing directly on `main` without `failover.rs`; closing as already fixed by `#15092` despite unfixed `Feed`/`TrackBridge` bugs; folding into parallel [rattle-protocol-bounds-and-liveness.md](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) or large `#15092`; deferring to `0.23.x`).
+Settled triage decision (2026-12-31, `/quest-import` [#15132](https://github.com/moq-dev/moq/issues/15132)): ✅ fix the unfixed `moq_wire_lite::Feed` `Start::Position` floor loss on finished tracks and `TrackBridge` post-end monitor leaks in a dedicated `[S]` quest after moq-host-features.md and moq-host-protocols.md, gating [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) (rejected: fixing directly on `main` without `failover.rs`; closing as already fixed by `#15092` despite unfixed `Feed`/`TrackBridge` bugs; folding into parallel [rattle-protocol-bounds-and-liveness.md](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) or large `#15092`; deferring to `0.23.x`).
 
 ### Root causes and fixes
 
@@ -30,10 +30,6 @@ Public API: none. Wire: none.
 ## Role
 
 - advice - Rattle protocol state machine in `moq-net-redesign`
-
-## Required
-
-- [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) - lands A1+A2 `track.rt` fixes from `e0f28b2e6d` and expands `failover.rs` across `moq-lite-01..08`, `kixel-00`, and `moq-transport`
 
 ## Closes
 

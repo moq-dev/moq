@@ -1,0 +1,118 @@
+//! A group that was over before its subscriber came, on a stream of its own.
+
+use group_cache::group::{Cut, Group, Prev as Before, State};
+use live_track::id::{Id, Prev};
+use moq_coding::coding::{EncodeError, Encoder};
+use moq_wire_ietf_data::{props, subgroup};
+use moq_wire_ietf_session::Transport;
+use moq_wire_ietf_wire::{Version, error::stream as code};
+use slab_store::store::StreamSlab;
+
+use crate::facts::Facts;
+use crate::place::{Places, gap, properties};
+use crate::serve::How;
+
+/// Such a group on its way.
+#[derive(Drop)]
+pub(crate) struct Behind {
+    pub(crate) key: u64,
+    /// `None` once the peer has no use for it.
+    pub(crate) stream: Option<u64>,
+    writer: subgroup::Writer,
+    places: Places,
+    /// The next frame, and how many pieces of it went already, once its header did.
+    next: usize,
+    piece: Option<usize>,
+}
+
+impl Behind {
+    /// `stream` begins with the header that made the writer.
+    pub(crate) fn new(key: u64, is_timed: bool, stream: u64, writer: subgroup::Writer) -> Behind {
+        Behind { key, stream: Some(stream), writer, places: Places::new(key, is_timed), next: 0, piece: None }
+    }
+
+    /// Sends as much of the group as there is room for. True once that is all.
+    pub(crate) fn send<T: Transport>(
+        &mut self,
+        group: &Group,
+        facts: &Facts,
+        version: Version,
+        slab: &StreamSlab,
+        out: &mut T,
+    ) -> Result<bool, EncodeError> {
+        let Some(stream) = self.stream else { return Ok(true) };
+        for _ in self.next..group.frames().len() {
+            let Some(frame) = group.frames().get(self.next) else { break };
+            if out.is_full(stream) {
+                return Ok(false);
+            }
+            let mut len = match &frame.payload {
+                Some(piece) => piece.len(),
+                None => 0,
+            };
+            for piece in frame.rest.iter() {
+                len = len.saturating_add(piece.len());
+            }
+            let (how, len) = How::of(len, frame.inflated_size)?;
+            if self.piece.is_none() {
+                let (object, tie) = self.places.place(frame.ts);
+                let before = match group.prev() {
+                    Before::First => Prev::First,
+                    Before::Group(before) => Prev::Group(before),
+                    Before::Unknown => Prev::Unknown,
+                };
+                let group_gap = if self.next == 0 { Id::new(self.key, before).and_then(gap) } else { None };
+                let list = properties(frame.ext.as_ref(), facts.version(), version, group_gap, tie, slab);
+                let mut w = Encoder::new(Vec::new(), version.form());
+                self.writer.object(object, &list, len, &mut w)?;
+                out.write(stream, &w.finish());
+            }
+            let mut at = self.piece.unwrap_or(0);
+            for _ in at..=frame.rest.len() {
+                if out.is_full(stream) {
+                    self.piece = Some(at);
+                    return Ok(false);
+                }
+                let piece = match at.checked_sub(1) {
+                    None => frame.payload.as_ref(),
+                    Some(at) => frame.rest.get(at),
+                };
+                if let Some(bytes) = piece.and_then(|piece| slab.get(piece)) {
+                    how.write(stream, bytes, at == frame.rest.len(), out);
+                }
+                at = at.saturating_add(1);
+            }
+            self.piece = None;
+            self.next = self.next.saturating_add(1);
+        }
+        match group.state() {
+            State::Complete { end_ts } => finish(&mut self.writer, &mut self.places, end_ts.filter(|_| facts.timescale > 0), version, stream, out)?,
+            // It has all that there is, and doesn't say that this is a whole group.
+            State::Incomplete(Cut::Declared) => out.finish(stream),
+            State::Incomplete(Cut::Truncated) => out.reset(stream, code::TOO_FAR_BEHIND),
+        }
+        self.stream = None;
+        Ok(true)
+    }
+}
+
+/// Says that the group is whole, and when it ends if its objects are numbered by time.
+pub(crate) fn finish<T: Transport>(
+    writer: &mut subgroup::Writer,
+    places: &mut Places,
+    end_ts: Option<u64>,
+    version: Version,
+    stream: u64,
+    out: &mut T,
+) -> Result<(), EncodeError> {
+    let mut w = Encoder::new(Vec::new(), version.form());
+    if let Some(ts) = end_ts {
+        let (object, tie) = places.place(ts);
+        let fin = props::Object { tie, is_fin: true, ..props::Object::default() };
+        writer.object(object, &fin.write(version).unwrap_or(Vec::new()), 0, &mut w)?;
+    }
+    writer.end(places.next(), false, &mut w)?;
+    out.write(stream, &w.finish());
+    out.finish(stream);
+    Ok(())
+}

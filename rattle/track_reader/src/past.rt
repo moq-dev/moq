@@ -127,6 +127,8 @@ pub struct Past {
     is_served: bool,
     /// Strict in-order delivery (`is_next`), preserved for single-stream IETF `FETCH` replies.
     is_ordered: bool,
+    /// It wants no group before that is whole.
+    is_whole: bool,
     /// It only wants to know where its span is (`Mode::Info`).
     is_locating: bool,
     is_said: bool,
@@ -192,6 +194,7 @@ impl Past {
             short: None,
             is_served: false,
             is_ordered: false,
+            is_whole: false,
             is_locating: false,
             is_said: false,
             begun: None,
@@ -217,6 +220,11 @@ impl Past {
     /// stream out of order as soon as ready, and `Step::Span` names where the span begins and ends.
     pub fn serve(waiter: u64, span: Span, priority: i8) -> Past {
         Past { is_served: true, is_ordered: false, ..Past::new(waiter, span, priority) }
+    }
+
+    /// The same, but it hands over whole groups alone, each as soon as it is there.
+    pub fn serve_whole(waiter: u64, span: Span, priority: i8) -> Past {
+        Past { is_whole: true, ..Past::serve(waiter, span, priority) }
     }
 
     /// Ordered delivery mode for single-stream IETF `FETCH` replies (and legacy single-stream `FETCH` adapters):
@@ -467,6 +475,7 @@ impl Past {
         }
         let waiter = self.waiter;
         if self.is_ordered
+            || self.is_whole
             || self.is_locating
             || self.is_out_of_range(info.key)
             || self.ledger.has(info.key)
@@ -1539,6 +1548,7 @@ impl Past {
             short: _,
             is_served: _,
             is_ordered: _,
+            is_whole: _,
             is_locating: _,
             is_said: _,
             begun: _,

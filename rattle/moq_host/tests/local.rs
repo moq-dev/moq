@@ -3,11 +3,7 @@
 mod net;
 
 use moq_host::{End, Finish, Got, Out, Prev, Request, Since, Wrote};
-use net::{Deflater, Net, few, inflate};
-
-fn versions() -> impl Iterator<Item = u64> {
-	few((1..=7).rev())
-}
+use net::{Deflater, KIXEL, Net, VERSIONS, few, inflate, moqt};
 
 /// A publisher that has a broadcast and none of its tracks yet, a relay, and two subscribers.
 fn hub(version: u64) -> Net {
@@ -55,7 +51,7 @@ fn next(net: &mut Net, at: usize, reader: (u32, usize)) -> Got {
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn a_track_is_made_when_someone_asks_for_it() {
-	for version in versions() {
+	for version in few(VERSIONS.iter().rev().copied()) {
 		let mut net = hub(version);
 		let readers = [2, 3].map(|at| (at, net.nodes[at].subscribe("room", "video")));
 		net.run();
@@ -89,7 +85,7 @@ fn a_track_is_made_when_someone_asks_for_it() {
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn a_track_that_is_refused_fails_for_those_who_wait() {
-	for version in versions() {
+	for version in few(VERSIONS.iter().rev().copied()) {
 		let mut net = hub(version);
 		for _ in 0..2 {
 			let readers = [2, 3].map(|at| (at, net.nodes[at].subscribe("room", "video")));
@@ -113,7 +109,7 @@ fn a_track_that_is_refused_fails_for_those_who_wait() {
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn a_request_ends_with_the_last_who_waits() {
-	for version in versions() {
+	for version in few(VERSIONS.iter().rev().copied()) {
 		let mut net = hub(version);
 		let readers = [2, 3].map(|at| (at, net.nodes[at].subscribe("room", "video")));
 		net.run();
@@ -135,7 +131,7 @@ fn a_request_ends_with_the_last_who_waits() {
 /// Nobody makes a track of a broadcast that is over, so whoever waits for one is told so.
 #[test]
 fn a_request_ends_with_the_broadcast() {
-	for version in versions() {
+	for version in few(VERSIONS.iter().rev().copied()) {
 		let mut net = Net::new(3);
 		net.link(0, 1, version, false);
 		net.link(2, 1, version, false);
@@ -159,7 +155,7 @@ fn a_request_ends_with_the_broadcast() {
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn a_track_that_its_publisher_gives_up_is_asked_for_again() {
-	for version in versions() {
+	for version in few(VERSIONS.iter().rev().copied()) {
 		let mut net = hub(version);
 		let reader = net.nodes[2].subscribe("room", "video");
 		net.run();
@@ -308,7 +304,7 @@ fn archive(net: &mut Net, track: u32) -> bool {
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn a_handler_brings_what_is_not_held() {
-	for version in versions().filter(|version| *version >= 5) {
+	for version in few(VERSIONS.iter().rev().copied().filter(|version| *version >= 5)) {
 		let mut net = hub(version);
 		net.nodes[0].cache = 0;
 		let track = net.nodes[0].create("room", "cam", "video", false);
@@ -593,11 +589,11 @@ fn a_group_that_is_missing_is_final_or_not() {
 	}
 }
 
-/// Deflated frames get to every reader. Peers of moq-lite-07 get them as they are, and the host inflates them for all others.
+/// Deflated frames get to every reader. Peers since moq-lite-07 and links get them as they are, and the host inflates them for all others.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_deflated_track_gets_to_every_version() {
-	// All before moq-lite-07 have it inflated.
-	for version in few([6, 7].into_iter().chain(1..=5)) {
+	for version in VERSIONS.iter().copied() {
 		let mut net = hub(version);
 		let track = net.nodes[0].create("room", "cam", "video", true);
 		let readers = [2, 3].map(|at| (at, net.nodes[at].subscribe("room", "video")));
@@ -620,7 +616,7 @@ fn a_deflated_track_gets_to_every_version() {
 				);
 				let (got, sizes, is_whole) = net.nodes[at].frames_and_sizes(reader, key);
 				assert!(is_whole);
-				let got = if version == 7 {
+				let got = if [7, 8, KIXEL].contains(&version) {
 					let sizes: Vec<_> = sizes.into_iter().map(|size| size.expect("a size")).collect();
 					inflate(&got, &sizes)
 				} else {
@@ -716,7 +712,7 @@ fn goes_on(version: u64) {
 }
 
 macro_rules! goes_on {
-	($($version:literal $name:ident),*) => {$(
+	($($version:expr, $name:ident;)*) => {$(
 		#[test]
 		#[cfg_attr(miri, ignore = "as slow as its frames are long")]
 		fn $name() {
@@ -725,14 +721,18 @@ macro_rules! goes_on {
 	)*};
 }
 
-goes_on!(
-	1 a_group_goes_on_after_its_first_frame_is_gone_01,
-	2 a_group_goes_on_after_its_first_frame_is_gone_02,
-	3 a_group_goes_on_after_its_first_frame_is_gone_03,
-	4 a_group_goes_on_after_its_first_frame_is_gone_04,
-	5 a_group_goes_on_after_its_first_frame_is_gone_05,
-	6 a_group_goes_on_after_its_first_frame_is_gone_06
-);
+goes_on! {
+	1, a_group_goes_on_after_its_first_frame_is_gone_01;
+	2, a_group_goes_on_after_its_first_frame_is_gone_02;
+	3, a_group_goes_on_after_its_first_frame_is_gone_03;
+	4, a_group_goes_on_after_its_first_frame_is_gone_04;
+	5, a_group_goes_on_after_its_first_frame_is_gone_05;
+	6, a_group_goes_on_after_its_first_frame_is_gone_06;
+	moqt(18), a_group_goes_on_after_its_first_frame_is_gone_moqt_18;
+	moqt(20), a_group_goes_on_after_its_first_frame_is_gone_moqt_20;
+	moqt(22), a_group_goes_on_after_its_first_frame_is_gone_moqt_22;
+	moqt(23), a_group_goes_on_after_its_first_frame_is_gone_moqt_23;
+}
 
 /// A deflated group is inflated from its start for a peer of moq-lite-06, so one that asks for the middle isn't given any of it.
 #[test]

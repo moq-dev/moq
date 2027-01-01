@@ -2761,6 +2761,7 @@ pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_
         let opening = Opening {
             info: Info { compression: Compression::None, ext: None },
             live_key: Some(0),
+            largest: None,
             has_ended: false,
             timescale: 0,
             max_age: None,

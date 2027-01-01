@@ -1,0 +1,753 @@
+//! A session of any draft of moq-transport.
+//!
+//! What it says of routes goes to the table and back by itself. The rest waits as a [`Note`] until whoever has the locks comes for
+//! it. Its requests have numbers of their own, which stand here for what moq-lite calls the stream of a request.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
+
+use fetch_coalesce::handler::Answer;
+use fetch_coalesce::inflight::Pause;
+use fetch_coalesce::span::Span;
+use kio::clock::Instant;
+use kixel_net::Path;
+use live_datagrams::Datagram;
+use live_track::frame::Frame;
+use live_track::id::Id;
+use live_track::ring::TrackEnd;
+use moq_wire_ietf::{Carrier, Engine, Facts, Link, Of, Table, Want, status};
+use moq_wire_ietf_wire::message::Wanted as Joined;
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::setup::Setup;
+use moq_wire_ietf_wire::token::Token;
+use moq_wire_ietf_wire::{Version, error};
+use moq_wire_lite::session::{DatagramsInfo, Fault, Listed, Refusal, TrackKind, TracksAnswer, Wanted};
+use moq_wire_lite::stream::is_uni;
+use route_node::{PeerId, RouteNode};
+use slab_store::store::{SliceRef, StreamSlab};
+use track_bridge::{Ask, Dropped, Finish, Opening, Start, Took};
+
+use crate::about::About;
+use crate::lend::{Lend, Loss};
+use crate::note::{CONNECTION, Note};
+use crate::port::Port;
+
+/// For how long it waits for a stream that the peer opened before it ended a subscription. Nobody can tell if it was lost.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// One of these has room for any datagram.
+const SCRATCH: u32 = 4096;
+
+/// What the session starts with, once it is known who the peer is.
+#[derive(Drop)]
+struct Before {
+    version: Version,
+    is_client: bool,
+    /// Random, for the names of what the peer brings.
+    seed: u128,
+    token: Option<Token>,
+}
+
+/// A request that only a track of datagrams can answer, and has yet to.
+#[derive(Drop)]
+pub(crate) struct Alone {
+    pub(crate) params: Params,
+    /// How many updates of it wait for an answer after that. The session has as many as it allows.
+    pub(crate) updates: u64,
+}
+
+#[derive(Drop)]
+pub(crate) struct Ietf {
+    before: Before,
+    /// Its place in the route table, which it needs first of all.
+    peer: Option<PeerId>,
+    link: Option<Link>,
+    pub(crate) port: Port,
+    notes: VecDeque<Note>,
+    /// Stands in for the track that isn't there.
+    spare: StreamSlab,
+    /// Where a datagram is until its track has it.
+    scratch: StreamSlab,
+    /// Each request that gets datagrams, and whether nothing else answers it.
+    casts: BTreeMap<u64, (Carrier, bool)>,
+    /// Those that wait for the answer to the request, without which the peer can't know what they are of.
+    held: BTreeSet<u64>,
+    /// What those want whose track has no groups, for as long as nobody answered them.
+    alone: BTreeMap<u64, Alone>,
+    next_sub: u64,
+    /// The streams that have to be read again, even if nothing is left of them.
+    again: BTreeSet<u64>,
+    /// The fetches that nobody reads just now, and the streams that wait for that.
+    paused: BTreeSet<u64>,
+    stalled: BTreeMap<u64, u64>,
+    resumed: VecDeque<u64>,
+    /// The streams that the peer wants no more of, by their request.
+    stopped: BTreeMap<u64, Vec<u64>>,
+    /// The requests that have to be looked at again.
+    due: BTreeSet<u64>,
+    /// When it gives up what it [waits](moq_wire_ietf::Pull::waiting) for.
+    waiting: BTreeMap<u64, Instant>,
+    /// The token of the peer's SETUP, until someone said what its holder may do.
+    opening: Option<u64>,
+}
+
+pub(crate) fn code_of(why: Refusal) -> u64 {
+    match why {
+        Refusal::Unauthorized => error::request::UNAUTHORIZED,
+        Refusal::NotSupported => error::request::NOT_SUPPORTED,
+        Refusal::Malformed => error::request::MALFORMED_TRACK,
+        Refusal::NotFound | Refusal::Unroutable | Refusal::Old | Refusal::Skipped => error::request::DOES_NOT_EXIST,
+        Refusal::Internal | Refusal::Cancelled => error::request::INTERNAL_ERROR,
+    }
+}
+
+impl Ietf {
+    pub(crate) fn new(version: Version, is_client: bool, seed: u128) -> Ietf {
+        Ietf {
+            before: Before { version, is_client, seed, token: None },
+            peer: None,
+            link: None,
+            port: Port::new(),
+            notes: VecDeque::new(),
+            spare: StreamSlab::new(16, 0),
+            scratch: StreamSlab::new(SCRATCH, 2),
+            casts: BTreeMap::new(),
+            held: BTreeSet::new(),
+            alone: BTreeMap::new(),
+            next_sub: 0,
+            again: BTreeSet::new(),
+            paused: BTreeSet::new(),
+            stalled: BTreeMap::new(),
+            resumed: VecDeque::new(),
+            stopped: BTreeMap::new(),
+            due: BTreeSet::new(),
+            waiting: BTreeMap::new(),
+            opening: None,
+        }
+    }
+
+    /// The peer has its place in the route table.
+    pub(crate) fn meet(&mut self, peer: PeerId) {
+        self.peer = Some(peer);
+    }
+
+    /// The credential for all that this side asks of the peer. Nobody can change it once the session started.
+    pub(crate) fn present(&mut self, token: &[u8]) {
+        self.before.token = Some(Token { kind: 0, value: token.to_vec() });
+    }
+
+    /// The session says who this side is before anything else.
+    pub(crate) fn start(&mut self) {
+        let (None, Some(peer)) = (&self.link, self.peer) else { return };
+        let Before { version, is_client, seed, token } = &self.before;
+        // A credential goes with each request, as a peer may ask for.
+        let setup = Setup { knows_hidden: true, is_solicited: *is_client, ..Setup::default() };
+        let mut link = Link::new(peer, *version, *is_client, setup, token.clone(), *seed);
+        link.session.start(&mut self.port);
+        self.link = Some(link);
+    }
+
+    pub(crate) fn version(&self) -> Version {
+        self.before.version
+    }
+
+    /// The session, and what it writes to.
+    pub(crate) fn split(&mut self) -> Option<(&mut Link, &mut Port)> {
+        Some((self.link.as_mut()?, &mut self.port))
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.port.out.is_closed()
+    }
+
+    pub(crate) fn close(&mut self, fault: Fault) {
+        let code = match fault {
+            Fault::Violation => error::session::PROTOCOL_VIOLATION,
+            Fault::TooMany => error::session::INTERNAL_ERROR,
+            Fault::Unauthorized => error::session::UNAUTHORIZED,
+        };
+        match self.split() {
+            Some((link, port)) => link.session.close(code, port),
+            None => self.port.out.close(code),
+        }
+    }
+
+    // ---- The transport
+
+    pub(crate) fn accept(&mut self, stream: u64) {
+        self.start();
+        self.port.accept(stream);
+        if let Some(link) = &mut self.link {
+            link.session.accepted(stream, !is_uni(stream));
+        }
+    }
+
+    /// The subscription of this side that a stream is about, once that is known.
+    pub(crate) fn sub_of(&self, stream: u64) -> Option<u64> {
+        Some(number(self.link.as_ref()?.pull.of_stream(stream)?))
+    }
+
+    /// How many of these bytes it took. Those that are left have to come again, with all that follows them, once
+    /// [`resumed`](Ietf::resumed) says so or the track of the stream is there.
+    pub(crate) fn recv(&mut self, stream: u64, bytes: &[u8], is_end: bool, lend: Lend<'_>) -> usize {
+        self.start();
+        if let Some(sub) = self.sub_of(stream).filter(|sub| self.paused.contains(sub)) {
+            self.stalled.insert(stream, sub);
+            return 0;
+        }
+        let is_resumed = self.again.remove(&stream);
+        let Ietf { link: Some(link), port, notes, spare, .. } = self else { return 0 };
+        let mut hands = Hands { lend, notes, spare, table: () };
+        let mut rest = bytes;
+        let is_taken = rest.is_empty() && !is_resumed || link.recv(stream, &mut rest, &mut hands, port);
+        if is_taken {
+            if is_end {
+                link.fin(stream, &mut hands, port);
+            }
+            return bytes.len();
+        }
+        self.again.insert(stream);
+        bytes.len().saturating_sub(rest.len())
+    }
+
+    pub(crate) fn reset(&mut self, stream: u64, lend: Lend<'_>) {
+        self.again.remove(&stream);
+        self.stalled.remove(&stream);
+        let Ietf { link: Some(link), port, notes, spare, .. } = self else { return };
+        link.reset(stream, &mut Hands { lend, notes, spare, table: () }, port);
+    }
+
+    /// The peer wants no more of a stream, for whose request that may be one of several.
+    pub(crate) fn stopped(&mut self, stream: u64, lend: Lend<'_>) {
+        let Some(request) = self.port.owner_of(stream) else { return self.reset(stream, lend) };
+        match self.stopped.get_mut(&request) {
+            Some(all) => all.push(stream),
+            None => {
+                let mut all = Vec::new();
+                all.push(stream);
+                self.stopped.insert(request, all);
+            }
+        }
+        self.due.insert(request);
+    }
+
+    pub(crate) fn tidings(&mut self, request: u64) -> Vec<u64> {
+        self.stopped.remove(&request).unwrap_or(Vec::new())
+    }
+
+    pub(crate) fn dues(&self) -> usize {
+        self.due.len()
+    }
+
+    pub(crate) fn due(&mut self) -> Option<u64> {
+        self.due.pop_first()
+    }
+
+    /// A stream to offer again, with whatever is left of it.
+    pub(crate) fn resumed(&mut self) -> Option<u64> {
+        if let Some(stream) = self.resumed.pop_front() {
+            return Some(stream);
+        }
+        let stream = self.link.as_mut()?.resumed()?;
+        self.again.insert(stream);
+        Some(stream)
+    }
+
+    // ---- What the peer says
+
+    pub(crate) fn note(&mut self) -> Option<Note> {
+        self.notes.pop_front()
+    }
+
+    /// Goes on until there is a note, or nothing to do. What the peer said of a track comes only once that is lent.
+    pub(crate) fn turn(&mut self, lend: Lend<'_>, routes: &mut RouteNode) {
+        self.start();
+        let now = lend.now;
+        let Ietf { link: Some(link), port, notes, spare, opening, .. } = self else { return };
+        let want = link.next(&mut Hands { lend, notes, spare, table: &mut *routes }, port);
+        match want {
+            Some(Want::Opened { token }) => {
+                let path = link.session.peer().and_then(|setup| setup.path.clone());
+                let token = token.map(|(number, token)| {
+                    *opening = Some(number);
+                    token.value
+                });
+                notes.push_back(Note::Setup { path, token });
+            }
+            Some(want) => {
+                if let Some(note) = noted(want, routes) {
+                    notes.push_back(note);
+                }
+            }
+            None => self.watch(now),
+        }
+    }
+
+    /// Keeps the time of what the peer ended and still owes a stream of.
+    fn watch(&mut self, now: Instant) {
+        let Some(link) = &self.link else { return };
+        let waiting = link.pull.waiting();
+        if waiting.is_empty() && self.waiting.is_empty() {
+            return;
+        }
+        let mut next = BTreeMap::new();
+        for id in waiting {
+            let at = self.waiting.get(&id).copied().unwrap_or(now.checked_add(GRACE).unwrap_or(now));
+            next.insert(id, at);
+        }
+        self.waiting = next;
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        let mut first: Option<Instant> = None;
+        for at in self.waiting.values() {
+            first = Some(first.map_or(*at, |first| first.min(*at)));
+        }
+        first
+    }
+
+    /// The subscriptions whose time is up.
+    pub(crate) fn overdue(&self, now: Instant) -> Vec<u64> {
+        let mut subs = Vec::new();
+        let Some(link) = &self.link else { return subs };
+        for (id, at) in self.waiting.iter() {
+            if *at <= now {
+                if let Some(of) = link.pull.about(*id) {
+                    subs.push(number(of));
+                }
+            }
+        }
+        subs
+    }
+
+    /// Waits no more for what is overdue of the track that is lent.
+    pub(crate) fn give_up(&mut self, lend: Lend<'_>) {
+        let now = lend.now;
+        let Ietf { link: Some(link), port, notes, spare, waiting, .. } = self else { return };
+        let mut hands = Hands { lend, notes, spare, table: () };
+        let mut over = Vec::new();
+        for (id, at) in waiting.iter() {
+            if *at <= now && link.pull.about(*id).is_none_or(|of| hands.lend.has(number(of))) {
+                over.push(*id);
+            }
+        }
+        for id in over {
+            waiting.remove(&id);
+            link.pull.give_up(id, &mut hands, &mut link.session, port);
+        }
+    }
+
+    // ---- What this side answers
+
+    pub(crate) fn refuse(&mut self, id: u64, code: u64) {
+        let is_answered = self.casts.get(&id).is_some_and(|it| it.1);
+        if let Some((link, port)) = self.split() {
+            if is_answered {
+                link.session.done(id, error::done::INTERNAL_ERROR, 0, port);
+            } else {
+                link.session.refuse(id, code, port);
+            }
+        }
+    }
+
+    // ---- Datagrams that the peer asks for
+
+    /// The track of a request has no groups, so only one of datagrams can answer that.
+    pub(crate) fn alone(&mut self, id: u64, alone: Alone) {
+        self.casts.remove(&id);
+        self.alone.insert(id, alone);
+    }
+
+    /// Says what the track is, if nobody else does. False if the peer can't be told, who is refused then.
+    pub(crate) fn describe_datagrams(&mut self, id: u64, about: &About) -> bool {
+        let alone = self.alone.remove(&id);
+        let version = self.version();
+        let Some((link, port)) = self.split() else { return false };
+        let carrier = match &alone {
+            None => Some(Carrier::beside(id, &about.objects, version)),
+            Some(alone) => Carrier::accept(id, &alone.params, &about.objects, &mut link.session, port),
+        };
+        let Some(carrier) = carrier else { return false };
+        'updates: for _ in 0..alone.as_ref().map_or(0, |alone| alone.updates) {
+            link.session.updated(id, Ok(None), port);
+        }
+        self.casts.insert(id, (carrier, alone.is_some()));
+        true
+    }
+
+    /// Answers whoever only asks what the track is.
+    pub(crate) fn describe(&mut self, id: u64, about: &About) {
+        let Some(Alone { params, updates: _ }) = self.alone.remove(&id) else { return };
+        if let Some((link, port)) = self.split() {
+            status(id, &params, None, &about.objects, &mut link.session, port);
+        }
+    }
+
+    /// Whether the peer had an answer to a request, so that it knows its datagrams. If not, the request has to be looked at.
+    pub(crate) fn may_carry(&mut self, id: u64) -> bool {
+        let is_answered = self.is_answered(id);
+        if !is_answered {
+            self.held.insert(id);
+            self.due.insert(id);
+        }
+        is_answered
+    }
+
+    fn is_answered(&self, id: u64) -> bool {
+        self.link.as_ref().is_some_and(|link| link.session.is_answered(id))
+    }
+
+    pub(crate) fn is_held(&self, id: u64) -> bool {
+        self.held.contains(&id)
+    }
+
+    /// Whether datagrams waited for the answer to a request that is there now.
+    pub(crate) fn unhold(&mut self, id: u64) -> bool {
+        self.is_answered(id) && self.held.remove(&id)
+    }
+
+    pub(crate) fn send_datagram(&mut self, id: u64, datagram: &Datagram, slab: &StreamSlab) {
+        if let Some((carrier, _)) = self.casts.get_mut(&id) {
+            carrier.send(datagram, slab, &mut self.port);
+        }
+    }
+
+    /// The track of datagrams ended.
+    pub(crate) fn finish_datagrams(&mut self, id: u64) {
+        if let Some((link, port)) = self.split() {
+            link.session.done(id, error::done::TRACK_ENDED, 0, port);
+        }
+    }
+
+    /// Nobody answers a request for datagrams any more.
+    pub(crate) fn uncast(&mut self, id: u64) {
+        self.casts.remove(&id);
+        self.held.remove(&id);
+        self.alone.remove(&id);
+    }
+
+    /// The peer wants a request otherwise that only a track of datagrams answers.
+    pub(crate) fn updated(&mut self, id: u64) {
+        if let Some(alone) = self.alone.get_mut(&id) {
+            // First comes the answer to the request.
+            alone.updates = alone.updates.saturating_add(1);
+            return;
+        }
+        if let Some((link, port)) = self.split() {
+            link.session.updated(id, Ok(None), port);
+        }
+    }
+
+    /// Gives up a request that had an answer.
+    pub(crate) fn cut(&mut self, id: u64) {
+        if let Some((link, port)) = self.split() {
+            link.end(id, port);
+        }
+    }
+
+    pub(crate) fn unserved(&mut self, request: u64) {
+        self.stopped.remove(&request);
+        self.due.remove(&request);
+    }
+
+    pub(crate) fn judged(&mut self, number: u64, is_good: bool) {
+        let Some(link) = &mut self.link else { return };
+        if number != CONNECTION {
+            link.judged(number, is_good);
+            return;
+        }
+        if let Some(token) = self.opening.take() {
+            link.judged(token, is_good);
+        }
+        link.admitted();
+    }
+
+    /// Whether what a token grants still counts. What the connection may do always does, and so does what the token in its SETUP
+    /// grants, which is part of that: moq-transport has no other way to say who the peer is. The door may make room for others in
+    /// its place, and then only forgets that it saw this one.
+    pub(crate) fn knows(&self, number: u64) -> bool {
+        number == CONNECTION || self.link.as_ref().is_some_and(|link| link.knows(number))
+    }
+
+    /// This side goes.
+    pub(crate) fn goaway(&mut self, uri: &str) {
+        self.start();
+        if let Some((link, port)) = self.split() {
+            link.session.leave(String::from(uri), 0, port);
+        }
+    }
+
+    /// Tells the peer of what is new in the table.
+    pub(crate) fn announce(&mut self, routes: &mut RouteNode) {
+        self.start();
+        if let Some((link, port)) = self.split() {
+            link.pump(routes, port);
+        }
+    }
+
+    // ---- What this side asks for
+
+    pub(crate) fn reserve(&mut self) -> u64 {
+        let sub = self.next_sub;
+        self.next_sub = sub.saturating_add(1);
+        sub
+    }
+
+    /// Has the peer bring a track from here on. False if it can't be asked for that.
+    pub(crate) fn subscribe(&mut self, sub: u64, path: &Path, track: &str, start: Start, ask: Ask, lend: Lend<'_>, routes: &RouteNode) -> bool {
+        let Ietf { link: Some(link), port, notes, spare, .. } = self else { return false };
+        let Some(track) = link.track(path, track, routes) else { return false };
+        link.pull.subscribe(sub, track, start, ask, &mut Hands { lend, notes, spare, table: () }, &mut link.session, port)
+    }
+
+    pub(crate) fn pull(
+        &mut self,
+        sub: u64,
+        path: &Path,
+        track: &str,
+        span: Span,
+        is_probe: bool,
+        priority: i8,
+        lend: Lend<'_>,
+        routes: &RouteNode,
+    ) -> bool {
+        let Ietf { link: Some(link), port, notes, spare, .. } = self else { return false };
+        let Some(track) = link.track(path, track, routes) else { return false };
+        let mut hands = Hands { lend, notes, spare, table: () };
+        link.pull.fetch(sub, track, span, is_probe, priority, &mut hands, &mut link.session, port);
+        true
+    }
+
+    /// Has the peer send the datagrams of a track. False if it can't be asked for that.
+    pub(crate) fn listen(&mut self, sub: u64, path: &Path, track: &str, priority: i8, lend: Lend<'_>, routes: &RouteNode) -> bool {
+        let Ietf { link: Some(link), port, notes, spare, .. } = self else { return false };
+        let Some(track) = link.track(path, track, routes) else { return false };
+        link.pull.datagrams(sub, track, priority, &mut Hands { lend, notes, spare, table: () }, &mut link.session, port)
+    }
+
+    /// Has the peer list the tracks of a broadcast. The same.
+    pub(crate) fn list(&mut self, list: u64, path: &Path, lend: Lend<'_>, routes: &RouteNode) -> bool {
+        let Ietf { link: Some(link), port, notes, spare, .. } = self else { return false };
+        let Some(track) = link.track(path, "", routes) else { return false };
+        link.pull.list(list, track.namespace, &mut Hands { lend, notes, spare, table: () }, &mut link.session, port)
+    }
+
+    pub(crate) fn datagram(&mut self, bytes: &[u8], lend: Lend<'_>) {
+        self.start();
+        let Ietf { link: Some(link), port, notes, scratch, .. } = self else { return };
+        link.datagram(bytes, &mut Hands { lend, notes, spare: scratch, table: () }, port);
+    }
+
+    pub(crate) fn tune(&mut self, sub: u64, ask: Ask) {
+        if let Some((link, port)) = self.split() {
+            link.pull.update(sub, ask, &mut link.session, port);
+            link.pull.update_fetch(sub, ask.priority, &mut link.session, port);
+        }
+    }
+
+    /// The same for datagrams.
+    pub(crate) fn prioritize(&mut self, sub: u64, priority: i8) {
+        if let Some((link, port)) = self.split() {
+            link.pull.update_datagrams(sub, priority, &mut link.session, port);
+        }
+    }
+
+    /// The peer can't be told, but it gets no more credit for the streams of that.
+    pub(crate) fn pause(&mut self, sub: u64, pause: Pause) {
+        if pause != Pause::None {
+            self.paused.insert(sub);
+            return;
+        }
+        self.unpause(sub);
+    }
+
+    fn unpause(&mut self, sub: u64) {
+        if !self.paused.remove(&sub) {
+            return;
+        }
+        let mut streams = Vec::new();
+        for (stream, of) in self.stalled.iter() {
+            if *of == sub {
+                streams.push(*stream);
+            }
+        }
+        for stream in streams {
+            self.stalled.remove(&stream);
+            self.resumed.push_back(stream);
+        }
+    }
+
+    /// Nothing more of a subscription is wanted. Its track is lent, for there may be bytes of it on their way.
+    pub(crate) fn cancel(&mut self, sub: u64, lend: Lend<'_>) {
+        self.unpause(sub);
+        let Ietf { link: Some(link), port, notes, spare, .. } = self else { return };
+        let mut hands = Hands { lend, notes, spare, table: () };
+        link.pull.unsubscribe(sub, &mut hands, &mut link.session, port);
+        link.pull.cancel_fetch(sub, &mut hands, &mut link.session, port);
+        link.pull.drop_datagrams(sub, &mut hands, &mut link.session, port);
+        link.pull.unlist(sub, &mut hands, &mut link.session, port);
+    }
+}
+
+fn number(of: Of) -> u64 {
+    match of {
+        Of::Source(sub) | Of::Fetch(sub) => sub,
+    }
+}
+
+fn noted(want: Want, routes: &mut RouteNode) -> Option<Note> {
+    match want {
+        Want::Judge { number, token } => Some(Note::Token { stream: number, token: token.value }),
+        Want::Track { id, broadcast, permit, name, about, params } => {
+            let found = routes.broadcast(broadcast.id());
+            routes.release(broadcast);
+            // Whoever serves the track gets one of its own, as for every other session.
+            routes.end_permit(permit);
+            let (path, identity) = found?;
+            let wanted = Wanted { path, identity: Some(identity), node: None, track: name, is_meta: false };
+            Some(Note::Object { id, wanted, about, params })
+        }
+        Want::Join { id, wanted, params } => {
+            let of = match &wanted {
+                Joined::Joining { id, .. } | Joined::JoiningAt { id, .. } => *id,
+                Joined::Track(_) | Joined::Range { .. } => id,
+            };
+            Some(Note::Join { id, of, wanted, params })
+        }
+        Want::Updated { id, update, params } => Some(Note::Retune { id, update, params }),
+        Want::Gone { id } => Some(Note::Gone { stream: id }),
+        Want::Lend(of) => Some(Note::Lend { sub: number(of) }),
+        Want::Leaving { uri, timeout: _ } => Some(Note::Goaway { uri }),
+        // The port says so too.
+        Want::Closed(_) | Want::Opened { token: _ } => None,
+    }
+}
+
+/// Where a [`Hands`] finds the table, if it has it.
+trait Tabled {
+    fn table(&mut self) -> Option<&mut RouteNode>;
+}
+
+impl Tabled for () {
+    fn table(&mut self) -> Option<&mut RouteNode> {
+        None
+    }
+}
+
+impl Tabled for &mut RouteNode {
+    fn table(&mut self) -> Option<&mut RouteNode> {
+        Some(&mut **self)
+    }
+}
+
+/// The rest of the node, as far as it is there.
+#[derive(Drop)]
+struct Hands<'a, R> {
+    lend: Lend<'a>,
+    notes: &'a mut VecDeque<Note>,
+    spare: &'a mut StreamSlab,
+    table: R,
+}
+
+impl<R> Hands<'_, R> {
+    fn lost(&mut self, sub: u64, loss: Loss) {
+        self.notes.push_back(Note::Lost { sub, loss });
+    }
+}
+
+impl Table for Hands<'_, &mut RouteNode> {
+    fn routes(&mut self) -> &mut RouteNode {
+        &mut *self.table
+    }
+}
+
+impl<R: Tabled> Engine for Hands<'_, R> {
+    fn slab(&mut self) -> &mut StreamSlab {
+        self.lend.slab(self.spare)
+    }
+
+    fn has(&self, of: Of) -> bool {
+        self.lend.has(number(of))
+    }
+
+    fn opened(&mut self, source: u64, facts: &Facts, opening: Opening) {
+        self.lend.opened_as(source, About::told(facts), opening, self.table.table(), self.spare);
+    }
+
+    fn open(&mut self, source: u64, id: Id, first: u64) -> Took {
+        self.lend.open(source, id, first)
+    }
+
+    fn frame(&mut self, source: u64, key: u64, frame: Frame) -> Took {
+        self.lend.frame(source, key, frame, self.spare)
+    }
+
+    fn end(&mut self, source: u64, key: u64, finish: Finish) {
+        self.lend.end(source, key, finish);
+    }
+
+    fn drop_groups(&mut self, source: u64, dropped: Dropped) {
+        self.lend.drop_groups(source, dropped);
+    }
+
+    fn finish(&mut self, source: u64, end: TrackEnd) {
+        self.lend.finish(source, end);
+        self.lost(source, Loss::Over);
+    }
+
+    fn closed(&mut self, source: u64) {
+        self.lost(source, Loss::Closed);
+    }
+
+    fn failed(&mut self, source: u64) {
+        self.lost(source, Loss::Refused);
+    }
+
+    fn datagrams_opened(&mut self, source: u64, facts: &Facts, ext: Option<SliceRef>) {
+        if let Some(ext) = ext {
+            self.lend.slab(self.spare).release(ext);
+        }
+        let info = DatagramsInfo { priority: moq_wire_ietf::priority_of(facts.priority), timescale: facts.timescale };
+        self.notes.push_back(Note::Described { sub: source, info, ext: facts.ext.clone() });
+    }
+
+    fn datagram(&mut self, source: u64, datagram: Datagram) {
+        let slab = self.lend.slab(self.spare);
+        let bytes = |piece: &Option<SliceRef>| piece.as_ref().and_then(|piece| slab.get(piece)).map(|bytes| bytes.to_vec());
+        let (ts, payload, ext) = (datagram.ts, bytes(&datagram.payload).unwrap_or(Vec::new()), bytes(&datagram.ext));
+        datagram.release(slab);
+        self.lend.datagram(source, ts, payload, ext);
+    }
+
+    fn datagrams_over(&mut self, source: u64, has_ended: bool) {
+        self.lost(source, if has_ended { Loss::Over } else { Loss::Refused });
+    }
+
+    /// It doesn't say whether a track has groups, and whoever asks for those gets the datagrams of most peers too.
+    fn listed(&mut self, list: u64, name: &str, facts: &Facts) {
+        let about = About::told(facts);
+        let change = TracksAnswer::Add { name: String::from(name), info: Listed::Groups(about.info) };
+        self.notes.push_back(Note::Listed { list, change, ext: about.facts.ext });
+    }
+
+    fn unlisted(&mut self, list: u64, name: &str) {
+        let change = TracksAnswer::Finish { kind: TrackKind::Groups, name: String::from(name) };
+        self.notes.push_back(Note::Listed { list, change, ext: None });
+    }
+
+    fn list_failed(&mut self, list: u64) {
+        self.lost(list, Loss::Refused);
+    }
+
+    fn learned(&mut self, fetch: u64, facts: &Facts) {
+        self.lend.learned(fetch, Some(About::told(facts)), None, None);
+    }
+
+    fn answer(&mut self, fetch: u64, answer: Answer) {
+        let is_over = matches!(&answer, Answer::End | Answer::Failed);
+        self.lend.answer(fetch, answer, self.spare);
+        if is_over {
+            self.lost(fetch, Loss::Over);
+        }
+    }
+}

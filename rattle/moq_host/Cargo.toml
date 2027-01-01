@@ -13,7 +13,13 @@ name = "moq_host"
 doctest = false
 
 [dev-dependencies]
+bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+# Miri would run all of `moq-net` too, which takes it hours.
+[target.'cfg(not(miri))'.dev-dependencies]
+kio = { path = "../../rs/kio", features = ["sim"] }
+moq-net = { path = "../../rs/moq-net" }
 
 # A test deflates tens of megabytes.
 [profile.dev.package."*"]

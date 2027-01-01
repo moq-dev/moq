@@ -25,10 +25,6 @@ Decided 2026-12-31 (maintainer, `/quest-import` [#15121](https://github.com/moq-
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) - waits for `#15092` so measurements reflect the expanded 48 MiB `rattle/moq_host` `mir.rs`
-
 ## Closes
 
 - [#15121](https://github.com/moq-dev/moq/issues/15121)

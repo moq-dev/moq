@@ -1,0 +1,103 @@
+//! What a track says of itself, as each family of sessions has it.
+
+use std::time::Duration;
+
+use live_track::track::Compression;
+use moq_coding::Timescale;
+use moq_lite08::Facts;
+use moq_lite08_wire::info::{self, Refresh};
+use moq_wire_lite::session::{DatagramsInfo, TrackInfo};
+use moq_wire_lite::wire::{millis, priority_byte};
+
+/// It never changes, so whoever says it first has said it for good.
+#[derive(Clone, Drop)]
+pub(crate) struct About {
+    pub(crate) info: TrackInfo,
+    /// The same with what moq-lite below 8 has no field for: an `ext`, which nobody here reads.
+    pub(crate) facts: Facts,
+    /// The same for moq-transport.
+    pub(crate) objects: moq_wire_ietf::Facts,
+}
+
+fn priority_of(byte: u8) -> i8 {
+    (byte as i16 - 128) as i8
+}
+
+impl About {
+    /// `ext` is what a session of another family said beside that.
+    pub(crate) fn new(info: TrackInfo, ext: Option<Vec<u8>>) -> About {
+        let facts = Facts {
+            priority: priority_byte(info.priority),
+            max_age: info.max_age.map(millis),
+            // One that no peer may have is none.
+            scale: if info.timescale > 0 { Timescale::new(info.timescale).ok() } else { None },
+            refresh: Refresh { ratio: info.refresh_ratio, interval: info.refresh_interval.map(millis) },
+            deflate: info.compression == Compression::Deflate,
+            ext,
+        };
+        About::both(info, facts)
+    }
+
+    fn both(info: TrackInfo, facts: Facts) -> About {
+        let objects = moq_wire_ietf::Facts {
+            priority: moq_wire_ietf::priority(info.priority),
+            timescale: info.timescale,
+            max_age: info.max_age,
+            // Nothing here passes on that someone wants a new group.
+            is_dynamic: false,
+            ext: facts.ext.clone(),
+        };
+        About { info, facts, objects }
+    }
+
+    /// What moq-transport says of it.
+    pub(crate) fn told(facts: &moq_wire_ietf::Facts) -> About {
+        let info = TrackInfo {
+            priority: moq_wire_ietf::priority_of(facts.priority),
+            max_age: facts.max_age,
+            timescale: facts.timescale,
+            refresh_ratio: None,
+            refresh_interval: None,
+            compression: Compression::None,
+        };
+        About::new(info, facts.ext.clone())
+    }
+
+    /// The same for a track of datagrams, which has less to say.
+    pub(crate) fn datagrams(info: DatagramsInfo, ext: Option<Vec<u8>>) -> About {
+        let DatagramsInfo { priority, timescale } = info;
+        let info = TrackInfo {
+            priority,
+            max_age: None,
+            timescale,
+            refresh_ratio: None,
+            refresh_interval: None,
+            compression: Compression::None,
+        };
+        About::new(info, ext)
+    }
+
+    /// What moq-lite-08 says of such a track.
+    pub(crate) fn casting(&self) -> info::DatagramsInfo<'_> {
+        let info = self.facts.info();
+        info::DatagramsInfo { priority: info.priority, scale: info.scale, ext: info.ext }
+    }
+
+    /// The other way round.
+    pub(crate) fn of_datagrams(info: &info::DatagramsInfo<'_>) -> (DatagramsInfo, Option<Vec<u8>>) {
+        let timescale = info.scale.map_or(0, |scale| scale.as_u64());
+        (DatagramsInfo { priority: priority_of(info.priority), timescale }, info.ext.map(|ext| ext.to_vec()))
+    }
+
+    pub(crate) fn of(facts: Facts) -> About {
+        let info = TrackInfo {
+            priority: priority_of(facts.priority),
+            max_age: facts.max_age.map(Duration::from_millis),
+            timescale: facts.scale.map_or(0, |scale| scale.as_u64()),
+            refresh_ratio: facts.refresh.ratio,
+            refresh_interval: facts.refresh.interval.map(Duration::from_millis),
+            compression: if facts.deflate { Compression::Deflate } else { Compression::None },
+        };
+        About::both(info, facts)
+    }
+}

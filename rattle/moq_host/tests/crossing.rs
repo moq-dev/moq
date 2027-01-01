@@ -5,9 +5,18 @@ mod net;
 use std::collections::BTreeMap;
 
 use moq_host::{End, Finish, Got, Out, Prev, Read, Request, Since};
-use net::{Net, UNROUTABLE, few};
+use net::{KIXEL, Net, UNROUTABLE, VERSIONS, few};
 
 const SECOND: u64 = 1_000_000_000;
+
+/// The versions that have a wish for a group, and a broadcast of its own identity.
+const INNER: [u64; 3] = [7, 8, KIXEL];
+
+/// Any three of them.
+fn trios() -> impl DoubleEndedIterator<Item = (u64, u64, u64)> {
+	let pairs = INNER.into_iter().flat_map(|near| INNER.map(|far| (near, far)));
+	pairs.flat_map(|(near, far)| INNER.map(|last| (near, far, last)))
+}
 
 fn close(mut net: Net) {
 	for (at, node) in net.nodes.iter_mut().enumerate() {
@@ -608,13 +617,13 @@ fn what_is_late_for_one_part_is_not_of_the_next() {
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn a_wish_goes_on_to_the_next_source() {
-	for way in few([Way::Cut, Way::Goaway, Way::Better]) {
+	for (way, inner) in few([Way::Cut, Way::Goaway, Way::Better].into_iter().flat_map(|way| INNER.map(|inner| (way, inner)))) {
 		for rounds in few(0..3) {
 			let mut net = Net::new(4);
-			net.link(1, 0, 7, false);
-			net.link(2, 0, 7, false);
-			let first = net.dial(3, 1, &[7], true, 5, None);
-			let second = net.dial(3, 2, &[7], true, 20, None);
+			net.link(1, 0, inner, false);
+			net.link(2, 0, inner, false);
+			let first = net.dial(3, 1, &[inner], true, 5, None);
+			let second = net.dial(3, 2, &[inner], true, 20, None);
 			let track = net.nodes[0].publish("room", "cam", "video");
 			net.nodes[0].write(track, 0, &[b"one"]);
 			net.run();
@@ -626,7 +635,8 @@ fn a_wish_goes_on_to_the_next_source() {
 			for _ in 0..rounds {
 				net.round();
 			}
-			let before = net.carried[&second];
+			let carried = |net: &Net| net.carried.get(&second).copied().unwrap_or(0);
+			let before = carried(&net);
 			match way {
 				Way::Cut | Way::Both => net.sever(first),
 				Way::Goaway => {
@@ -635,7 +645,7 @@ fn a_wish_goes_on_to_the_next_source() {
 					net.nodes[1].goaway(first);
 				}
 				Way::Better => {
-					net.dial(3, 2, &[7], true, 1, None);
+					net.dial(3, 2, &[inner], true, 1, None);
 				}
 			}
 			net.run();
@@ -643,8 +653,8 @@ fn a_wish_goes_on_to_the_next_source() {
 			assert_eq!(
 				asked,
 				[(track, Request::Refresh { key: 10 })],
-				"{way:?} {rounds}: {} bytes",
-				net.carried[&second] - before
+				"{way:?} {rounds} by {inner}: {} bytes",
+				carried(&net) - before
 			);
 			net.nodes[3].unsubscribe(reader);
 			close(net);
@@ -656,44 +666,48 @@ fn a_wish_goes_on_to_the_next_source() {
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn a_met_wish_goes_nowhere() {
-	let mut net = Net::new(4);
-	net.link(1, 0, 7, false);
-	net.link(2, 0, 7, false);
-	let first = net.dial(3, 1, &[7], true, 5, None);
-	net.dial(3, 2, &[7], true, 20, None);
-	let track = net.nodes[0].publish("room", "cam", "video");
-	net.nodes[0].write(track, 0, &[b"one"]);
-	net.run();
-	let reader = net.nodes[3].subscribe("room", "video");
-	net.run();
-	net.nodes[3].want_group("room", "cam", "video", 10);
-	net.run();
-	assert_eq!(net.nodes[0].asked(), [(track, Request::Refresh { key: 10 })]);
-	net.nodes[0].write(track, 1, &[b"two"]);
-	net.run();
-	net.cut(first);
-	assert_eq!(net.nodes[0].asked(), []);
-	net.nodes[3].unsubscribe(reader);
-	close(net);
+	for inner in few(INNER) {
+		let mut net = Net::new(4);
+		net.link(1, 0, inner, false);
+		net.link(2, 0, inner, false);
+		let first = net.dial(3, 1, &[inner], true, 5, None);
+		net.dial(3, 2, &[inner], true, 20, None);
+		let track = net.nodes[0].publish("room", "cam", "video");
+		net.nodes[0].write(track, 0, &[b"one"]);
+		net.run();
+		let reader = net.nodes[3].subscribe("room", "video");
+		net.run();
+		net.nodes[3].want_group("room", "cam", "video", 10);
+		net.run();
+		assert_eq!(net.nodes[0].asked(), [(track, Request::Refresh { key: 10 })], "{inner}");
+		net.nodes[0].write(track, 1, &[b"two"]);
+		net.run();
+		net.cut(first);
+		assert_eq!(net.nodes[0].asked(), [], "{inner}");
+		net.nodes[3].unsubscribe(reader);
+		close(net);
+	}
 }
 
 /// A relay that has nothing of a track passes on a fetch of what is past, in whichever order it hears of what the track is and gets
 /// the groups. It has nothing live that would tell it to go on.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_fetch_needs_nothing_live() {
-	let versions: &[u64] = if cfg!(miri) { &[7] } else { &[5, 6, 7] };
+	let versions: &[u64] = if cfg!(miri) { &[7] } else { &VERSIONS[4..] };
 	let cases = versions
 		.iter()
 		.flat_map(|version| (0..100).map(|seed| (*version, seed)));
 	each(cases.collect(), |(version, seed)| {
+		let inner = if cfg!(miri) { 7 } else { INNER[seed as usize / 2 % 3] };
 		let mut net = Net::new(3);
 		// A node goes by its sessions in this order.
 		if seed % 2 == 0 {
-			net.link(1, 0, 7, false);
+			net.link(1, 0, inner, false);
 			net.link(2, 1, version, false);
 		} else {
 			net.link(2, 1, version, false);
-			net.link(1, 0, 7, false);
+			net.link(1, 0, inner, false);
 		}
 		let track = net.nodes[0].publish("room", "cam", "video");
 		for key in 0..4 {
@@ -714,7 +728,7 @@ fn a_fetch_needs_nothing_live() {
 		assert_eq!(
 			got.into_keys().collect::<Vec<_>>(),
 			[0, 10],
-			"version {version}, seed {seed}"
+			"version {version} by {inner}, seed {seed}"
 		);
 		net.nodes[2].unsubscribe(reader);
 		close(net);
@@ -770,6 +784,73 @@ fn a_fetch_alone_waits_for_what_the_track_is() {
 		net.run();
 		assert_eq!(net.unheard.contains(&head), has_group, "{:?}", net.unheard);
 		assert!(is_over(&net, if has_group { 1 } else { 5 }), "{:?}", net.unheard);
+		close(net);
+	}
+}
+
+/// The next source of a fetch may be of another kind than the last one, and is asked for what is left of it.
+#[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
+fn a_fetch_goes_on_over_another_kind() {
+	for (near, far, last) in few(trios().rev()) {
+		for rounds in few((0..16).rev()) {
+			let mut net = Net::new(4);
+			net.link(1, 0, near, false);
+			net.link(2, 0, last, false);
+			let first = net.dial(3, 1, &[near], true, 5, None);
+			net.dial(3, 2, &[far], true, 20, None);
+			let track = net.nodes[0].publish("room", "cam", "video");
+			for key in 0..5 {
+				net.nodes[0].write(track, key * 10, &[b"one", b"two"]);
+			}
+			net.run();
+			let reader = net.nodes[3].subscribe_from("room", "video", Since::Oldest, End::BeforeKey(40));
+			for _ in 0..rounds {
+				net.round();
+			}
+			net.cut(first);
+			let mut got = BTreeMap::new();
+			finish(&mut net, 3, reader, &mut got);
+			let got: Vec<u64> = got.into_keys().collect();
+			assert_eq!(got, [0, 10, 20, 30], "{near} to {far} by {last} after {rounds}");
+			net.nodes[3].unsubscribe(reader);
+			close(net);
+		}
+	}
+}
+
+/// A relay that only brings what comes after the latest group knows which one that is, but doesn't have it. Whoever wants it there
+/// still gets it.
+#[test]
+fn what_is_live_comes_to_a_relay_that_goes_on_after_it() {
+	for (near, far, last) in few(trios().rev()) {
+		let mut net = Net::new(4);
+		net.link(1, 0, near, false);
+		net.link(2, 0, last, false);
+		let first = net.dial(3, 1, &[near], true, 5, None);
+		net.dial(3, 2, &[far], true, 20, None);
+		let track = net.nodes[0].publish("room", "cam", "video");
+		net.nodes[0].write(track, 40, &[b"one", b"two"]);
+		net.run();
+		let old = net.nodes[3].subscribe_from("room", "video", Since::Latest, End::None);
+		let mut olds = BTreeMap::new();
+		net.run();
+		assert_eq!(all(&mut net, 3, old, &mut olds), Got::Pending);
+		net.cut(first);
+		net.run();
+		let new = net.nodes[2].subscribe_from("room", "video", Since::Latest, End::None);
+		net.run();
+		let mut news = BTreeMap::new();
+		assert_eq!(all(&mut net, 2, new, &mut news), Got::Pending);
+		assert_eq!(news.keys().collect::<Vec<_>>(), [&40], "{near} to {far} by {last}");
+		net.nodes[0].write(track, 50, &[b"three"]);
+		net.run();
+		assert_eq!(all(&mut net, 2, new, &mut news), Got::Pending);
+		assert_eq!(all(&mut net, 3, old, &mut olds), Got::Pending);
+		assert_eq!(news.keys().collect::<Vec<_>>(), [&40, &50], "{near} to {far} by {last}");
+		assert_eq!(olds.keys().collect::<Vec<_>>(), [&40, &50], "{near} to {far} by {last}");
+		net.nodes[2].unsubscribe(new);
+		net.nodes[3].unsubscribe(old);
 		close(net);
 	}
 }

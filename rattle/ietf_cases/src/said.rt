@@ -20,6 +20,8 @@ use track_bridge::{Ask, Dropped, Finish, Start};
 pub struct Piece {
     pub ts: u64,
     pub payload: Vec<u8>,
+    /// What the payload has once it is inflated, on a track that is compressed.
+    pub inflated_size: Option<u32>,
     pub ext: Option<Vec<u8>>,
 }
 
@@ -51,7 +53,7 @@ pub enum Say {
     Subscribe { number: u64, path: Path, identity: Identity, name: String, start: Start, ask: Ask },
     Update { number: u64, ask: Ask },
     Unsubscribe { number: u64 },
-    Opened { number: u64, facts: Facts, live_key: Option<u64>, has_ended: bool },
+    Opened { number: u64, facts: Facts, is_deflated: bool, live_key: Option<u64>, has_ended: bool },
     Failed { number: u64 },
     Open { number: u64, id: id::Id, first: u64 },
     Frame { number: u64, key: u64, frame: Piece },
@@ -104,12 +106,12 @@ impl Piece {
             let Some(piece) = frame.payload.piece(number) else { break };
             payload.extend_from_slice(slab.get(piece).unwrap_or(&[]));
         }
-        Piece { ts: frame.ts, payload, ext: bytes_of(slab, &frame.ext) }
+        Piece { ts: frame.ts, payload, inflated_size: frame.inflated_size, ext: bytes_of(slab, &frame.ext) }
     }
 
     pub fn heard(datagram: &Datagram, slab: &StreamSlab) -> Piece {
         let payload = bytes_of(slab, &datagram.payload).unwrap_or(Vec::new());
-        Piece { ts: datagram.ts, payload, ext: bytes_of(slab, &datagram.ext) }
+        Piece { ts: datagram.ts, payload, inflated_size: None, ext: bytes_of(slab, &datagram.ext) }
     }
 
     /// `None` if the slabs have no room.
@@ -125,7 +127,7 @@ impl Piece {
             },
             None => None,
         };
-        Some(Frame { ts: self.ts, payload, inflated_size: None, ext })
+        Some(Frame { ts: self.ts, payload, inflated_size: self.inflated_size, ext })
     }
 
     pub fn datagram(&self, slab: &mut StreamSlab) -> Datagram {
@@ -138,7 +140,8 @@ impl Piece {
     }
 
     fn held(&self, slab: &mut StreamSlab) -> Option<held::Frame> {
-        let mut frame = held::Frame { ts: self.ts, payload: None, rest: Vec::new(), inflated_size: None, ext: None };
+        let inflated_size = self.inflated_size;
+        let mut frame = held::Frame { ts: self.ts, payload: None, rest: Vec::new(), inflated_size, ext: None };
         let mut rest = self.payload.as_slice();
         'pieces: for _ in 0..=self.payload.len() {
             if rest.is_empty() {
@@ -170,7 +173,8 @@ impl Whole {
             'rest: for piece in frame.rest.iter() {
                 payload.extend_from_slice(slab.get(piece).unwrap_or(&[]));
             }
-            frames.push(Piece { ts: frame.ts, payload, ext: bytes_of(slab, &frame.ext) });
+            let inflated_size = frame.inflated_size;
+            frames.push(Piece { ts: frame.ts, payload, inflated_size, ext: bytes_of(slab, &frame.ext) });
         }
         Whole { key: group.key(), prev: group.prev(), state: group.state(), frames }
     }

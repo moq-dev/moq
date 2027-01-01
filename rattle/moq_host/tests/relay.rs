@@ -3,7 +3,7 @@
 mod net;
 
 use moq_host::{End, Got, Out, Request, Since};
-use net::Net;
+use net::{KIXEL, Net, few, moqt};
 
 /// A publisher, a relay and a subscriber.
 fn chain(version: u64) -> Net {
@@ -40,7 +40,7 @@ fn groups(version: u64) {
 						![0, 10, 20].iter().any(|key| (start..end).contains(key)),
 						"{start}..{end} is no gap"
 					);
-					assert_eq!(permanent, version == 7);
+					assert_eq!(permanent, version >= 7);
 					if start <= empty {
 						empty = empty.max(end);
 					}
@@ -48,6 +48,7 @@ fn groups(version: u64) {
 				got => break got,
 			}
 		};
+		// A group of version 8 says itself which one is before it.
 		if version == 7 {
 			assert_eq!(empty, key);
 		}
@@ -141,7 +142,7 @@ fn late(version: u64) {
 		// There are keys between, which older versions can't say are empty.
 		lost.retain(|it| !it.2);
 		assert_eq!(had, [0, 10, 20]);
-		assert_eq!(lost.is_empty(), version == 7, "{lost:?}");
+		assert_eq!(lost.is_empty(), version >= 7, "{lost:?}");
 	}
 	close(net);
 }
@@ -241,9 +242,12 @@ fn reordered(version: u64) {
 }
 
 macro_rules! versions {
-	($($(#[$when:meta])? $version:literal $name:ident),*) => {$(
+	($($(#[$when:meta])? $name:ident = $version:expr),*) => {$(
 		$(#[$when])?
 		mod $name {
+			#[allow(unused_imports)]
+			use super::{KIXEL, moqt};
+
 			#[test]
 			#[cfg_attr(miri, ignore = "others reach its code")]
 			fn groups() {
@@ -263,6 +267,7 @@ macro_rules! versions {
 				super::late($version);
 			}
 			#[test]
+			#[cfg_attr(miri, ignore = "others reach its code")]
 			fn cut() {
 				super::cut($version);
 			}
@@ -289,23 +294,28 @@ macro_rules! versions {
 	)*};
 }
 
-// Miri is slow, so it has one that can't fetch and one that can. Nearly all other tests have moq-lite-07.
-// It skips each test that adds next to nothing to the code that the others reach. What it has is 99% of what all would reach, by
-// the counts of `-Cinstrument-coverage`, in two fifths of the time.
+// Miri is slow, so it has one that can't fetch and one of each kind that can. Nearly all other tests have moq-lite-07, and those of
+// links are in `pairs.rs`. It skips each test that adds next to nothing to the code that the others reach.
 versions!(
-	#[cfg(not(miri))] 1 lite_01,
-	2 lite_02,
-	#[cfg(not(miri))] 3 lite_03,
-	#[cfg(not(miri))] 4 lite_04,
-	#[cfg(not(miri))] 5 lite_05,
-	6 lite_06,
-	#[cfg(not(miri))] 7 lite_07
+	#[cfg(not(miri))] lite_01 = 1,
+	lite_02 = 2,
+	#[cfg(not(miri))] lite_03 = 3,
+	#[cfg(not(miri))] lite_04 = 4,
+	#[cfg(not(miri))] lite_05 = 5,
+	lite_06 = 6,
+	#[cfg(not(miri))] lite_07 = 7,
+	lite_08 = 8,
+	#[cfg(not(miri))] kixel_00 = KIXEL,
+	moqt_18 = moqt(18),
+	#[cfg(not(miri))] moqt_20 = moqt(20),
+	#[cfg(not(miri))] moqt_22 = moqt(22),
+	#[cfg(not(miri))] moqt_23 = moqt(23)
 );
 
 /// Without tokens, a peer may do what the host says, and nothing before that.
 #[test]
 fn a_peer_without_tokens_gets_what_it_is_given() {
-	for version in 1..=6 {
+	for version in few((1..=6).rev()) {
 		let mut net = Net::new(3);
 		net.link(0, 1, version, false);
 		net.nodes[0].publish("room/a", "cam", "video");
@@ -333,6 +343,7 @@ fn a_peer_without_tokens_gets_what_it_is_given() {
 
 /// Everybody who asks what a track is, and nothing else, is told so when its publisher goes away without an answer.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn everybody_who_asks_what_a_track_is_gets_an_answer() {
 	let mut net = Net::new(5);
 	let up = net.link(0, 1, 7, false);

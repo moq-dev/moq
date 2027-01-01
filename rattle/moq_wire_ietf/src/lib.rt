@@ -6,7 +6,7 @@
 //!
 //! - [`Link`] is one session. It hands its owner each request that needs a track, and sees to the rest.
 //! - [`Pull`] asks the peer for tracks, and for lists of them, and brings what comes to the [`Engine`].
-//! - [`Serve`], [`Datagrams`], [`Reply`] and [`status`] answer the peer's requests from a [`Line`](track_bridge::Line), a
+//! - [`Serve`], [`Datagrams`] (or a [`Carrier`] alone), [`Reply`] and [`status`] answer the peer's requests from a [`Line`](track_bridge::Line), a
 //!   [`LiveDatagrams`](live_datagrams::LiveDatagrams) and a [`Past`](track_reader::past::Past).
 //!
 //! It does no I/O and has no clock. Whatever it sends goes to a [`Transport`](moq_wire_ietf_session::Transport).
@@ -14,6 +14,7 @@
 #![never_panics]
 #![total]
 mod assembly;
+mod behind;
 mod engine;
 mod facts;
 mod lanes;
@@ -23,10 +24,10 @@ mod pull;
 mod reply;
 mod serve;
 mod tracks;
-pub use engine::Engine;
+pub use engine::{Engine, Of, Table};
 pub use facts::Facts;
 pub use link::{About, Link, Want};
 pub use pull::{Pull, priority, priority_of};
 pub use reply::{Plan, Reply, fill, is_open_ended, plan, status};
-pub use serve::{Cut, Datagrams, Edge, Serve, Served, edge};
+pub use serve::{Carrier, Cut, Datagrams, Edge, Serve, Served, edge, is_coming};
 pub use tracks::MAX_TRACKS;

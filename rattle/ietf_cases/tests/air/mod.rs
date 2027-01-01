@@ -22,6 +22,7 @@ pub fn untimed() -> Shape {
 		timescale: 0,
 		max_age: None,
 		is_dynamic: false,
+		is_deflated: false,
 		ext: None,
 	}
 }
@@ -37,6 +38,7 @@ pub fn piece(ts: u64, payload: &[u8], ext: Option<&[u8]>) -> Piece {
 	Piece {
 		ts,
 		payload: payload.to_vec(),
+		inflated_size: None,
 		ext: ext.map(<[u8]>::to_vec),
 	}
 }

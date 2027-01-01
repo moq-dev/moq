@@ -2,9 +2,12 @@
 
 use std::collections::BTreeSet;
 
+use fetch_coalesce::inflight::Pause;
 use kio::clock::Instant;
 use kixel_net::{Identity, Path, Prefixes};
 use kixel_route::{Msg, NodeName};
+use live_datagrams::Datagram;
+use moq_wire_ietf_wire::Version as Draft;
 use moq_wire_lite::gate::{Pass, TrackReply};
 use moq_wire_lite::range::{Range, Retune};
 use moq_wire_lite::readings::Hold;
@@ -15,9 +18,16 @@ use moq_wire_lite06::peer::Peer as Older;
 use moq_wire_lite06::wire::Version;
 use moq_wire_lite07::peer::Peer as Seven;
 use moq_wire_lite07::session::{Setup, Verdict};
-use moq_wire_lite07::tracks::Listing;
+use moq_wire_lite07::tracks as seven;
 use route_node::{Permit, RouteNode};
+use slab_store::store::StreamSlab;
+use track_bridge::Ask;
 
+use crate::about::About;
+use crate::eight::Eight;
+use crate::ietf::{Ietf, code_of};
+use crate::listing::Listing;
+use crate::note::Note;
 use crate::origin::Kind;
 
 /// What a session is for.
@@ -37,19 +47,23 @@ pub enum Wire {
         hello: Hello,
         me: NodeName,
         how: How,
-        seed: u64,
+        seed: u128,
         /// What it is to say once it has one.
         tokens: Vec<Vec<u8>>,
         leaving: Option<String>,
     },
     Seven(Seven),
     Older(Older),
+    /// Moq-lite-08, or kixel-00.
+    Eight(Eight),
+    /// Any draft of moq-transport.
+    Ietf(Ietf),
 }
 
 impl Wire {
     /// With one version that is what the transport agreed on, unless that is moq-lite-01 or -02, which no transport does. With
     /// several, or those, the peers agree on one first. `None` for a version that there isn't.
-    pub fn new(versions: Vec<u64>, me: NodeName, how: How, seed: u64) -> Option<Wire> {
+    pub fn new(versions: Vec<u64>, me: NodeName, how: How, seed: u128) -> Option<Wire> {
         match versions.first() {
             Some(version) if versions.len() == 1 && *version > 2 => Wire::over(*version, me, how, seed, Outbox::new(), None),
             Some(_) => {
@@ -60,7 +74,15 @@ impl Wire {
         }
     }
 
-    fn over(version: u64, me: NodeName, how: How, seed: u64, out: Outbox, hello: Option<u64>) -> Option<Wire> {
+    fn over(version: u64, me: NodeName, how: How, seed: u128, out: Outbox, hello: Option<u64>) -> Option<Wire> {
+        if let Some(draft) = Draft::from_code(version) {
+            // The transport agrees on it.
+            return if hello.is_none() { Some(Wire::Ietf(Ietf::new(draft, how.is_client, seed))) } else { None };
+        }
+        if version == 8 {
+            // Only the transport agrees on it, so nothing went before.
+            return if hello.is_none() { Some(Wire::Eight(Eight::edge(how.is_client))) } else { None };
+        }
         if version == 7 {
             let mut setup = Setup::new();
             setup.node = if how.is_relay { Some(me) } else { None };
@@ -68,7 +90,53 @@ impl Wire {
             setup.track_resync = true;
             return Some(Wire::Seven(Seven::over(setup, out, hello)));
         }
-        Some(Wire::Older(Older::over(Version::new(version)?, me.relay, how.cost, seed, out, hello)))
+        Some(Wire::Older(Older::over(Version::new(version)?, me.relay, how.cost, u64::try_from(seed % (1 << 64)).unwrap_or(0), out, hello)))
+    }
+
+    /// The session of moq-lite-08 or kixel-00, which has calls of its own.
+    pub fn eight(&mut self) -> Option<&mut Eight> {
+        if let Wire::Eight(peer) = self { Some(peer) } else { None }
+    }
+
+    /// The same for moq-transport.
+    pub fn ietf(&mut self) -> Option<&mut Ietf> {
+        if let Wire::Ietf(peer) = self { Some(peer) } else { None }
+    }
+
+    /// What the peer of one of those said next.
+    pub fn note(&mut self) -> Option<Note> {
+        match self {
+            Wire::Eight(peer) => peer.note(),
+            Wire::Ietf(peer) => peer.note(),
+            Wire::Hello { .. } | Wire::Seven(_) | Wire::Older(_) => None,
+        }
+    }
+
+    /// The number of the next subscription of one of those.
+    pub fn reserve(&mut self) -> u64 {
+        match self {
+            Wire::Eight(peer) => peer.reserve(),
+            Wire::Ietf(peer) => peer.reserve(),
+            Wire::Hello { .. } | Wire::Seven(_) | Wire::Older(_) => 0,
+        }
+    }
+
+    /// Gives up a request that had an answer.
+    pub fn cut(&mut self, request: u64) {
+        match self {
+            Wire::Ietf(peer) => peer.cut(request),
+            wire => wire.refuse(request, Refusal::Cancelled),
+        }
+    }
+
+    /// Whether it asks for all by ranges, and its answers are made into what a bridge is told here.
+    pub fn is_ranged(&self) -> bool {
+        !matches!(self, Wire::Eight(_) | Wire::Ietf(_))
+    }
+
+    /// Whether whatever goes to the peer says first through which relays it came.
+    pub fn says_paths(&self) -> bool {
+        if let Wire::Eight(peer) = self { peer.says_paths() } else { false }
     }
 
     /// What the peer can bring of a track.
@@ -80,6 +148,16 @@ impl Wire {
             kinds.insert(Kind::Datagrams);
             kinds.insert(Kind::Lists);
         }
+        if let Wire::Eight(_) = self {
+            kinds.insert(Kind::Times);
+        }
+        if !self.is_ranged() {
+            kinds.insert(Kind::Datagrams);
+            kinds.insert(Kind::Lists);
+        }
+        if let Wire::Ietf(_) = self {
+            kinds.insert(Kind::Mixed);
+        }
         if self.has_legacy_datagrams() {
             kinds.insert(Kind::Beside);
         }
@@ -89,17 +167,18 @@ impl Wire {
     /// Whether the peer says by tokens what it allows.
     pub fn has_auth(&self) -> bool {
         match self {
-            Wire::Hello { .. } => false,
+            Wire::Hello { .. } | Wire::Older(_) => false,
             Wire::Seven(_) => true,
-            Wire::Older(_) => false,
+            // A link has them, not its services.
+            Wire::Eight(peer) => !peer.is_mesh(),
+            Wire::Ietf(_) => true,
         }
     }
 
     /// Whether its peer counts the groups of a track.
     pub fn is_counted(&self) -> bool {
         match self {
-            Wire::Hello { .. } => false,
-            Wire::Seven(_) => false,
+            Wire::Hello { .. } | Wire::Seven(_) | Wire::Eight(_) | Wire::Ietf(_) => false,
             Wire::Older(_) => true,
         }
     }
@@ -107,7 +186,7 @@ impl Wire {
     /// Whether its version bridges datagram tracks over SUBSCRIBE + TRACK (moq-lite-05 and -06).
     pub fn has_legacy_datagrams(&self) -> bool {
         match self {
-            Wire::Hello { .. } | Wire::Seven(_) => false,
+            Wire::Hello { .. } | Wire::Seven(_) | Wire::Eight(_) | Wire::Ietf(_) => false,
             Wire::Older(peer) => peer.version().has_datagrams(),
         }
     }
@@ -115,7 +194,7 @@ impl Wire {
     /// Whether `request` is a legacy FETCH stream rather than a SUBSCRIBE stream.
     pub fn is_fetch(&self, request: u64) -> bool {
         match self {
-            Wire::Hello { .. } | Wire::Seven(_) => false,
+            Wire::Hello { .. } | Wire::Seven(_) | Wire::Eight(_) | Wire::Ietf(_) => false,
             Wire::Older(peer) => peer.is_fetch(request),
         }
     }
@@ -123,7 +202,7 @@ impl Wire {
     /// Whether a peer's legacy TRACK stream is still open on its send side.
     pub fn is_track_open(&self, stream: u64) -> bool {
         match self {
-            Wire::Hello { .. } | Wire::Seven(_) => false,
+            Wire::Hello { .. } | Wire::Seven(_) | Wire::Eight(_) | Wire::Ietf(_) => false,
             Wire::Older(peer) => peer.is_track_open(stream),
         }
     }
@@ -133,6 +212,7 @@ impl Wire {
         match self {
             Wire::Hello { .. } => None,
             Wire::Seven(peer) => peer.hold(stream),
+            Wire::Eight(_) | Wire::Ietf(_) => None,
             Wire::Older(peer) => peer.hold(stream),
         }
     }
@@ -140,16 +220,18 @@ impl Wire {
     /// The subscriptions that have something to read on now, though nothing more came.
     pub fn due(&mut self, now: Instant) -> Vec<u64> {
         match self {
-            Wire::Hello { .. } | Wire::Seven(_) => Vec::new(),
+            Wire::Hello { .. } | Wire::Seven(_) | Wire::Eight(_) => Vec::new(),
             Wire::Older(peer) => peer.due(now),
+            Wire::Ietf(peer) => peer.overdue(now),
         }
     }
 
     /// When there may be one next.
     pub fn deadline(&self) -> Option<Instant> {
         match self {
-            Wire::Hello { .. } | Wire::Seven(_) => None,
+            Wire::Hello { .. } | Wire::Seven(_) | Wire::Eight(_) => None,
             Wire::Older(peer) => peer.deadline(),
+            Wire::Ietf(peer) => peer.deadline(),
         }
     }
 
@@ -158,6 +240,8 @@ impl Wire {
         match self {
             Wire::Hello { .. } => None,
             Wire::Seven(peer) => peer.sub_of(stream),
+            Wire::Eight(peer) => peer.sub_of(stream),
+            Wire::Ietf(peer) => peer.sub_of(stream),
             Wire::Older(peer) => peer.sub_of(stream),
         }
     }
@@ -166,6 +250,8 @@ impl Wire {
         match self {
             Wire::Hello { hello, .. } => hello.next(),
             Wire::Seven(peer) => peer.next(),
+            Wire::Eight(peer) => peer.port.next(),
+            Wire::Ietf(peer) => peer.port.next(),
             Wire::Older(peer) => peer.next(),
         }
     }
@@ -174,6 +260,8 @@ impl Wire {
         match self {
             Wire::Hello { hello, .. } => hello.wrote(stream, len),
             Wire::Seven(peer) => peer.wrote(stream, len),
+            Wire::Eight(peer) => peer.port.out.wrote(stream, len),
+            Wire::Ietf(peer) => peer.port.out.wrote(stream, len),
             Wire::Older(peer) => peer.wrote(stream, len),
         }
     }
@@ -183,6 +271,8 @@ impl Wire {
         match self {
             Wire::Hello { .. } => false,
             Wire::Seven(peer) => peer.is_full(stream),
+            Wire::Eight(peer) => peer.port.is_full(stream),
+            Wire::Ietf(peer) => peer.port.is_full(stream),
             Wire::Older(peer) => peer.is_full(stream),
         }
     }
@@ -192,6 +282,8 @@ impl Wire {
         match self {
             Wire::Hello { .. } => None,
             Wire::Seven(peer) => peer.request_of(stream),
+            Wire::Eight(peer) => peer.request_of(stream),
+            Wire::Ietf(peer) => peer.port.owner_of(stream),
             Wire::Older(peer) => peer.request_of(stream),
         }
     }
@@ -200,13 +292,14 @@ impl Wire {
         match self {
             Wire::Hello { .. } => None,
             Wire::Seven(peer) => peer.event(),
+            Wire::Eight(_) | Wire::Ietf(_) => None,
             Wire::Older(peer) => peer.event(),
         }
     }
 
     pub fn coming_info(&self, sub: u64) -> Option<TrackInfo> {
         match self {
-            Wire::Hello { .. } => None,
+            Wire::Hello { .. } | Wire::Eight(_) | Wire::Ietf(_) => None,
             Wire::Seven(peer) => peer.coming_info(sub),
             Wire::Older(peer) => peer.coming_info(sub),
         }
@@ -216,6 +309,8 @@ impl Wire {
         match self {
             Wire::Hello { hello, .. } => hello.is_closed(),
             Wire::Seven(peer) => peer.is_closed(),
+            Wire::Eight(peer) => peer.is_closed(),
+            Wire::Ietf(peer) => peer.is_closed(),
             Wire::Older(peer) => peer.is_closed(),
         }
     }
@@ -224,6 +319,8 @@ impl Wire {
         match self {
             Wire::Hello { hello, .. } => hello.close(fault),
             Wire::Seven(peer) => peer.close(fault),
+            Wire::Eight(peer) => peer.close(fault),
+            Wire::Ietf(peer) => peer.close(fault),
             Wire::Older(peer) => peer.close(fault),
         }
     }
@@ -232,6 +329,8 @@ impl Wire {
         match self {
             Wire::Hello { .. } => false,
             Wire::Seven(peer) => peer.may_announce(),
+            Wire::Eight(peer) => peer.may_announce(),
+            Wire::Ietf(_) => false,
             Wire::Older(peer) => peer.may_announce(),
         }
     }
@@ -240,6 +339,8 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.say(msg),
+            Wire::Eight(peer) => peer.announce(msg),
+            Wire::Ietf(_) => {}
             Wire::Older(peer) => peer.say(msg),
         }
     }
@@ -250,12 +351,22 @@ impl Wire {
             Wire::Seven(peer) => {
                 peer.present(token);
             }
+            Wire::Eight(peer) => peer.present(token),
+            Wire::Ietf(peer) => peer.present(token),
             Wire::Older(_) => {}
         }
     }
 
     /// Answers a token with what it allows its holder to publish, and to subscribe to.
     pub fn verdict(&mut self, stream: u64, granted: Option<(Prefixes, Prefixes)>) {
+        if let Wire::Eight(peer) = self {
+            peer.verdict(stream, granted.as_ref());
+            return;
+        }
+        if let Wire::Ietf(peer) = self {
+            peer.judged(stream, granted.is_some());
+            return;
+        }
         let verdict = match granted {
             Some((publish, subscribe)) => Verdict::Granted { publish, subscribe, expires: None },
             None => Verdict::Refused { code: Fault::UNAUTHORIZED, reason: String::new() },
@@ -263,6 +374,7 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.verdict(stream, &verdict),
+            Wire::Eight(_) | Wire::Ietf(_) => {}
             Wire::Older(_) => {}
         }
     }
@@ -271,6 +383,8 @@ impl Wire {
         match self {
             Wire::Hello { leaving, .. } => *leaving = Some(String::from(uri)),
             Wire::Seven(peer) => peer.goaway(uri),
+            Wire::Eight(peer) => peer.goaway(uri),
+            Wire::Ietf(peer) => peer.goaway(uri),
             Wire::Older(peer) => peer.goaway(uri),
         }
     }
@@ -279,15 +393,25 @@ impl Wire {
         match self {
             Wire::Hello { .. } => 0,
             Wire::Seven(peer) => peer.subscribe(wanted, range, info),
+            Wire::Eight(_) | Wire::Ietf(_) => 0,
             Wire::Older(peer) => peer.subscribe(wanted, range, info),
         }
     }
 
+    /// Asks what a track is, if it [asks by ranges](Wire::is_ranged).
     pub fn track(&mut self, wanted: &Wanted) -> u64 {
         match self {
-            Wire::Hello { .. } => 0,
+            Wire::Hello { .. } | Wire::Eight(_) | Wire::Ietf(_) => 0,
             Wire::Seven(peer) => peer.track(wanted),
             Wire::Older(peer) => peer.track(wanted),
+        }
+    }
+
+    pub fn pause(&mut self, sub: u64, pause: Pause) {
+        match self {
+            Wire::Eight(peer) => peer.pause(sub, pause),
+            Wire::Ietf(peer) => peer.pause(sub, pause),
+            Wire::Hello { .. } | Wire::Seven(_) | Wire::Older(_) => {}
         }
     }
 
@@ -295,43 +419,18 @@ impl Wire {
     pub fn tracks(&mut self, path: &Path, identity: Option<&Identity>, node: Option<NodeName>) -> Option<u64> {
         match self {
             Wire::Seven(peer) => Some(peer.tracks(path, identity, node)),
-            Wire::Hello { .. } | Wire::Older(_) => None,
+            Wire::Hello { .. } | Wire::Older(_) | Wire::Eight(_) | Wire::Ietf(_) => None,
         }
     }
 
-    pub fn unlist(&mut self, list: u64) {
-        if let Wire::Seven(peer) = self {
-            peer.unlist(list);
-        }
-    }
-
-    pub fn accept_tracks(&self, stream: u64, permit: Permit) -> Result<Listing, Permit> {
+    pub fn accept_tracks(&mut self, stream: u64, permit: Permit) -> Result<Listing, Permit> {
         match self {
-            Wire::Seven(peer) => Ok(Listing::new(stream, permit, peer.has_track_resync())),
-            Wire::Hello { .. } | Wire::Older(_) => Err(permit),
-        }
-    }
-
-    /// Whether the peer takes more of a list that it asked for.
-    pub fn may_tell(&self, listing: &Listing) -> bool {
-        match self {
-            Wire::Seven(peer) => listing.may_tell(peer),
-            Wire::Hello { .. } | Wire::Older(_) => false,
-        }
-    }
-
-    /// False if the peer isn't told, and then the list is over.
-    pub fn tell(&mut self, listing: &mut Listing, routes: &RouteNode, change: &TracksAnswer) -> bool {
-        match self {
-            Wire::Seven(peer) => listing.tell(routes, change, peer),
-            Wire::Hello { .. } | Wire::Older(_) => false,
-        }
-    }
-
-    pub fn close_list(&mut self, listing: Listing, why: Option<Refusal>, routes: &mut RouteNode) {
-        match self {
-            Wire::Seven(peer) => listing.close(why, routes, peer),
-            Wire::Hello { .. } | Wire::Older(_) => listing.drop_gone(routes),
+            Wire::Seven(peer) => Ok(Listing::Seven(seven::Listing::new(stream, permit, peer.has_track_resync()))),
+            Wire::Eight(peer) => match peer.half(stream) {
+                Some(half) => Ok(Listing::Eight { stream, listing: moq_lite08::Listing::new(half, permit) }),
+                None => Err(permit),
+            },
+            Wire::Hello { .. } | Wire::Older(_) | Wire::Ietf(_) => Err(permit),
         }
     }
 
@@ -340,6 +439,7 @@ impl Wire {
         match self {
             Wire::Hello { .. } => None,
             Wire::Seven(peer) => Some(peer.datagrams(wanted, priority)),
+            Wire::Eight(_) | Wire::Ietf(_) => None,
             Wire::Older(peer) => peer.datagrams(wanted, priority),
         }
     }
@@ -348,31 +448,49 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.prioritize(sub, priority),
+            Wire::Eight(peer) => peer.prioritize(sub, priority),
+            Wire::Ietf(peer) => peer.prioritize(sub, priority),
             Wire::Older(peer) => peer.prioritize(sub, priority),
         }
     }
 
-    pub fn describe_datagrams(&mut self, request: u64, info: &DatagramsInfo, pass: Pass<'_>) {
+    /// Says what the track is, if nobody else does. False if the peer can't be told, who is refused then.
+    pub fn describe_datagrams(&mut self, request: u64, info: &DatagramsInfo, ext: &Option<Vec<u8>>, pass: Pass<'_>) -> bool {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.describe_datagrams(request, info, pass),
+            Wire::Eight(peer) => peer.describe_datagrams(request, &About::datagrams(*info, ext.clone())),
+            Wire::Ietf(peer) => return peer.describe_datagrams(request, &About::datagrams(*info, ext.clone())),
             Wire::Older(peer) => peer.describe_datagrams(request, info, pass),
         }
+        true
     }
 
     pub fn may_datagram(&self) -> bool {
         match self {
             Wire::Hello { .. } => false,
             Wire::Seven(peer) => peer.may_datagram(),
+            Wire::Eight(peer) => peer.port.out.may_datagram(),
+            Wire::Ietf(peer) => peer.port.out.may_datagram(),
             Wire::Older(peer) => peer.may_datagram(),
         }
     }
 
-    pub fn datagram(&mut self, request: u64, ts: u64, payload: &[u8], pass: Pass<'_>) {
+    /// Sends one, with this priority where the session doesn't know that itself.
+    pub fn datagram(&mut self, request: u64, priority: i8, datagram: &Datagram, slab: &StreamSlab, pass: Pass<'_>) {
+        let payload: &[u8] = datagram.payload.as_ref().and_then(|piece| slab.get(piece)).unwrap_or(&[]);
         match self {
             Wire::Hello { .. } => {}
-            Wire::Seven(peer) => peer.datagram(request, ts, payload, pass),
-            Wire::Older(peer) => peer.datagram(request, ts, payload, pass),
+            Wire::Seven(peer) => peer.datagram(request, datagram.ts, payload, pass),
+            Wire::Eight(peer) => {
+                peer.port.priority = priority;
+                peer.send_datagram(request, datagram.ts, datagram.ext.as_ref().and_then(|piece| slab.get(piece)), payload);
+            }
+            Wire::Ietf(peer) => {
+                peer.port.priority = priority;
+                peer.send_datagram(request, datagram, slab);
+            }
+            Wire::Older(peer) => peer.datagram(request, datagram.ts, payload, pass),
         }
     }
 
@@ -380,7 +498,18 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.finish(request),
+            Wire::Eight(peer) => peer.finish_datagrams(request),
+            Wire::Ietf(peer) => peer.finish_datagrams(request),
             Wire::Older(peer) => peer.finish_datagrams(request),
+        }
+    }
+
+    /// Nobody answers a request for datagrams any more.
+    pub fn uncast(&mut self, request: u64) {
+        match self {
+            Wire::Eight(peer) => peer.uncast(request),
+            Wire::Ietf(peer) => peer.uncast(request),
+            Wire::Hello { .. } | Wire::Seven(_) | Wire::Older(_) => {}
         }
     }
 
@@ -388,6 +517,7 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.recv_datagram(bytes, host),
+            Wire::Eight(_) | Wire::Ietf(_) => {}
             Wire::Older(peer) => peer.recv_datagram(bytes, host),
         }
     }
@@ -396,14 +526,18 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.retune(sub, retune),
+            Wire::Eight(peer) => peer.tune(sub, Ask { priority: retune.priority, max_delay: retune.max_age }),
+            Wire::Ietf(peer) => peer.tune(sub, Ask { priority: retune.priority, max_delay: retune.max_age }),
             Wire::Older(peer) => peer.retune(sub, retune),
         }
     }
 
-    /// Asks for a group from this key on. Only moq-lite-07 has a way to.
+    /// Asks for a group from this key on. None below moq-lite-07 has a way to.
     pub fn refresh(&mut self, sub: u64, key: u64) {
-        if let Wire::Seven(peer) = self {
-            peer.refresh(sub, key);
+        match self {
+            Wire::Seven(peer) => peer.refresh(sub, key),
+            Wire::Eight(peer) => peer.refresh(sub, key),
+            Wire::Hello { .. } | Wire::Older(_) | Wire::Ietf(_) => {}
         }
     }
 
@@ -411,6 +545,7 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.bound(sub, range),
+            Wire::Eight(_) | Wire::Ietf(_) => {}
             Wire::Older(peer) => peer.bound(sub, range),
         }
     }
@@ -419,14 +554,24 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.unsubscribe(sub),
+            Wire::Eight(peer) => {
+                peer.forget(sub);
+            }
+            Wire::Ietf(_) => {}
             Wire::Older(peer) => peer.unsubscribe(sub),
         }
     }
 
-    pub fn describe(&mut self, stream: u64, info: &TrackInfo, routes: &RouteNode, permit: &Permit) -> bool {
+    /// Answers whoever only asks what a track is. A peer of moq-lite-08 or later never does that so.
+    pub fn describe(&mut self, stream: u64, info: &TrackInfo, ext: &Option<Vec<u8>>, routes: &RouteNode, permit: &Permit) -> bool {
         match self {
             Wire::Hello { .. } => false,
             Wire::Seven(peer) => peer.describe(stream, info, routes, permit),
+            Wire::Ietf(peer) => {
+                peer.describe(stream, &About::new(*info, ext.clone()));
+                true
+            }
+            Wire::Eight(_) => false,
             Wire::Older(peer) => peer.describe(stream, info, routes, permit),
         }
     }
@@ -438,6 +583,10 @@ impl Wire {
                 false
             }
             Wire::Seven(peer) => peer.answer_track(reply, info, routes),
+            Wire::Eight(_) | Wire::Ietf(_) => {
+                let _ = reply.end(routes);
+                false
+            }
             Wire::Older(peer) => peer.answer_track(reply, info, routes),
         }
     }
@@ -446,6 +595,7 @@ impl Wire {
         match self {
             Wire::Hello { .. } => false,
             Wire::Seven(peer) => peer.may_answer(request),
+            Wire::Eight(_) | Wire::Ietf(_) => true,
             Wire::Older(peer) => peer.may_answer(request),
         }
     }
@@ -454,6 +604,7 @@ impl Wire {
         match self {
             Wire::Hello { .. } => false,
             Wire::Seven(peer) => peer.is_framed(request),
+            Wire::Eight(_) | Wire::Ietf(_) => true,
             Wire::Older(peer) => peer.is_framed(request),
         }
     }
@@ -462,6 +613,7 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.frame_as(request, info, is_meta, pass),
+            Wire::Eight(_) | Wire::Ietf(_) => {}
             Wire::Older(peer) => peer.frame_as(request, info, pass),
         }
     }
@@ -470,6 +622,8 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.finish(request),
+            Wire::Eight(peer) => peer.unserved(request),
+            Wire::Ietf(peer) => peer.unserved(request),
             Wire::Older(peer) => peer.finish(request),
         }
     }
@@ -478,6 +632,8 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.refuse(request, why),
+            Wire::Eight(peer) => peer.refuse(request, why),
+            Wire::Ietf(peer) => peer.refuse(request, code_of(why)),
             Wire::Older(peer) => peer.refuse(request, why),
         }
     }
@@ -486,6 +642,8 @@ impl Wire {
         match self {
             Wire::Hello { hello, .. } => hello.wants(stream),
             Wire::Seven(peer) => peer.wants(stream),
+            Wire::Eight(peer) => !peer.is_closed(),
+            Wire::Ietf(peer) => !peer.is_closed(),
             Wire::Older(peer) => peer.wants(stream),
         }
     }
@@ -514,6 +672,7 @@ impl Wire {
                 }
             }
             Wire::Seven(peer) => peer.recv(stream, bytes, is_end, host),
+            Wire::Eight(_) | Wire::Ietf(_) => {}
             Wire::Older(peer) => peer.recv(stream, bytes, is_end, host),
         }
     }
@@ -523,6 +682,7 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.go_on(host),
+            Wire::Eight(_) | Wire::Ietf(_) => {}
             Wire::Older(peer) => peer.go_on(host),
         }
     }
@@ -531,6 +691,7 @@ impl Wire {
         match self {
             Wire::Hello { .. } => {}
             Wire::Seven(peer) => peer.resume(host),
+            Wire::Eight(_) | Wire::Ietf(_) => {}
             Wire::Older(peer) => peer.resume(host),
         }
     }
@@ -539,6 +700,7 @@ impl Wire {
         match self {
             Wire::Hello { hello, .. } => hello.close(Fault::Violation),
             Wire::Seven(peer) => peer.reset(stream, code, host),
+            Wire::Eight(_) | Wire::Ietf(_) => {}
             Wire::Older(peer) => peer.reset(stream, host),
         }
     }
@@ -547,6 +709,7 @@ impl Wire {
         match self {
             Wire::Hello { hello, .. } => hello.close(Fault::Violation),
             Wire::Seven(peer) => peer.stopped(stream),
+            Wire::Eight(_) | Wire::Ietf(_) => {}
             Wire::Older(peer) => peer.stopped(stream),
         }
     }

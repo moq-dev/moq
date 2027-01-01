@@ -3,7 +3,10 @@
 mod net;
 
 use moq_host::{Out, Told};
-use net::{Net, UNROUTABLE, few};
+use net::{KIXEL, Net, UNROUTABLE, few};
+
+/// The versions that list tracks.
+const INNER: [u64; 3] = [7, 8, KIXEL];
 
 /// A publisher that has a broadcast, a relay, and two that ask.
 fn hub() -> Net {
@@ -77,6 +80,7 @@ fn everyone_hears_which_tracks_there_are() {
 
 /// A list asks nobody for a track, and has none that is only there since someone else did.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_list_never_makes_a_track() {
 	let mut net = hub();
 	let readers = [0, 2].map(|at| (at, net.nodes[at].enumerate("room")));
@@ -173,34 +177,37 @@ fn a_list_goes_on_over_another_way() {
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn a_list_that_is_unroutable_goes_on_over_another_way() {
-	let mut net = Net::new(4);
-	net.dial(0, 1, &[7], false, 1, None);
-	net.dial(0, 2, &[7], false, 9, None);
-	let near = net.link(3, 1, 7, true);
-	net.link(3, 2, 7, true);
-	net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
-	net.run();
-	net.nodes[0].create("room", "cam", "video", false);
-	let reader = net.nodes[3].enumerate("room");
-	net.run();
-	hears(&mut net, 3, reader, &["+groups video", "="]);
-	net.nodes[3].take(
-		near,
-		Out::Reset {
-			stream: 5,
-			code: UNROUTABLE,
-		},
-	);
-	net.run();
-	assert!(
-		net.nodes[1].lists.values().all(|list| list.is_idle()),
-		"it asks the same again"
-	);
-	net.nodes[0].create("room", "cam", "text", false);
-	net.run();
-	let (heard, _) = net.nodes[3].news(reader);
-	assert!(heard.contains(&"+groups text".to_string()), "{heard:?}");
-	close(net);
+	for inner in few(INNER) {
+		let mut net = Net::new(4);
+		net.dial(0, 1, &[inner], false, 1, None);
+		net.dial(0, 2, &[inner], false, 9, None);
+		let near = net.link(3, 1, inner, true);
+		net.tapped.insert(near, Vec::new());
+		net.link(3, 2, inner, true);
+		net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
+		net.run();
+		net.nodes[0].create("room", "cam", "video", false);
+		let reader = net.nodes[3].enumerate("room");
+		net.run();
+		hears(&mut net, 3, reader, &["+groups video", "="]);
+		// The peer answers its latest request.
+		let asked = net.tapped[&near].iter().rev().find_map(|it| match it {
+			(1, Out::Open { stream }) if stream & 2 == 0 => Some(*stream),
+			_ => None,
+		});
+		let (stream, code) = (asked.expect("a request") ^ 1, UNROUTABLE);
+		net.nodes[3].take(near, Out::Reset { stream, code });
+		net.run();
+		assert!(
+			net.nodes[1].lists.values().all(|list| list.is_idle()),
+			"it asks the same again"
+		);
+		net.nodes[0].create("room", "cam", "text", false);
+		net.run();
+		let (heard, _) = net.nodes[3].news(reader);
+		assert!(heard.contains(&"+groups text".to_string()), "{heard:?}");
+		close(net);
+	}
 }
 
 /// A track that its publisher ended is said to be, also if the reader was yet to hear that when its source went.
@@ -228,6 +235,7 @@ fn an_end_is_still_told_after_the_source_went() {
 
 /// The next source may say that a track ended before it has said all that there is. What it said last of a track counts.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn an_end_counts_before_the_next_source_said_all() {
 	const SYNCED: &[u8] = &[4, 0];
 	// The kind of the track and its name, and for one that is there what it is.
@@ -327,6 +335,7 @@ fn older_versions_have_no_lists() {
 
 /// A broadcast with more tracks than any stream has room for gets to a peer whole.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_long_list_waits_for_room() {
 	const COUNT: usize = if cfg!(miri) { 20 } else { 2000 };
 	let mut net = hub();

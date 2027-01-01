@@ -135,6 +135,10 @@ impl Hash {
                     match act {
                         Act::Open { is_bidi } => self.word(if *is_bidi { 30 } else { 31 }),
                         Act::Write(bytes) => self.bytes(bytes),
+                        Act::Inflate { bytes, size, is_last } | Act::Prime { bytes, size, is_last } => {
+                            self.bytes(bytes);
+                            self.word(size.wrapping_mul(2).wrapping_add(if *is_last { 1 } else { 0 }) as u64);
+                        }
                         Act::Finish => self.word(32),
                         Act::Reset(code) => self.word(code.wrapping_add(100)),
                         Act::Stop(code) => self.word(code.wrapping_add(200)),
@@ -205,6 +209,7 @@ impl Script<'_> {
             timescale: if self.flag() { 1000 } else { 0 },
             max_age: None,
             is_dynamic: self.flag(),
+            is_deflated: false,
             ext: if self.flag() { codec::track_ext(&[], draft) } else { None },
         }
     }
@@ -262,7 +267,7 @@ pub fn nets(bytes: &[u8]) -> u64 {
             0 | 1 => {
                 // Several can have the same time.
                 let ts = if step > 1 { key.saturating_add(frames / 2) } else { key };
-                let frame = Piece { ts, payload: script.some(200), ext: script.ext() };
+                let frame = Piece { ts, payload: script.some(200), inflated_size: None, ext: script.ext() };
                 hash.reply(net.take(Op::Write { node: 0, path: cam(), name: name(false), key, frame }));
                 frames = frames.saturating_add(1);
             }
@@ -282,7 +287,7 @@ pub fn nets(bytes: &[u8]) -> u64 {
             }
             3 => {
                 let ts = script.byte() as u64;
-                let datagram = Piece { ts, payload: script.some(30), ext: script.ext() };
+                let datagram = Piece { ts, payload: script.some(30), inflated_size: None, ext: script.ext() };
                 hash.reply(net.take(Op::Send { node: 0, path: cam(), name: name(true), datagram }));
             }
             4 => {
@@ -347,7 +352,7 @@ pub fn peers(bytes: &[u8]) -> u64 {
     net.take(Op::Make { node: 0, path: cam(), name: name(false), shape, has_groups: true, has_datagrams: true });
     net.take(Op::Publish { node: 0, path: cam() });
     net.take(Op::Open { node: 0, path: cam(), name: name(false), key: 0, prev: Prev::First });
-    let frame = Piece { ts: 0, payload: Vec::from([1, 2, 3]), ext: None };
+    let frame = Piece { ts: 0, payload: Vec::from([1, 2, 3]), inflated_size: None, ext: None };
     net.take(Op::Write { node: 0, path: cam(), name: name(false), key: 0, frame });
     let mut streams = Vec::new();
     if script.below(8) > 0 {

@@ -3,10 +3,13 @@
 mod net;
 
 use moq_host::{Caught, Got, Out, Request, Wrote};
-use net::{Net, UNROUTABLE, few};
+use net::{KIXEL, Net, UNROUTABLE, few, moqt};
 
 /// The versions with datagrams.
-const VERSIONS: [u64; 3] = [5, 6, 7];
+const VERSIONS: [u64; 9] = [5, 6, 7, 8, KIXEL, moqt(18), moqt(20), moqt(22), moqt(23)];
+
+/// Those of which one source can take over from another.
+const INNER: [u64; 3] = [7, 8, KIXEL];
 
 /// What the way from the publisher to the relay speaks, and that from there to the subscribers.
 fn ways() -> impl Iterator<Item = (u64, u64)> {
@@ -43,6 +46,15 @@ fn refuse_groups(net: &mut Net) {
 	net.run();
 }
 
+/// Lets both hops wait for what may yet come after an end. moq-lite-05 has one publisher that names the last and one that names what
+/// comes after it, so each node waits for one more. One of moq-transport that says it opened no streams may not have counted them, so
+/// each node waits for these for 5 seconds.
+fn outlast(net: &mut Net) {
+	for _ in 0..12 {
+		net.wait(1_000_000_000);
+	}
+}
+
 fn send(net: &mut Net, number: u32, ts: u64, bytes: &[u8]) {
 	assert_eq!(net.nodes[0].send_datagram(number, ts, bytes), Wrote::Kept);
 	net.run();
@@ -73,9 +85,7 @@ fn datagrams_get_to_every_reader() {
 		assert_eq!(net.nodes[0].casts[&number].demand(), Some(9), "{way:?}");
 		net.nodes[0].with_cast(number, |cast, _, _| cast.finish());
 		net.run();
-		// moq-lite-05 has one publisher that names the last and one that names what comes after it, so each node waits for one more.
-		net.wait(1_000_000_000);
-		net.wait(1_000_000_000);
+		outlast(&mut net);
 		for (at, reader) in readers {
 			assert_eq!(
 				net.nodes[at].catch(reader),
@@ -242,6 +252,7 @@ fn one_subscription_brings_groups_and_datagrams() {
 
 /// Whoever subscribes over a version with both kinds on one subscription gets both, wherever they come from.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_legacy_subscription_has_both_kinds() {
 	for up in few(VERSIONS) {
 		for version in few([6, 5]) {
@@ -306,6 +317,7 @@ fn a_slow_reader_loses_the_oldest() {
 
 /// A peer whose transport takes nothing for a while loses what is older than all that is kept, and not one more.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_full_session_loses_the_oldest() {
 	let mut net = Net::new(2);
 	net.link(1, 0, 7, false);
@@ -328,6 +340,7 @@ fn a_full_session_loses_the_oldest() {
 /// Whoever reads goes on with another source once the one that brought it is gone, and gets nothing twice. A broadcast that came
 /// over an older version is another one on each session, so only moq-lite-07 has two ways to one.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn datagrams_go_on_over_another_way() {
 	let mut net = Net::new(4);
 	let first = net.dial(0, 1, &[7], false, 1, None);
@@ -354,35 +367,39 @@ fn datagrams_go_on_over_another_way() {
 
 /// The same if a peer says of the datagrams that it has no way, and has yet to say so of the broadcast.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn datagrams_that_are_unroutable_go_on_over_another_way() {
-	let mut net = Net::new(4);
-	net.dial(0, 1, &[7], false, 1, None);
-	net.dial(0, 2, &[7], false, 9, None);
-	let near = net.link(3, 1, 7, true);
-	net.link(3, 2, 7, true);
-	net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
-	net.run();
-	let number = net.nodes[0].create_cast("room", "cam", "voice", 0);
-	let reader = net.nodes[3].listen("room", "voice", 0);
-	net.run();
-	send(&mut net, number, 0, b"datagram");
-	net.nodes[3].take(
-		near,
-		Out::Reset {
-			stream: 5,
-			code: UNROUTABLE,
-		},
-	);
-	net.run();
-	assert!(
-		net.nodes[1].casts.values().all(|cast| cast.is_idle()),
-		"it asks the same again"
-	);
-	send(&mut net, number, 1, b"datagram");
-	let (caught, last) = net.nodes[3].catch(reader);
-	assert_eq!(caught.into_iter().map(|it| it.0).collect::<Vec<_>>(), [0, 1]);
-	assert_eq!(last, Caught::Pending);
-	close(net);
+	for inner in few(INNER) {
+		let mut net = Net::new(4);
+		net.dial(0, 1, &[inner], false, 1, None);
+		net.dial(0, 2, &[inner], false, 9, None);
+		let near = net.link(3, 1, inner, true);
+		net.tapped.insert(near, Vec::new());
+		net.link(3, 2, inner, true);
+		net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
+		net.run();
+		let number = net.nodes[0].create_cast("room", "cam", "voice", 0);
+		let reader = net.nodes[3].listen("room", "voice", 0);
+		net.run();
+		send(&mut net, number, 0, b"datagram");
+		// The peer answers its latest request.
+		let asked = net.tapped[&near].iter().rev().find_map(|it| match it {
+			(1, Out::Open { stream }) if stream & 2 == 0 => Some(*stream),
+			_ => None,
+		});
+		let (stream, code) = (asked.expect("a request") ^ 1, UNROUTABLE);
+		net.nodes[3].take(near, Out::Reset { stream, code });
+		net.run();
+		assert!(
+			net.nodes[1].casts.values().all(|cast| cast.is_idle()),
+			"it asks the same again"
+		);
+		send(&mut net, number, 1, b"datagram");
+		let (caught, last) = net.nodes[3].catch(reader);
+		assert_eq!(caught.into_iter().map(|it| it.0).collect::<Vec<_>>(), [0, 1]);
+		assert_eq!(last, Caught::Pending);
+		close(net);
+	}
 }
 
 /// A subscription that is over before the datagrams beside its groups are heard of has nobody bring these.
@@ -432,9 +449,7 @@ fn datagrams_end_after_their_broadcast() {
 		send(&mut net, number, 1, b"datagram");
 		net.nodes[0].with_cast(number, |cast, _, _| cast.finish());
 		net.run();
-		// As above, a node with moq-lite-05 waits for one more.
-		net.wait(1_000_000_000);
-		net.wait(1_000_000_000);
+		outlast(&mut net);
 		let (caught, last) = net.nodes[2].catch(reader);
 		assert_eq!(caught.into_iter().map(|it| it.0).collect::<Vec<_>>(), [0, 1], "{way:?}");
 		assert_eq!(last, Caught::Finished, "{way:?}");
@@ -529,6 +544,7 @@ fn a_publisher_that_gives_up_is_no_end() {
 		net.run();
 		net.nodes[0].refuse_all();
 		net.run();
+		outlast(&mut net);
 		assert_eq!(net.nodes[2].catch(reader), (vec![], Caught::Failed), "{way:?}");
 		close(net);
 	}
@@ -630,5 +646,33 @@ fn datagrams_of_others_hold_none_back_before_the_end() {
 	let all = vec![(1, b"one".to_vec()), (2, b"two".to_vec())];
 	assert_eq!(net.nodes[1].catch(readers[0]), (all.clone(), Caught::Pending));
 	assert_eq!(net.nodes[1].catch(readers[1]), (all, Caught::Finished));
+	close(net);
+}
+
+/// Each session counts its subscriptions from 0, so what one says of the way that its datagrams take is nothing that the next one says,
+/// whatever its number. Otherwise a relay that they don't come through any more is refused them.
+#[test]
+fn a_way_is_of_its_own_session() {
+	let mut net = Net::new(3);
+	let first = net.dial(0, 1, &[7], false, 1, None);
+	net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
+	net.link(2, 1, KIXEL, true);
+	net.dial(0, 2, &[8], false, 9, None);
+	net.run();
+	let number = net.nodes[0].create_cast("room", "cam", "voice", 0);
+	let readers = [1, 2].map(|at| (at, net.nodes[at].listen("room", "voice", 0)));
+	net.run();
+	let mut caught = [Vec::new(), Vec::new()];
+	for ts in 0..4 {
+		if ts == 2 {
+			// The second relay had them from the first one, which now has them from that.
+			net.cut(first);
+		}
+		send(&mut net, number, ts, b"datagram");
+		for ((at, reader), caught) in readers.into_iter().zip(&mut caught) {
+			caught.extend(net.nodes[at].catch(reader).0.into_iter().map(|it| it.0));
+		}
+	}
+	assert_eq!(caught, [[0, 1, 2, 3]; 2]);
 	close(net);
 }

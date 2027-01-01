@@ -750,7 +750,9 @@ impl Peer {
         reading.hold = None;
         let mut then = Then::Short;
         'messages: for _ in 0..=bytes.len() {
-            if r.is_empty() {
+            // A group may end right after its header, and is there all the same.
+            let is_bare = reading.has_ended && matches!(&reading.kind, Kind::Group(Some(Coming { frames: None, .. })));
+            if r.is_empty() && !is_bare {
                 then = Then::Short;
                 break;
             }

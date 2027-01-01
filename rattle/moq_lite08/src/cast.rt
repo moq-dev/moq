@@ -148,7 +148,7 @@ impl Work {
             }
             Next::Lost(_) => Ok(Served::Again),
             Next::End => Ok(Served::Over),
-            Next::Closed => Err(StreamError::Unroutable),
+            Next::Closed => Ok(Served::Lost),
             Next::Pending => Ok(Served::Pending),
         }
     }

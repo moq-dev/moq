@@ -21,12 +21,25 @@ use crate::claims::Wanted;
 use crate::facts::Facts;
 use crate::transport::Half;
 
+/// What a request of this side is for, by the engine's own number.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Of {
+    /// Of [`Session::subscribe`](crate::Session::subscribe) or [`Session::listen`](crate::Session::listen).
+    Source(u64),
+    /// Of [`Session::pull`](crate::Session::pull).
+    Pull(u64),
+}
+
 /// The rest of the node, which numbers each source, pull, and listing itself. What a peer asks for goes by the number of its
 /// stream.
 ///
 /// A call only takes note: it can't call the session, which is in the middle of something.
 pub trait Engine {
     fn slab(&mut self) -> &mut StreamSlab;
+
+    /// Whether the track of this is at hand. Until it is, no other call is about it: what a stream has for it stays with the
+    /// transport.
+    fn has(&self, of: Of) -> bool;
 
     // ---- What the peer asks for. The engine ends each `half`, which the answer goes on.
 

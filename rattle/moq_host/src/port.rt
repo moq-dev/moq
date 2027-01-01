@@ -1,0 +1,139 @@
+//! What a session of moq-lite-08, kixel-00 or moq-transport sends, as calls to whoever has the transport.
+
+use std::collections::BTreeMap;
+
+use moq_lite08::{Ending, Open, Rank, Transport};
+use moq_wire_ietf::priority_of;
+use moq_wire_ietf_session as ietf;
+use moq_wire_lite::stream::{Out, Outbox, is_uni};
+
+/// The streams of one session. It numbers them itself, as an [`Outbox`] would.
+#[derive(Drop)]
+pub(crate) struct Port {
+    pub(crate) out: Outbox,
+    /// How urgent the next datagram is.
+    pub(crate) priority: i8,
+    /// The request whose streams are opened now, and that of each one which is open. Moq-lite-08 knows that itself.
+    pub(crate) owner: Option<u64>,
+    owners: BTreeMap<u64, u64>,
+}
+
+impl Port {
+    pub(crate) fn new() -> Port {
+        Port { out: Outbox::new(), priority: 0, owner: None, owners: BTreeMap::new() }
+    }
+
+    pub(crate) fn next(&mut self) -> Option<Out> {
+        self.out.next()
+    }
+
+    /// The peer opened this one.
+    pub(crate) fn accept(&mut self, stream: u64) {
+        if !is_uni(stream) {
+            self.out.accept(stream);
+        }
+    }
+
+    pub(crate) fn owner_of(&self, stream: u64) -> Option<u64> {
+        self.owners.get(&stream).copied()
+    }
+
+    pub(crate) fn is_full(&self, stream: u64) -> bool {
+        self.out.room(stream) == 0
+    }
+}
+
+impl Transport for Port {
+    fn open(&mut self, stream: u64, what: Open) {
+        self.out.open(stream);
+        if let Open::Data(rank) = what {
+            self.out.tune(stream, rank.subscriber);
+        }
+    }
+
+    fn rank(&mut self, stream: u64, rank: Rank) {
+        self.out.tune(stream, rank.subscriber);
+    }
+
+    fn write(&mut self, stream: u64, bytes: &[u8]) {
+        self.out.write(stream, bytes.to_vec());
+    }
+
+    fn is_full(&self, stream: u64) -> bool {
+        Port::is_full(self, stream)
+    }
+
+    fn end(&mut self, stream: u64, how: Ending) {
+        match how {
+            Ending::Finish => self.out.fin(stream),
+            Ending::Reset(code) => self.out.reset(stream, code as u64),
+        }
+    }
+
+    fn stop(&mut self, stream: u64, code: u32) {
+        self.out.stop(stream, code as u64);
+    }
+
+    fn datagram(&mut self, bytes: &[u8]) {
+        self.out.datagram(bytes.to_vec(), self.priority);
+    }
+
+    fn close(&mut self, code: u32) {
+        self.out.close(code as u64);
+    }
+}
+
+/// Of the two ends' priorities the transport hears that of the one that asks, as with moq-lite below 8.
+impl ietf::Transport for Port {
+    fn open(&mut self, stream: u64, what: ietf::Open) {
+        self.out.open(stream);
+        if let ietf::Open::Data(rank) = what {
+            if let Some(owner) = self.owner {
+                self.owners.insert(stream, owner);
+            }
+            self.out.tune(stream, priority_of(rank.subscriber));
+        }
+    }
+
+    fn rank(&mut self, stream: u64, rank: ietf::Rank) {
+        self.out.tune(stream, priority_of(rank.subscriber));
+    }
+
+    fn write(&mut self, stream: u64, bytes: &[u8]) {
+        self.out.write(stream, bytes.to_vec());
+    }
+
+    fn inflate(&mut self, stream: u64, bytes: &[u8], size: u32, is_last: bool) {
+        self.out.inflate(stream, bytes.to_vec(), size, is_last);
+    }
+
+    fn prime(&mut self, stream: u64, bytes: &[u8], size: u32, is_last: bool) {
+        self.out.prime(stream, bytes.to_vec(), size, is_last);
+    }
+
+    fn is_full(&self, stream: u64) -> bool {
+        Port::is_full(self, stream)
+    }
+
+    fn finish(&mut self, stream: u64) {
+        self.owners.remove(&stream);
+        self.out.fin(stream);
+    }
+
+    fn reset(&mut self, stream: u64, code: u64) {
+        self.owners.remove(&stream);
+        self.out.reset(stream, code);
+    }
+
+    fn stop(&mut self, stream: u64, code: u64) {
+        self.out.stop(stream, code);
+    }
+
+    fn datagram(&mut self, bytes: &[u8]) {
+        self.out.datagram(bytes.to_vec(), self.priority);
+    }
+
+    fn close(&mut self, code: u64) {
+        self.out.close(code);
+    }
+}

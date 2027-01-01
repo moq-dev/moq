@@ -35,6 +35,10 @@ fn hear(seen: &mut Vec<u64>, world: &mut World, conn: u64) {
                 write(seen, if is_last { 3 } else { 4 }, stream, size as u64);
                 world.take(Op::Wrote { conn, stream, len: bytes.len() as u64 });
             }
+            Out::Prime { stream, bytes, size, is_last } => {
+                write(seen, if is_last { 11 } else { 12 }, stream, size as u64);
+                world.take(Op::Wrote { conn, stream, len: bytes.len() as u64 });
+            }
             Out::Fin { stream } => write(seen, 5, stream, conn),
             Out::Reset { stream, code } => write(seen, 6, stream, code),
             Out::Stop { stream, code } => write(seen, 7, stream, code),

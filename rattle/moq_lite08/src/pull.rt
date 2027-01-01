@@ -17,22 +17,13 @@ use moq_lite08_wire::{Mode, Prev};
 use rangemap::set::RangeSet;
 use track_bridge::{Dropped, Finish, Took};
 
-use crate::engine::Engine;
+use crate::engine::{Engine, Of};
 use crate::facts::Facts;
 use crate::intake::{Got, Intake, Whole};
 use crate::session::Fault;
 
 /// Maximum disjoint accounted ranges tracked on a single bounded subscription.
 const MAX_ACCOUNTED: usize = 16_384;
-
-/// Where an outgoing subscription's events are routed.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
-pub(crate) enum Target {
-    /// Direct subscription (`Session::subscribe`), feeding `TrackBridge` / `Timing` / direct subscriber.
-    Sub(u64),
-    /// Coalesced bounded pull or `Mode::Info` probe (`Session::pull`), feeding `Coalescer`.
-    Pull(u64),
-}
 
 /// What `SUBSCRIBE_OK.end` must match for the requested `End`.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
@@ -97,7 +88,7 @@ pub(crate) fn prev_floor(prev: Prev, key: u64) -> u64 {
 /// One outgoing `0x2 SUBSCRIBE` (live, bounded, `Mode::Info`, or coalesced upstream pull).
 #[derive(Drop)]
 pub(crate) struct Tracked {
-    pub(crate) target: Target,
+    pub(crate) of: Of,
     pub(crate) stream: u64,
     pub(crate) mode: Mode,
     pub(crate) expected_end: ExpectedEnd,
@@ -121,16 +112,16 @@ pub(crate) struct Tracked {
 #[derive(Drop)]
 pub(crate) struct Lane {
     pub(crate) id: u64,
-    pub(crate) target: Target,
+    pub(crate) of: Of,
     pub(crate) key: u64,
     pub(crate) prev: Prev,
     pub(crate) intake: Intake,
 }
 
 impl Tracked {
-    pub(crate) fn new(target: Target, stream: u64, mode: Mode, start: Start, end: End) -> Tracked {
+    pub(crate) fn new(of: Of, stream: u64, mode: Mode, start: Start, end: End) -> Tracked {
         Tracked {
-            target,
+            of,
             stream,
             mode,
             expected_end: ExpectedEnd::of(end),
@@ -215,9 +206,9 @@ impl Tracked {
                 self.facts = Some(facts.clone());
                 self.start_floor = start.unwrap_or(self.requested_floor);
                 self.resolved_end = end;
-                match self.target {
-                    Target::Sub(source) => engine.opened(source, facts, start, end, track_end, largest),
-                    Target::Pull(fetch) => {
+                match self.of {
+                    Of::Source(source) => engine.opened(source, facts, start, end, track_end, largest),
+                    Of::Pull(fetch) => {
                         engine.learned(fetch, facts, track_end, largest);
                         engine.answer(fetch, Answer::Resolved { start, end, largest });
                     }
@@ -231,7 +222,7 @@ impl Tracked {
                 }
                 let end = TrackEnd { last_key, end_ts };
                 self.ending = Some(end);
-                if let Target::Pull(fetch) = self.target {
+                if let Of::Pull(fetch) = self.of {
                     engine.learned_end(fetch, end);
                 }
                 Ok(None)
@@ -241,9 +232,9 @@ impl Tracked {
                     return Err(Fault::Stream(StreamError::MalformedTrack));
                 }
                 let permanent = reason.is_permanent();
-                match self.target {
-                    Target::Sub(source) => engine.drop_groups(source, Dropped { start, end, permanent }),
-                    Target::Pull(fetch) => engine.answer(fetch, Answer::Drop { from: start, to: end, permanent }),
+                match self.of {
+                    Of::Source(source) => engine.drop_groups(source, Dropped { start, end, permanent }),
+                    Of::Pull(fetch) => engine.answer(fetch, Answer::Drop { from: start, to: end, permanent }),
                 }
                 Ok(if permanent { Some((start, end)) } else { None })
             }
@@ -252,25 +243,25 @@ impl Tracked {
 
     /// Delivers final completion to the engine.
     pub(crate) fn finish<E: Engine>(self, engine: &mut E) {
-        match self.target {
-            Target::Sub(source) => engine.finish(source, self.ending),
-            Target::Pull(fetch) => engine.answer(fetch, Answer::End),
+        match self.of {
+            Of::Source(source) => engine.finish(source, self.ending),
+            Of::Pull(fetch) => engine.answer(fetch, Answer::End),
         }
     }
 
     /// Delivers stream failure/reset to the engine.
     pub(crate) fn fail<E: Engine>(self, error: StreamError, engine: &mut E) {
-        match self.target {
-            Target::Sub(source) => engine.failed(source, error),
-            Target::Pull(fetch) => engine.pull_failed(fetch, error),
+        match self.of {
+            Of::Source(source) => engine.failed(source, error),
+            Of::Pull(fetch) => engine.pull_failed(fetch, error),
         }
     }
 
     /// Delivers session close to the engine (without truncating open groups).
     pub(crate) fn closed<E: Engine>(self, engine: &mut E) {
-        match self.target {
-            Target::Sub(source) => engine.closed(source),
-            Target::Pull(fetch) => engine.pull_closed(fetch),
+        match self.of {
+            Of::Source(source) => engine.closed(source),
+            Of::Pull(fetch) => engine.pull_closed(fetch),
         }
     }
 }
@@ -293,8 +284,8 @@ impl Lane {
             Err(error) => return Err(Fault::Stream(error)),
         };
         match got {
-            Got::Frame(frame) => match self.target {
-                Target::Sub(source) => match frame.live(engine.slab()) {
+            Got::Frame(frame) => match self.of {
+                Of::Source(source) => match frame.live(engine.slab()) {
                     Some(frame) => {
                         if engine.frame(source, self.key, frame) == Took::Stop {
                             return Ok(LaneStep::Stop);
@@ -302,17 +293,17 @@ impl Lane {
                     }
                     None => return Err(Fault::Stream(StreamError::TooFarBehind)),
                 },
-                Target::Pull(fetch) => {
+                Of::Pull(fetch) => {
                     engine.answer(fetch, Answer::GroupFrame { key: self.key, frame: frame.held() });
                 }
             },
-            Got::Time(delta) => match self.target {
-                Target::Sub(source) => {
+            Got::Time(delta) => match self.of {
+                Of::Source(source) => {
                     if engine.time(source, self.key, delta) == Took::Stop {
                         return Ok(LaneStep::Stop);
                     }
                 }
-                Target::Pull(fetch) => {
+                Of::Pull(fetch) => {
                     let frame = Whole::time(self.key.saturating_add(delta)).held();
                     engine.answer(fetch, Answer::GroupFrame { key: self.key, frame });
                 }
@@ -322,9 +313,9 @@ impl Lane {
                     live_track::ring::End::Complete { end_ts } => end_ts,
                     live_track::ring::End::Incomplete(_) => None,
                 };
-                match self.target {
-                    Target::Sub(source) => engine.end(source, self.key, Finish::Whole { end_ts }),
-                    Target::Pull(fetch) => {
+                match self.of {
+                    Of::Source(source) => engine.end(source, self.key, Finish::Whole { end_ts }),
+                    Of::Pull(fetch) => {
                         let state = match end {
                             live_track::ring::End::Complete { end_ts } => State::Complete { end_ts },
                             live_track::ring::End::Incomplete(_) => State::Incomplete(Cut::Truncated),
@@ -347,11 +338,11 @@ impl Lane {
         if !is_tracked {
             return;
         }
-        match self.target {
-            Target::Sub(source) => {
+        match self.of {
+            Of::Source(source) => {
                 engine.end(source, self.key, if is_clean { Finish::Closed } else { Finish::Cut });
             }
-            Target::Pull(fetch) => {
+            Of::Pull(fetch) => {
                 if is_skip {
                     engine.answer(fetch, Answer::Drop { from: self.key, to: self.key.saturating_add(1), permanent: true });
                 } else {

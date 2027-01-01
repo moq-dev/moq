@@ -11,14 +11,28 @@ use track_bridge::{Dropped, Finish, Opening, Took};
 
 use crate::facts::Facts;
 
+/// What something that comes of a peer is for, by the engine's own number.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Of {
+    Source(u64),
+    Fetch(u64),
+}
+
+/// The table that says who has what. Only what a [`Link`](crate::Link) has to do itself needs it, and no stream with objects does.
+pub trait Table {
+    fn routes(&mut self) -> &mut RouteNode;
+}
+
 /// The rest of the node, which knows each subscription and fetch by a number of its own. A call says what the call of
 /// [`TrackBridge`](track_bridge::TrackBridge) with the same name does, or that of [`LiveDatagrams`](live_datagrams::LiveDatagrams),
 /// or hands on the next [`Answer`] to a fetch.
 pub trait Engine {
+    /// Where the bytes are of whichever track [is at hand](Engine::has).
     fn slab(&mut self) -> &mut StreamSlab;
 
-    /// The table that says who has what.
-    fn routes(&mut self) -> &mut RouteNode;
+    /// Whether the track of this is at hand, or it has none any more. Until it is, no other call is about it: what a stream has for it
+    /// stays with the transport, and what the peer says of it waits for a [`Want::Lend`](crate::Want::Lend).
+    fn has(&self, of: Of) -> bool;
 
     /// `facts` has what the [`Opening`] has no field for.
     fn opened(&mut self, source: u64, facts: &Facts, opening: Opening);

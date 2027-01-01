@@ -1,0 +1,90 @@
+//! What answers a peer's request for a track, in each family of sessions.
+
+use std::time::Duration;
+
+use kio::clock::Instant;
+use moq_lite08::Serve;
+use moq_lite08_wire::subscribe::Start;
+use moq_wire_lite::serve::Serving;
+use route_node::{Permit, RelayPath};
+use track_bridge::{Ask, Line};
+use track_reader::TrackReader;
+use track_reader::past::Past;
+
+use crate::note::Want;
+use crate::object::Object;
+
+/// What the rest of a track has to know of it is the same for all.
+pub(crate) enum Answering {
+    /// Moq-lite below 8, which asks by ranges.
+    Ranges { serving: Serving, permit: Permit },
+    Eight(Eighth),
+    /// Moq-transport.
+    Object(Object),
+}
+
+/// A request of moq-lite-08 or kixel-00.
+pub(crate) struct Eighth {
+    pub(crate) serve: Serve,
+    /// How long a live group is still wanted for once a later one came.
+    pub(crate) patience: Option<Duration>,
+    /// The relays that the peer was told last that this came through.
+    pub(crate) said: Option<RelayPath>,
+}
+
+impl Eighth {
+    /// Whether what it wants at first may be trimmed by how long it waits. What is past may not.
+    pub(crate) fn first_ask(want: &Want) -> Ask {
+        let is_live = !want.end.is_snapshot() && matches!(want.start, Start::Latest | Start::Position { .. });
+        Ask { priority: want.priority, max_delay: if is_live { want.max_delay.map(Duration::from_millis) } else { None } }
+    }
+}
+
+impl Answering {
+    /// What it wants of the live track. `None` for nothing, or nothing more.
+    pub(crate) fn ask(&self) -> Option<Ask> {
+        match self {
+            Answering::Ranges { serving, .. } => serving.ask(),
+            Answering::Eight(it) => {
+                if !it.serve.has_live() && it.serve.wants_live().is_none() {
+                    return None;
+                }
+                let max_delay = if it.serve.is_draining_history() { None } else { it.patience };
+                Some(Ask { priority: it.serve.priority(), max_delay })
+            }
+            Answering::Object(it) => it.ask(),
+        }
+    }
+
+    /// The reader of this number at the coalescer.
+    pub(crate) fn reader(&mut self, waiter: u64) -> Option<&mut TrackReader> {
+        match self {
+            Answering::Ranges { serving, .. } => serving.reader(waiter),
+            Answering::Eight(_) | Answering::Object(_) => None,
+        }
+    }
+
+    pub(crate) fn fetch(&mut self, waiter: u64) -> Option<&mut Past> {
+        match self {
+            Answering::Ranges { serving, .. } => serving.fetch(waiter),
+            // It has only one.
+            Answering::Eight(it) => it.serve.past(),
+            Answering::Object(it) => it.past(waiter),
+        }
+    }
+
+    /// When it has to look again though nothing happens before.
+    pub(crate) fn stale_at(&self, line: &Line) -> Option<Instant> {
+        match self {
+            Answering::Ranges { serving, .. } => serving.stale_at(line),
+            Answering::Eight(it) => it.serve.due(line),
+            // Whoever asks says nothing of how long it waits.
+            Answering::Object(_) => None,
+        }
+    }
+
+    /// Whether the peer had an answer that says more than that it has none.
+    pub(crate) fn is_answered(&self) -> bool {
+        if let Answering::Object(it) = self { it.is_answered() } else { false }
+    }
+}

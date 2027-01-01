@@ -1172,7 +1172,7 @@ impl Parts {
             }
             Op::Opened { source, live_key, max_age, has_ended } => {
                 let info = Info { compression: Compression::None, ext: None };
-                let opening = Opening { info, live_key, timescale: self.timescale, max_age: max_age.map(millis), has_ended };
+                let opening = Opening { info, live_key, largest: None, timescale: self.timescale, max_age: max_age.map(millis), has_ended };
                 self.bridge.opened(source, opening, &mut self.routes, self.monitor.as_mut(), &mut desk);
                 Reply::Done
             }

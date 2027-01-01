@@ -13,6 +13,7 @@ name = "ietf_cases"
 doctest = false
 
 [dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 klaw = "0.8"
 
 # It searches many histories, each a replay.

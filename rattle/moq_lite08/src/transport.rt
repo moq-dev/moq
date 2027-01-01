@@ -36,7 +36,8 @@ pub enum Ending {
 /// Each call takes effect, or is lost with the whole connection. It has to hold what it can't send yet, so whoever has much to
 /// say asks before that whether it [is full](Transport::is_full).
 ///
-/// The session numbers the streams. Those that it opens are even, and those of its peer are odd.
+/// The session numbers the streams that it opens: 0, 4, 8 and so on if they go both ways, and 2, 6, 10 and so on if they go to the
+/// peer alone. Those of its peer have to be odd.
 pub trait Transport {
     fn open(&mut self, stream: u64, what: Open);
 
@@ -146,7 +147,8 @@ fn live_reserve(data_budget: usize) -> usize {
 /// while reserving headroom for control streams (`Setup`, `Announce`, `Goaway`) and live Group Streams.
 #[derive(Drop)]
 pub struct Streams {
-    next: u64,
+    next_bidi: u64,
+    next_uni: u64,
     /// Peer's concurrent unidirectional stream credit limit, or `None` when unbounded.
     uni_limit: Option<usize>,
     need_setup: bool,
@@ -163,7 +165,8 @@ pub struct Streams {
 impl Streams {
     pub(crate) fn new(has_own_control: bool, uni_limit: Option<usize>) -> Streams {
         Streams {
-            next: 0,
+            next_bidi: 0,
+            next_uni: 2,
             uni_limit,
             need_setup: has_own_control,
             need_announce: has_own_control,
@@ -191,6 +194,22 @@ impl Streams {
     /// Number of currently open/unacked outgoing unidirectional control streams.
     pub fn open_control_count(&self) -> usize {
         self.controls.len()
+    }
+
+    /// The Subscribe ID of the request that a data stream of this side is for, until it is released.
+    pub fn owner_of(&self, stream: u64) -> Option<u64> {
+        Some(self.data.get(&stream)?.owner)
+    }
+
+    /// The Subscribe IDs of the requests that wait for credit. Each may get some once a stream is released or the limit changes.
+    pub fn waiting(&self) -> Vec<u64> {
+        let mut owners = Vec::new();
+        for (owner, _) in self.waiting.keys() {
+            if owners.last() != Some(owner) {
+                owners.push(*owner);
+            }
+        }
+        owners
     }
 
     fn control_headroom(&self) -> usize {
@@ -246,9 +265,10 @@ impl Streams {
     }
 
     pub(crate) fn open<T: Transport>(&mut self, what: Open, out: &mut T) -> Half {
-        let stream = self.next;
+        let next = if what == Open::Request { &mut self.next_bidi } else { &mut self.next_uni };
+        let stream = *next;
         // More than any connection has.
-        self.next = stream.wrapping_add(2);
+        *next = stream.wrapping_add(4);
         out.open(stream, what);
         Half::new(stream)
     }

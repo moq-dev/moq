@@ -8,19 +8,20 @@ use std::slot::{self as room, Slot};
 use std::time::Duration;
 
 use kio::clock::Instant;
+use kixel_net::NodeId;
 use kixel_route::NodeName;
 use live_datagrams::{Datagram, LiveDatagrams, MAX_DATAGRAM_BYTES, Next, Reader};
-use live_track::track::Compression;
 use moq_wire_lite::gate::{Pass, TrackReply};
 use moq_wire_lite::session::{DatagramsInfo, Listed, Refusal, TrackInfo, TrackKind, Wanted};
-use route_node::{Answer, PeerId, Permit, Ticket};
+use route_node::{Answer, PeerId, Permit, RelayPath, Ticket};
 use slab_store::store::StreamSlab;
 use waiters::{Owed, Seat};
 
+use crate::about::About;
 use crate::errand::Casting;
 use crate::origin::{Kind, Names, Origin, Part, Whom, refusal};
 use crate::request::Request;
-use crate::session::{Aside, Session, Use};
+use crate::session::{Arrived, Aside, Session, Use};
 use crate::track::{Served, Wake, Wrote, settle};
 
 /// The most datagrams that it keeps for those who read slowly.
@@ -67,6 +68,10 @@ struct Viewer {
     /// A subscription to the other track of this name, which has these beside it, and which that one answers.
     is_beside: bool,
     is_described: bool,
+    /// It wants none for now.
+    is_still: bool,
+    /// The relays that it was told last that these came through.
+    said: Option<RelayPath>,
 }
 
 enum Who {
@@ -118,7 +123,12 @@ struct Parts {
     names: Names,
     slab: StreamSlab,
     live: LiveDatagrams,
+    me: NodeId,
     info: Option<DatagramsInfo>,
+    /// What else its publisher said of it, which nobody here reads.
+    ext: Option<Vec<u8>>,
+    /// The relays that the subscription of this number brings it through.
+    path: Option<((u64, u64), RelayPath)>,
     is_over: bool,
     /// Whether its broadcast lists it.
     is_listed: bool,
@@ -153,14 +163,7 @@ pub struct Cast {
 
 /// What a legacy version is told of it, which knows one kind of track only.
 fn track_info(info: DatagramsInfo) -> TrackInfo {
-    TrackInfo {
-        priority: info.priority,
-        max_age: None,
-        timescale: info.timescale,
-        refresh_ratio: None,
-        refresh_interval: None,
-        compression: Compression::None,
-    }
+    About::datagrams(info, None).info
 }
 
 fn vacate(place: Option<Place>, origin: &mut Origin) {
@@ -186,7 +189,10 @@ impl Parts {
             names,
             slab,
             live,
+            me: origin.me.relay,
             info: None,
+            ext: None,
+            path: None,
             is_over: false,
             is_listed: false,
             lost: None,
@@ -211,7 +217,10 @@ impl Parts {
             names,
             mut slab,
             mut live,
+            me: _,
             info: _,
+            ext: _,
+            path: _,
             is_over,
             is_listed,
             lost: _,
@@ -515,11 +524,12 @@ impl Parts {
 
     // ---- What comes
 
-    fn described(&mut self, info: DatagramsInfo) {
+    fn described(&mut self, info: DatagramsInfo, ext: Option<Vec<u8>>) {
         if self.info.is_some() {
             return;
         }
         self.info = Some(info);
+        self.ext = ext;
         self.answer();
         self.wake_all();
     }
@@ -532,15 +542,23 @@ impl Parts {
     }
 
     /// Whether it was kept.
-    fn put(&mut self, ts: u64, payload: &[u8], now: Instant) -> Wrote {
-        if payload.len() > MAX_DATAGRAM_BYTES as usize {
+    fn put(&mut self, ts: u64, payload: &[u8], ext: Option<&[u8]>, now: Instant) -> Wrote {
+        if payload.len().saturating_add(ext.map_or(0, |ext| ext.len())) > MAX_DATAGRAM_BYTES as usize {
             return Wrote::Cut;
         }
         let piece = if payload.is_empty() { None } else { self.slab.append_whole(payload) };
         if piece.is_none() && !payload.is_empty() {
             return Wrote::Cut;
         }
-        match self.live.publish(Datagram { ts, payload: piece, ext: None }, now, &mut self.slab, &mut self.woken) {
+        let mut kept = Datagram { ts, payload: piece, ext: None };
+        if let Some(ext) = ext {
+            kept.ext = self.slab.append_whole(ext);
+            if kept.ext.is_none() {
+                kept.release(&mut self.slab);
+                return Wrote::Cut;
+            }
+        }
+        match self.live.publish(kept, now, &mut self.slab, &mut self.woken) {
             Ok(_) => Wrote::Kept,
             Err(_) => Wrote::Unwanted,
         }
@@ -562,7 +580,16 @@ impl Parts {
         Ok((peer, origin.permit(peer, Whom::Cast(number), &self.names)?))
     }
 
-    fn view(&mut self, number: u32, session: &mut Session, request: u64, priority: i8, is_beside: bool, origin: &mut Origin) {
+    fn view(
+        &mut self,
+        number: u32,
+        session: &mut Session,
+        request: u64,
+        priority: i8,
+        max_delay: Option<Duration>,
+        is_beside: bool,
+        origin: &mut Origin,
+    ) {
         if is_beside && !session.requests.contains_key(&request) {
             // It was over before this heard of it, and nothing else says so.
             return;
@@ -584,8 +611,8 @@ impl Parts {
                 break;
             }
         }
-        let reader = held.unwrap_or(self.live.reader(None));
-        let viewer = Viewer { conn, request, peer, permit, is_beside, is_described: false };
+        let reader = held.unwrap_or(self.live.reader(max_delay));
+        let viewer = Viewer { conn, request, peer, permit, is_beside, is_described: false, is_still: false, said: None };
         let at = self.add(Who::Peer(viewer), priority, reader, origin);
         session.views.insert(request, (number, Some(at)));
     }
@@ -593,16 +620,20 @@ impl Parts {
     fn hear(&mut self, number: u32, session: &mut Session, aside: Aside, origin: &mut Origin, now: Instant) {
         let conn = session.conn;
         match aside {
-            Aside::View { request, priority, is_beside } => self.view(number, session, request, priority, is_beside, origin),
+            Aside::View { request, priority, max_delay, is_beside } => {
+                self.view(number, session, request, priority, max_delay, is_beside, origin);
+            }
             Aside::Alone { request, priority } => match session.views.get(&request).copied() {
                 Some((_, Some(at))) => {
                     if let Some(viewer) = self.peer(at) {
                         viewer.is_beside = false;
+                        // Moq-transport has yet to say what the track is, as those beside its groups never do.
+                        viewer.is_described &= session.wire.ietf().is_none();
                     }
                     self.is_due = true;
                     self.polled.push(at);
                 }
-                _ => self.view(number, session, request, priority, false, origin),
+                _ => self.view(number, session, request, priority, None, false, origin),
             },
             Aside::Ask { stream } => match self.admit(number, session, origin) {
                 Ok((peer, permit)) => {
@@ -627,10 +658,31 @@ impl Parts {
                     self.is_due = true;
                 }
             }
+            Aside::Tune { request, priority, max_delay, is_still } => {
+                let Some((_, Some(at))) = session.views.get(&request).copied() else { return };
+                let reader = self.live.reader(max_delay);
+                let Some(place) = self.place(at) else { return };
+                place.priority = priority.unwrap_or(place.priority);
+                place.reader.max_delay = max_delay;
+                if let (Who::Peer(viewer), Some(is_still)) = (&mut place.who, is_still) {
+                    if std::mem::replace(&mut viewer.is_still, is_still) && !is_still {
+                        // What came in the meantime was never meant for it.
+                        place.reader = reader;
+                    }
+                }
+                self.is_due = true;
+                self.polled.push(at);
+            }
             Aside::Gone { request } => self.gone(session, request, origin),
-            Aside::Info { sub, info } => {
+            Aside::Info { sub, info, ext } => {
                 if self.is_source(conn, sub) {
-                    self.described(info);
+                    self.described(info, ext);
+                }
+            }
+            Aside::Path { sub, path } => {
+                if self.is_source(conn, sub) {
+                    self.path = Some(((conn, sub), path));
+                    self.wake_all();
                 }
             }
             Aside::Ended { sub } => {
@@ -672,6 +724,7 @@ impl Parts {
     fn gone(&mut self, session: &mut Session, request: u64, origin: &mut Origin) {
         let Some((_, at)) = session.views.remove(&request) else { return };
         self.is_due = true;
+        session.wire.uncast(request);
         if let Some(at) = at {
             self.remove(at, origin);
             return;
@@ -703,7 +756,7 @@ impl Parts {
                     return;
                 }
                 let wanted = Wanted { node, ..self.wanted.clone() };
-                match session.wire.datagrams(&wanted, priority) {
+                match session.listen(&wanted, priority, &origin.routes) {
                     Some(sub) => {
                         session.uses.insert(sub, Use { number, fetch: None, probe: None, is_cast: true });
                         self.source = Source::Peer { conn, sub: Some(sub), priority };
@@ -717,7 +770,7 @@ impl Parts {
             Casting::Prioritize { sub, priority } => session.wire.prioritize(sub, priority),
             Casting::Unsubscribe { sub } => {
                 session.uses.remove(&sub);
-                session.wire.unsubscribe(sub);
+                session.drop_sub(sub);
             }
             Casting::Describe => {
                 let Some(info) = self.info else { return };
@@ -733,7 +786,7 @@ impl Parts {
                     let Asking { conn: _, peer: _, reply, reader } = self.asking.remove(at);
                     let (stream, permit) = reply.into_parts();
                     session.views.remove(&stream);
-                    if session.wire.describe(stream, &track_info(info), &origin.routes, &permit) {
+                    if session.wire.describe(stream, &track_info(info), &self.ext, &origin.routes, &permit) {
                         self.hold(number, session, stream, reader);
                     }
                     origin.dismiss(permit);
@@ -779,6 +832,7 @@ impl Parts {
     /// Takes a step for a peer.
     fn serve(&mut self, number: u32, at: usize, session: &mut Session, origin: &Origin, now: Instant) -> Served {
         let info = self.info;
+        let path = if session.wire.says_paths() { self.path_of() } else { None };
         let Some(Some(place)) = self.places.get_mut(at) else { return Served::Gone };
         let Who::Peer(viewer) = &mut place.who else { return Served::Gone };
         if viewer.conn != session.conn {
@@ -791,6 +845,13 @@ impl Parts {
             place.over = Some(Over::Refused(Refusal::Unauthorized));
             return Served::Over;
         };
+        // It starts here until its sender says where, as for a track with groups.
+        if let Some(path) = path.filter(|path| viewer.said.as_ref() != Some(path)) {
+            if let Some(eight) = session.wire.eight() {
+                eight.cross(viewer.request, &path);
+            }
+            viewer.said = Some(path);
+        }
         let Some(info) = info else {
             if self.is_over {
                 place.over = Some(Over::Finished);
@@ -799,8 +860,17 @@ impl Parts {
             return if self.park(at) { Served::Pending } else { Served::Again };
         };
         if !std::mem::replace(&mut viewer.is_described, true) {
-            session.wire.describe_datagrams(viewer.request, &info, pass);
+            if !session.wire.describe_datagrams(viewer.request, &info, &self.ext, pass) {
+                place.over = Some(Over::Refused(Refusal::NotSupported));
+                return Served::Over;
+            }
             return Served::Again;
+        }
+        if viewer.is_still {
+            return Served::Pending;
+        }
+        if session.wire.ietf().is_some_and(|ietf| !ietf.may_carry(viewer.request)) {
+            return Served::Pending;
         }
         if !session.wire.may_datagram() {
             // It loses the oldest in the meantime.
@@ -809,11 +879,7 @@ impl Parts {
         }
         match self.live.poll(&mut place.reader, now) {
             Next::Got { seq: _, datagram } => {
-                let payload: &[u8] = match &datagram.payload {
-                    Some(piece) => self.slab.get(piece).unwrap_or(&[]),
-                    None => &[],
-                };
-                session.wire.datagram(viewer.request, datagram.ts, payload, pass);
+                session.wire.datagram(viewer.request, place.priority, datagram, &self.slab, pass);
                 Served::Again
             }
             Next::Lost(_) => Served::Again,
@@ -839,7 +905,18 @@ impl Parts {
             }
         }
         self.remove(at, origin);
+        session.wire.uncast(request);
         session.views.remove(&request);
+    }
+
+    /// The relays that it comes through now. It is from here if none said so.
+    fn path_of(&self) -> Option<RelayPath> {
+        if let (Source::Peer { conn, sub: Some(sub), priority: _ }, Some((of, path))) = (self.source, &self.path) {
+            if *of == (conn, sub) {
+                return Some(path.clone());
+            }
+        }
+        Some(RelayPath::here(self.me))
     }
 
     fn poll(&mut self, at: usize, now: Instant, out: &mut Vec<u8>) -> Caught {
@@ -883,14 +960,14 @@ impl Parts {
         self.unsource();
         self.source = Source::Here;
         self.is_due = true;
-        self.described(info);
+        self.described(info, None);
         true
     }
 }
 
 impl Viewer {
     fn end(self, origin: &mut Origin) {
-        let Viewer { conn: _, request: _, peer: _, permit, is_beside: _, is_described: _ } = self;
+        let Viewer { conn: _, request: _, peer: _, permit, is_beside: _, is_described: _, is_still: _, said: _ } = self;
         origin.dismiss(permit);
     }
 }
@@ -1025,7 +1102,7 @@ impl Cast {
             return;
         }
         if let Some(info) = info {
-            parts.described(info);
+            parts.described(info, None);
         }
         if has_ended {
             parts.finish();
@@ -1134,7 +1211,7 @@ impl Cast {
         if parts.source != Source::Here {
             return Wrote::Unwanted;
         }
-        parts.put(ts, bytes, Instant::from_nanos(now))
+        parts.put(ts, bytes, None, Instant::from_nanos(now))
     }
 
     /// The publisher here has sent all.
@@ -1208,14 +1285,15 @@ impl Cast {
     }
 
     /// A datagram came on a subscription of its own, or of the other track of its name.
-    pub(crate) fn came(&mut self, is_own: bool, ts: u64, payload: &[u8], now: Instant) {
+    pub(crate) fn came(&mut self, it: Arrived, now: Instant) {
+        let Arrived { number: _, is_own, ts, payload, ext } = it;
         let Some(parts) = self.parts() else { return };
         match parts.source {
             Source::Peer { .. } if is_own => {}
             Source::Track if !is_own => {}
             _ => return,
         }
-        parts.put(ts, payload, now);
+        parts.put(ts, &payload, ext.as_deref(), now);
     }
 
     pub(crate) fn leave(&mut self, session: &mut Session, origin: &mut Origin) {

@@ -40,6 +40,10 @@ impl<V> Table<V> {
         None
     }
 
+    pub(crate) fn get(&self, key: u64) -> Option<&V> {
+        self.values.get(*self.at.get(&key)?)?.as_ref()
+    }
+
     pub(crate) fn get_mut(&mut self, key: u64) -> Option<&mut V> {
         let at = *self.at.get(&key)?;
         self.values.get_mut(at)?.as_mut()

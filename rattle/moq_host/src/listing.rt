@@ -1,0 +1,124 @@
+//! What answers a peer that wants to know the tracks of a broadcast, in each family of sessions that can ask for that.
+
+use moq_lite08_wire::tracks as eight;
+use moq_wire_lite::session::{DatagramsInfo, Listed, Refusal, TrackKind, TracksAnswer};
+use moq_wire_lite07::tracks as seven;
+use route_node::RouteNode;
+
+use crate::about::About;
+use crate::eight::error_of;
+use crate::port::Port;
+use crate::wire::Wire;
+
+/// It holds a permit, which goes back with it.
+pub(crate) enum Listing {
+    Seven(seven::Listing),
+    Eight { stream: u64, listing: moq_lite08::Listing },
+}
+
+fn kind_of(kind: TrackKind) -> eight::Kind {
+    match kind {
+        TrackKind::Groups => eight::Kind::Groups,
+        TrackKind::Datagrams => eight::Kind::Datagrams,
+    }
+}
+
+/// What a peer of moq-lite-08 or kixel-00 said, and the `ext` of its track, which nobody here reads.
+pub(crate) fn heard(change: eight::TracksAnswer<'_>) -> (TracksAnswer, Option<Vec<u8>>) {
+    let kind_of = |kind: eight::Kind| match kind {
+        eight::Kind::Groups => TrackKind::Groups,
+        eight::Kind::Datagrams => TrackKind::Datagrams,
+    };
+    let change = match change {
+        eight::TracksAnswer::Add { name, info: eight::Listed::Groups(info) } => {
+            let about = About::of(moq_lite08::Facts::of(&info));
+            return (TracksAnswer::Add { name: String::from(name), info: Listed::Groups(about.info) }, about.facts.ext);
+        }
+        eight::TracksAnswer::Add { name, info: eight::Listed::Datagrams(info) } => {
+            let (info, ext) = About::of_datagrams(&info);
+            return (TracksAnswer::Add { name: String::from(name), info: Listed::Datagrams(info) }, ext);
+        }
+        eight::TracksAnswer::Remove { kind, name } => TracksAnswer::Remove { kind: kind_of(kind), name: String::from(name) },
+        eight::TracksAnswer::Finish { kind, name } => TracksAnswer::Finish { kind: kind_of(kind), name: String::from(name) },
+        eight::TracksAnswer::Synced => TracksAnswer::Synced,
+        eight::TracksAnswer::Incomplete => TracksAnswer::Incomplete,
+    };
+    (change, None)
+}
+
+impl Listing {
+    pub(crate) fn stream(&self) -> u64 {
+        match self {
+            Listing::Seven(listing) => listing.stream(),
+            Listing::Eight { stream, listing: _ } => *stream,
+        }
+    }
+
+    pub(crate) fn is_active(&self, routes: &RouteNode) -> bool {
+        match self {
+            Listing::Seven(listing) => listing.is_active(routes),
+            Listing::Eight { stream: _, listing } => listing.is_active(routes),
+        }
+    }
+
+    /// Whether the peer takes more of it.
+    pub(crate) fn may_tell(&self, wire: &Wire) -> bool {
+        match (self, wire) {
+            (Listing::Seven(listing), Wire::Seven(peer)) => listing.may_tell(peer),
+            (Listing::Eight { stream, listing: _ }, Wire::Eight(peer)) => !peer.port.is_full(*stream),
+            _ => false,
+        }
+    }
+
+    /// False if the peer isn't told, and then the list is over.
+    pub(crate) fn tell(&mut self, change: &TracksAnswer, ext: &Option<Vec<u8>>, routes: &RouteNode, wire: &mut Wire) -> bool {
+        match (self, wire) {
+            (Listing::Seven(listing), Wire::Seven(peer)) => listing.tell(routes, change, peer),
+            (Listing::Eight { stream: _, listing }, Wire::Eight(peer)) => {
+                let about = match change {
+                    TracksAnswer::Add { name: _, info: Listed::Groups(info) } => About::new(*info, ext.clone()),
+                    TracksAnswer::Add { name: _, info: Listed::Datagrams(info) } => About::datagrams(*info, ext.clone()),
+                    _ => About::datagrams(DatagramsInfo { priority: 0, timescale: 0 }, None),
+                };
+                let info = about.facts.info();
+                let change = match change {
+                    TracksAnswer::Add { name, info: Listed::Groups(_) } => {
+                        eight::TracksAnswer::Add { name: name.as_str(), info: eight::Listed::Groups(info) }
+                    }
+                    TracksAnswer::Add { name, info: Listed::Datagrams(_) } => {
+                        eight::TracksAnswer::Add { name: name.as_str(), info: eight::Listed::Datagrams(about.casting()) }
+                    }
+                    TracksAnswer::Remove { kind, name } => eight::TracksAnswer::Remove { kind: kind_of(*kind), name: name.as_str() },
+                    TracksAnswer::Finish { kind, name } => eight::TracksAnswer::Finish { kind: kind_of(*kind), name: name.as_str() },
+                    TracksAnswer::Synced => eight::TracksAnswer::Synced,
+                    TracksAnswer::Incomplete => eight::TracksAnswer::Incomplete,
+                };
+                listing.tell(routes, &change, &mut peer.port)
+            }
+            _ => false,
+        }
+    }
+
+    /// No more comes, since the broadcast is over, or for this reason. `wire` is of its session, if that is there.
+    pub(crate) fn close(self, why: Option<Refusal>, routes: &mut RouteNode, wire: Option<&mut Wire>) {
+        match (self, wire) {
+            (Listing::Seven(listing), Some(Wire::Seven(peer))) => listing.close(why, routes, peer),
+            (Listing::Seven(listing), _) => listing.drop_gone(routes),
+            (Listing::Eight { stream: _, listing }, wire) => {
+                let error = why.map(|why| error_of(why));
+                match wire {
+                    Some(Wire::Eight(peer)) => listing.close(error.as_ref(), routes, &mut peer.port),
+                    _ => listing.close(error.as_ref(), routes, &mut Port::new()),
+                }
+            }
+        }
+    }
+
+    /// The peer wants no more of it. Moq-lite-07 has ended the stream by itself.
+    pub(crate) fn gone(self, routes: &mut RouteNode, wire: &mut Wire) {
+        match self {
+            Listing::Seven(listing) => listing.drop_gone(routes),
+            Listing::Eight { stream, listing } => Listing::Eight { stream, listing }.close(Some(Refusal::Cancelled), routes, Some(wire)),
+        }
+    }
+}

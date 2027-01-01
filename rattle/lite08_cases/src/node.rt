@@ -12,7 +12,7 @@ use kixel_moq::Mesh;
 use kixel_net::{NodeId, Path, Prefixes};
 use kixel_route::{Attr, Change, Claim, Msg, NodeName, Port, Role};
 use live_track::timing::{Limits, Timing};
-use moq_coding::SessionError;
+use moq_coding::{SessionError, StreamError};
 use moq_lite08::{Dialect, Engine};
 use moq_lite08_wire::setup::Setup;
 use moq_lite08_wire::subscribe::{End, Start as WireStart};
@@ -175,6 +175,9 @@ impl Parts {
         shard.open(1, None);
         let hub = Hub {
             slab: StreamSlab::new(1024, 1 << 16),
+            is_lent: true,
+            strays: 0,
+            spare: StreamSlab::new(1024, 1 << 16),
             shard,
             bridge: TrackBridge::new(name.id(), track.id()),
             routes,
@@ -277,9 +280,9 @@ impl Parts {
         self.speak(at);
         let link = self.links.remove(at);
         let Link { number: _, mut session, mut wire, peer, scope, mesh: _, is_routed: _ } = link;
-        on!(&mut session, it => self.hub.leave(None, number, Some(&mut it.streams), &mut wire));
+        on!(&mut session, it => self.hub.leave(None, number, &StreamError::Cancel, Some(&mut it.streams), &mut wire));
         session.end(&mut self.hub, &mut wire);
-        self.hub.leave(None, number, None, &mut wire);
+        self.hub.leave(None, number, &StreamError::Cancel, None, &mut wire);
         self.hub.routes.disconnect(peer);
         self.hub.routes.revoke_scope(scope);
         let mut paths = Vec::new();
@@ -477,7 +480,7 @@ impl Parts {
                     server.serve.stopped(stream, &mut self.hub.times.coalescer, &mut self.hub.slab, streams, &mut link.wire);
                 }
             }
-            self.hub.leave(Some(stream), number, Some(streams), &mut link.wire);
+            self.hub.leave(Some(stream), number, &StreamError::Cancel, Some(streams), &mut link.wire);
         }
         is_busy
     }

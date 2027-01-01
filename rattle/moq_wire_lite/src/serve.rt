@@ -116,7 +116,8 @@ struct Flow {
     at: u64,
     /// What is left to write of the frame before that.
     left: VecDeque<SliceRef>,
-    last_ts: u64,
+    /// The time of the frame before `at`, unless it came from elsewhere and isn't here.
+    last_ts: Option<u64>,
     stream: Option<u64>,
     /// The range that may yet say that this goes on live, where what is held was cut.
     more: Option<u64>,
@@ -163,6 +164,23 @@ fn held_len(frame: &Frame) -> u64 {
 }
 
 impl Flow {
+    /// The group is over and all of it came. If its publisher didn't say how long it is, it spans no more than it surely does,
+    /// which takes the time of its last frame. Where nobody here knows that, `says_end` has its stream end without a word of it: an
+    /// end before one of the frames that the peer has would cost it the group.
+    fn whole(&self, end_ts: Option<u64>, track: Option<&LiveTrack>, says_end: bool) -> Flowed {
+        let last = match (self.last_ts, self.at.checked_sub(1)) {
+            (Some(last), _) => Some(last),
+            (None, None) => Some(self.key),
+            (None, Some(before)) => track.and_then(|track| time_of(track, self.key, before)),
+        };
+        match (end_ts, last) {
+            (Some(end_ts), last) => Flowed::Whole { end_ts: end_ts.max(last.unwrap_or(self.key)) },
+            (None, Some(last)) => Flowed::Whole { end_ts: last.saturating_add(1) },
+            (None, None) if says_end => Flowed::Closed,
+            (None, None) => Flowed::Whole { end_ts: self.key.saturating_add(1) },
+        }
+    }
+
     fn release(self, coalescer: &mut Coalescer, slab: &mut StreamSlab) {
         let Flow { key, first: _, priority: _, from, at: _, left, last_ts: _, stream: _, more: _, is_continued: _, after: _ } = self;
         from.release(coalescer, key, slab);
@@ -216,7 +234,7 @@ impl Flow {
                         return Flowed::Closed;
                     }
                     sink.frame(stream, frame.ts, held_len(frame), frame.inflated_size);
-                    self.last_ts = frame.ts;
+                    self.last_ts = Some(frame.ts);
                     self.at = self.at.saturating_add(1);
                     if is_meta {
                         return Flowed::Again;
@@ -231,10 +249,10 @@ impl Flow {
                     return if is_shared { Flowed::Again } else { Flowed::Lost(Reset::Cut) };
                 }
                 if let Some(last) = group.frames().last() {
-                    self.last_ts = self.last_ts.max(last.ts);
+                    self.last_ts = Some(last.ts);
                 }
                 match group.state() {
-                    State::Complete { end_ts } => Flowed::Whole { end_ts: end_after(self.last_ts, end_ts) },
+                    State::Complete { end_ts } => self.whole(end_ts, track, sink.has_group_end()),
                     State::Incomplete(Cut::Declared) => {
                         if is_through || sink.has_group_end() { Flowed::Closed } else { Flowed::Lost(Reset::Cut) }
                     }
@@ -264,10 +282,11 @@ impl Flow {
                 match coalescer.next_pull_frame(*waiter, self.key, desk.slab) {
                     PullStep::Frame { index, frame } => {
                         if index < self.at {
+                            self.last_ts = Some(frame.ts);
                             return Flowed::Again;
                         }
                         sink.frame(stream, frame.ts, held_len(frame), frame.inflated_size);
-                        self.last_ts = frame.ts;
+                        self.last_ts = Some(frame.ts);
                         self.at = index.saturating_add(1);
                         if is_meta {
                             return Flowed::Again;
@@ -283,7 +302,7 @@ impl Flow {
                     }
                     PullStep::Pending => Flowed::Blocked,
                     PullStep::End(State::Complete { end_ts }) => {
-                        Flowed::Whole { end_ts: end_after(self.last_ts, end_ts) }
+                        self.whole(end_ts, track, sink.has_group_end())
                     }
                     PullStep::End(State::Incomplete(Cut::Declared)) => {
                         if sink.has_group_end() { Flowed::Closed } else { Flowed::Lost(Reset::Cut) }
@@ -306,7 +325,7 @@ impl Flow {
                     // Whatever comes next is past what is wanted, unless that is the end.
                     return match track.end_of(self.key) {
                         Some(ring::End::Complete { end_ts }) if track.frames(self.key).is_some_and(|(_, next)| next <= self.at) => {
-                            Flowed::Whole { end_ts: end_after(self.last_ts, end_ts) }
+                            self.whole(end_ts, Some(track), sink.has_group_end())
                         }
                         _ => Flowed::Closed,
                     };
@@ -314,7 +333,7 @@ impl Flow {
                 match track.next_frame(cursor, desk.now, max_delay) {
                     track::Step::Frame { index, frame } => {
                         sink.frame(stream, frame.ts, frame.payload.len() as u64, frame.inflated_size);
-                        self.last_ts = frame.ts;
+                        self.last_ts = Some(frame.ts);
                         self.at = index.saturating_add(1);
                         if is_meta {
                             return Flowed::Again;
@@ -327,7 +346,7 @@ impl Flow {
                         }
                         Flowed::Again
                     }
-                    track::Step::End(ring::End::Complete { end_ts }) => Flowed::Whole { end_ts: end_after(self.last_ts, end_ts) },
+                    track::Step::End(ring::End::Complete { end_ts }) => self.whole(end_ts, Some(track), sink.has_group_end()),
                     track::Step::End(ring::End::Incomplete(Cause::Closed)) => Flowed::Closed,
                     track::Step::End(ring::End::Incomplete(Cause::Declared)) => {
                         if sink.has_group_end() { Flowed::Closed } else { Flowed::Lost(Reset::Cut) }
@@ -343,12 +362,27 @@ impl Flow {
     }
 }
 
-/// When a group is over whose newest frame is at `last`. If its publisher didn't say, it spans no more than it surely does.
-fn end_after(last: u64, end_ts: Option<u64>) -> u64 {
-    match end_ts {
-        Some(end_ts) => end_ts.max(last),
-        None => last.saturating_add(1),
+/// The time of a frame that is in the track.
+fn time_of(track: &LiveTrack, key: u64, frame: u64) -> Option<u64> {
+    match track.next_frame(&mut Cursor::new(key, frame), Instant::from_nanos(0), None) {
+        track::Step::Frame { frame, .. } => Some(frame.ts),
+        _ => None,
     }
+}
+
+/// Up to where a group of the track reaches, if it has all of it. One whose publisher didn't say spans what [`Flow::whole`] would
+/// say of it.
+pub(crate) fn span_of(track: &LiveTrack, key: u64) -> Option<u64> {
+    let Some(ring::End::Complete { end_ts }) = track.end_of(key) else { return None };
+    if end_ts.is_some() {
+        return end_ts;
+    }
+    let (_, next) = track.frames(key)?;
+    let last = match next.checked_sub(1) {
+        Some(last) => time_of(track, key, last)?,
+        None => key,
+    };
+    Some(last.saturating_add(1))
 }
 
 /// What a range has next.
@@ -669,6 +703,13 @@ impl Part {
                 // It doesn't know where it ends yet. An open group says so once it is read live, and then the past is asked again.
                 let is_open = !self.has_joined && line.is_some_and(|line| line.open_intact(start, self.high).len() > 0);
                 if !is_open {
+                    if end == u64::MAX {
+                        // Nobody even says where the track ends, so asking again would come to the same, again and again.
+                        rescue_flows(flows, self.waiter, flow_waiter, coalescer);
+                        if let Some(past) = self.past.take() {
+                            past.close(coalescer, desk);
+                        }
+                    }
                     return Got::Dropped { start, end };
                 }
                 rescue_flows(flows, self.waiter, flow_waiter, coalescer);
@@ -1140,6 +1181,7 @@ impl Serving {
                 }
             }
         }
+        let mut is_failed = false;
         'parts: for at in 0..MAX_RANGES {
             if self.flows.len() >= MAX_FLOWS {
                 break;
@@ -1148,14 +1190,20 @@ impl Serving {
             let (got, is_past) = part.step(line, coalescer, desk, &mut self.flows, self.flow_waiter);
             match got {
                 Got::Idle => {}
-                Got::Failed => return Did::Failed,
+                Got::Failed => {
+                    if self.flows.is_empty() {
+                        return Did::Failed;
+                    }
+                    // One of its groups is nowhere to be had, but those on their way are.
+                    is_failed = true;
+                }
                 got => {
                     is_busy = true;
                     self.take(at, got, is_past, line, coalescer, desk, sink);
                 }
             }
         }
-        if self.settle(line, sink) {
+        if !is_failed && self.settle(line, sink) {
             is_busy = true;
         }
         if is_busy {
@@ -1218,8 +1266,12 @@ impl Serving {
             match how {
                 Flowed::Whole { end_ts } => {
                     sink.finish(stream, Some(end_ts));
-                    self.told.mark(key, end_ts);
-                    end = end.max(end_ts);
+                    // Before moq-lite-07 nobody hears how long a group is, so the keys that it spans are to be named like any others
+                    // that aren't there.
+                    if sink.has_group_end() {
+                        self.told.mark(key, end_ts);
+                        end = end.max(end_ts);
+                    }
                 }
                 Flowed::Lost(why) => {
                     sink.reset(stream, why);
@@ -1398,7 +1450,7 @@ impl Serving {
             from,
             at: first,
             left: VecDeque::new(),
-            last_ts: key,
+            last_ts: None,
             stream: None,
             more,
             is_continued: false,

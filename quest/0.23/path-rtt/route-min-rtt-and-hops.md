@@ -61,7 +61,6 @@ Public API: additive `min_rtt` and `hops` on `kixel_net::route` types (`Offer`, 
 ## Related
 
 - [#15136](https://github.com/moq-dev/moq/issues/15136) - core `ROUTE` + `CLAIM` propagation layer
-- [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) - touches `rattle/moq_host` session/origin wiring
 
 ## Hosts
 

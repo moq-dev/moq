@@ -1,0 +1,322 @@
+//! What comes too late, or never.
+
+mod net;
+
+use moq_host::{End, Got, Out, Read, Since, Want};
+use net::{KIXEL, Net, few, moqt, want};
+
+/// How a publisher of moq-lite-06 or 07 says what the track is, on a stream of its own.
+const INFO_6: &[u8] = &[11, 128, 192, 31, 255, 255, 255, 255, 255, 255, 67, 232];
+const INFO_7: &[u8] = &[7, 128, 0, 131, 232, 0, 0, 0];
+
+fn close(mut net: Net) {
+	for (at, node) in net.nodes.iter_mut().enumerate() {
+		assert!(node.close(), "node {at} leaks");
+	}
+}
+
+/// The groups are here before the relay hears what the track is. No peer gets any before that, and each gets them right after.
+#[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
+fn groups_wait_for_what_their_track_is() {
+	for (up, info) in few([(7, INFO_7), (6, INFO_6)]) {
+		for down in few([8, KIXEL, moqt(18), moqt(23), 7, 6, 5]) {
+			// All of a range that is over comes by fetches alone.
+			for is_over in [false, true] {
+				let what = format!("from {up} to {down}, {is_over}");
+				let mut net = Net::new(3);
+				let conn = net.link(1, 0, up, false);
+				net.link(2, 1, down, false);
+				let track = net.nodes[0].publish("room", "cam", "video");
+				let write = |net: &mut Net| {
+					for key in [0, 10] {
+						net.nodes[0].write(track, key, &[b"one", b"two"]);
+						net.run();
+					}
+				};
+				if is_over {
+					write(&mut net);
+					net.nodes[0].write(track, 20, &[b"three"]);
+				}
+				net.run();
+				net.holds = vec![(conn, info.to_vec())];
+				let end = if is_over { End::BeforeKey(20) } else { End::None };
+				let reader = net.nodes[2].subscribe_from("room", "video", Since::Oldest, end);
+				net.run();
+				if !is_over {
+					write(&mut net);
+				}
+				assert!(!net.held.is_empty(), "{what}");
+				assert!(!matches!(net.nodes[2].poll(reader), Got::Group { .. }), "{what}");
+				(net.holds, net.held) = Default::default();
+				net.run();
+				let mut had = Vec::new();
+				for _ in 0..20 {
+					match net.nodes[2].poll(reader) {
+						Got::Group { key, .. } => had.push((key, net.nodes[2].frames(reader, key))),
+						Got::Dropped { .. } | Got::Again => {}
+						_ => net.run(),
+					}
+				}
+				had.sort();
+				let whole = (vec![b"one".to_vec(), b"two".to_vec()], true);
+				assert_eq!(had, [(0, whole.clone()), (10, whole)], "{what}");
+				close(net);
+			}
+		}
+	}
+}
+
+/// A FETCH alone is answered with what the track is, which its source may say last.
+#[test]
+fn a_fetch_waits_for_what_its_track_is() {
+	for (up, info) in few([(6, INFO_6), (7, INFO_7)]) {
+		let mut net = Net::new(3);
+		let conn = net.link(1, 0, up, false);
+		let raw = net.link(2, 1, moqt(18), false);
+		let track = net.nodes[0].publish("room", "cam", "video");
+		for key in [0, 10, 20] {
+			net.nodes[0].write(track, key, &[b"one", b"two"]);
+		}
+		net.run();
+		net.deaf = [2].into();
+		net.holds = vec![(conn, info.to_vec())];
+		// The groups up to 10, all of that one.
+		net.inject(1, raw, 100, b"\x16\0\x13\x02\x01\x01\x04room\x05video\0\0\x0a\0\0");
+		net.run();
+		assert!(!net.held.is_empty(), "{up}");
+		let said = |net: &Net| -> Vec<u8> {
+			let bytes = |out: &Out| if let Out::Write { bytes, .. } = out { bytes.clone() } else { vec![] };
+			net.unheard.iter().flat_map(|(_, out)| bytes(out)).collect()
+		};
+		assert_eq!(said(&net), [0; 0], "{up}");
+		(net.holds, net.held) = Default::default();
+		net.run();
+		let all = said(&net);
+		assert_eq!(all.windows(3).filter(|it| it == b"two").count(), 2, "{up}: {all:?}");
+		// That its times are in milliseconds, of which a frame of moq-lite-06 has none.
+		let has_scale = all.windows(5).any(|it| it == [196, 11, 78, 131, 232]);
+		assert_eq!(has_scale, up == 7, "{up}: {all:?}");
+		net.cut(raw);
+		close(net);
+	}
+}
+
+/// What a peer wants otherwise comes right behind what it asked for, and its publisher hasn't said yet what the track is.
+#[test]
+fn an_update_is_answered_second() {
+	let mut net = Net::new(3);
+	let conn = net.link(1, 0, 7, false);
+	let raw = net.link(2, 1, moqt(22), false);
+	let track = net.nodes[0].publish("room", "cam", "video");
+	net.nodes[0].write(track, 0, &[b"one"]);
+	net.run();
+	net.deaf = [2].into();
+	net.holds = vec![(conn, INFO_7.to_vec())];
+	net.inject(1, raw, 100, b"\x03\0\x0e\x02\x01\x04room\x05video\0");
+	net.run();
+	assert!(!net.held.is_empty());
+	// It wants nothing any more.
+	net.inject(1, raw, 100, b"\x02\0\x04\x04\x01\x10\0");
+	net.run();
+	let kinds = |net: &Net| -> Vec<u8> {
+		let kind = |out: &Out| if let Out::Write { stream: 101, bytes } = out { Some(bytes[0]) } else { None };
+		net.unheard.iter().filter_map(|(_, out)| kind(out)).collect()
+	};
+	assert_eq!(kinds(&net), [0; 0]);
+	(net.holds, net.held) = Default::default();
+	net.run();
+	assert_eq!(kinds(&net), [4, 7], "SUBSCRIBE_OK, and REQUEST_OK");
+	net.cut(raw);
+	close(net);
+}
+
+/// Its publisher gives up a group for a peer that wants none so old, by itself and just then.
+#[test]
+fn a_group_goes_once_it_is_too_old() {
+	for version in few([8, KIXEL, 7]) {
+		let mut net = Net::new(2);
+		let conn = net.link(1, 0, version, false);
+		let track = net.nodes[0].publish("room", "cam", "video");
+		net.run();
+		// This one has the track made.
+		let other = net.nodes[1].subscribe("room", "video");
+		let want = Want { max_delay: Some(500_000_000), ..want(Since::Latest, End::None) };
+		let (number, reader) = (other.0, net.nodes[1].with(other.0, |track, origin, now| track.subscribe(origin, want, now)).unwrap());
+		net.nodes[1].unsubscribe(other);
+		net.run();
+		net.nodes[0].append(track, 0, 0, b"one", None);
+		net.run();
+		assert_eq!(net.nodes[1].poll((number, reader)), Got::Group { key: 0, frame: 0 });
+		net.nodes[0].append(track, 10, 0, b"two", None);
+		net.run();
+		net.tapped.insert(conn, Vec::new());
+		let is_reset = |net: &Net| net.tapped[&conn].iter().any(|(to, out)| matches!((to, out), (1, Out::Reset { .. })));
+		net.wait(499_000_000);
+		assert!(!is_reset(&net), "over {version}");
+		// The one who wanted it hears of no time that goes by.
+		net.nodes[0].tick(2_000_000);
+		net.run();
+		assert!(is_reset(&net), "over {version}");
+		net.nodes[1].unsubscribe((number, reader));
+		net.run();
+		for key in [0, 10] {
+			net.nodes[0].end(track, key);
+		}
+		close(net);
+	}
+}
+
+/// A FETCH says no more of the last group than it was asked for, be that there or not.
+#[test]
+fn a_range_ends_where_it_was_asked_to() {
+	for (last, wanted) in [(0, [0x80, 0x8c, 10, 2]), (4, [0x80, 0x8c, 10, 4])].map(|(at, bytes)| (at.max(2), bytes)) {
+		let mut net = Net::new(2);
+		let raw = net.link(1, 0, moqt(18), false);
+		let track = net.nodes[0].publish("room", "cam", "video");
+		net.nodes[0].write(track, 0, &[b"one", b"two"]);
+		net.nodes[0].write(track, 20, &[b"one", b"two"]);
+		net.run();
+		net.deaf = [1].into();
+		// From the first object of group 0 up to one of group 10, which there is none of. It names the one after the last.
+		let mut body = b"\x02\x01\x01\x04room\x05video\0\0\x0a".to_vec();
+		body.extend([last + 1, 0]);
+		net.inject(0, raw, 100, &[&[0x16, 0, body.len() as u8][..], &body].concat());
+		net.run();
+		let said: Vec<u8> = net
+			.unheard
+			.iter()
+			.filter_map(|(_, out)| if let Out::Write { bytes, .. } = out { Some(bytes.clone()) } else { None })
+			.flatten()
+			.collect();
+		assert!(said.windows(4).any(|it| it == wanted), "{said:?}");
+		net.cut(raw);
+		close(net);
+	}
+}
+
+/// What is left of a group may be nothing but the header of its stream, and then it is over for whoever had the rest.
+#[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
+fn a_group_goes_on_with_nothing_but_a_header() {
+	// The header, and how much of it its sender writes at first.
+	let headers = [(7, &[0, 3, 0, 0, 2][..], 5), (8, &[0, 5, 0, 0, 0, 2, 0], 1), (KIXEL, &[32, 5, 0, 0, 0, 2, 0], 1)];
+	for ((version, header, len), is_split) in few(headers.into_iter().flat_map(|it| [(it, false), (it, true)])) {
+		let mut net = Net::new(4);
+		net.link(1, 0, version, false);
+		net.link(2, 0, version, false);
+		let first = net.dial(3, 1, &[version], true, 5, None);
+		let second = net.dial(3, 2, &[version], true, 20, None);
+		net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
+		let track = net.nodes[0].create("room", "cam", "video", false);
+		for index in 0..2 {
+			net.nodes[0].append(track, 0, index, b"one", None);
+		}
+		net.run();
+		let reader = net.nodes[3].subscribe("room", "video");
+		net.run();
+		assert_eq!(net.nodes[3].poll(reader), Got::Group { key: 0, frame: 0 });
+		let read = |net: &mut Net| net.nodes[3].read(reader, 0, &mut Vec::new());
+		assert!(matches!(read(&mut net), Read::Frame { index: 0, .. }));
+		assert!(matches!(read(&mut net), Read::Frame { index: 1, .. }));
+		// This relay goes on with the third frame, but its stream is late.
+		net.holds = vec![(second, header[..len].to_vec())];
+		net.cut(first);
+		net.nodes[0].append(track, 0, 2, b"one", None);
+		net.run();
+		assert!(!net.held.is_empty(), "{version}");
+		assert!(matches!(read(&mut net), Read::Pending));
+		// So another one comes before it.
+		net.inject(3, second, 102, header);
+		if is_split {
+			net.run();
+		}
+		net.inject_end(3, second, 102);
+		net.run();
+		let end = read(&mut net);
+		assert!(matches!(end, Read::End { is_complete: false, .. }), "{version}: {end:?}");
+		net.nodes[3].unsubscribe(reader);
+		close(net);
+	}
+}
+
+/// A FETCH may ask from before the first group that there is. What isn't there is known before what the track is, and is said
+/// once that is, too.
+#[test]
+fn a_fetch_from_before_the_first_group_waits_as_well() {
+	for (up, info) in few([(7, INFO_7), (6, INFO_6)]) {
+		for is_over in few([true, false]) {
+			let mut net = Net::new(3);
+			let conn = net.link(1, 0, up, false);
+			let raw = net.link(2, 1, moqt(18), false);
+			let track = net.nodes[0].publish("room", "cam", "video");
+			for key in [5, 10] {
+				net.nodes[0].write(track, key, &[b"one", b"two"]);
+			}
+			if is_over {
+				net.nodes[0].finish(track, Some(10));
+			} else {
+				net.nodes[0].append(track, 20, 0, b"one", None);
+			}
+			net.run();
+			net.deaf = [2].into();
+			net.holds = vec![(conn, info.to_vec())];
+			// The groups from 0 up to 10, all of that one.
+			net.inject(1, raw, 100, b"\x16\0\x13\x02\x01\x01\x04room\x05video\0\0\x0a\0\0");
+			net.run();
+			assert!(!net.held.is_empty(), "{up}, {is_over}");
+			let has_answer = net.unheard.iter().any(|(_, out)| matches!(out, Out::Write { .. } | Out::Fin { .. } | Out::Reset { .. }));
+			assert!(!has_answer, "{up}, {is_over}: {:?}", net.unheard);
+			(net.holds, net.held) = Default::default();
+			net.run();
+			let is_end = net.unheard.iter().any(|(_, out)| matches!(out, Out::Reset { .. }));
+			assert!(!is_end, "{up}, {is_over}: {:?}", net.unheard);
+			let all: Vec<u8> = net
+				.unheard
+				.iter()
+				.flat_map(|(_, out)| if let Out::Write { bytes, .. } = out { bytes.clone() } else { vec![] })
+				.collect();
+			assert_eq!(all.windows(3).filter(|it| it == b"two").count(), 2, "{up}, {is_over}: {all:?}");
+			net.cut(raw);
+			close(net);
+		}
+	}
+}
+
+/// A live group that a peer doesn't read is given up once it is too old, even if the track has no more of it and nothing else happens.
+#[test]
+#[cfg_attr(miri, ignore = "others reach its code, and it takes more than a thousand groups")]
+fn an_unread_group_that_is_gone_is_given_up() {
+	for version in few([8, KIXEL]) {
+		let mut net = Net::new(2);
+		let raw = net.link(1, 0, version, false);
+		let track = net.nodes[0].publish("room", "cam", "video");
+		net.run();
+		net.deaf = [1].into();
+		net.nodes[0].clogs = Some(b"unread".to_vec());
+		// From what is live on, each until a second after the next one came.
+		let body = b"\x00\x04room\x00\x00\x05video\x00\x00\x00\x04\x00\x83\xe9";
+		let kind = if version == KIXEL { 34 } else { 2 };
+		net.inject(0, raw, 100, &[&[kind, body.len() as u8][..], body].concat());
+		net.run();
+		let long = vec![b'.'; 30_000];
+		net.nodes[0].write(track, 0, &[b"unread", &long, &long, &long, &long]);
+		net.run();
+		assert!(!net.nodes[0].clogged.is_empty(), "{version}");
+		// So many that there is no more room for the first one.
+		for key in 1..1100 {
+			net.nodes[0].write(track, key, &[b"read"]);
+			if key % 16 == 0 {
+				net.run();
+			}
+		}
+		net.run();
+		let given_up = |net: &Net| net.unheard.iter().filter(|(_, out)| matches!(out, Out::Reset { .. })).count();
+		net.wait(900_000_000);
+		assert_eq!(given_up(&net), 0, "{version}");
+		net.wait(200_000_000);
+		assert_eq!(given_up(&net), 1, "{version}");
+		net.cut(raw);
+		close(net);
+	}
+}

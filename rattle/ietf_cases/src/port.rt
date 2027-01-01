@@ -13,9 +13,20 @@ pub enum Act {
     /// It opened it, both ways or to the peer alone.
     Open { is_bidi: bool },
     Write(Vec<u8>),
+    /// What these inflate to goes out, or nothing does.
+    Inflate { bytes: Vec<u8>, size: u32, is_last: bool },
+    Prime { bytes: Vec<u8>, size: u32, is_last: bool },
     Finish,
     Reset(u64),
     Stop(u64),
+}
+
+/// How many bytes the transport has to inflate for this.
+fn inflated(act: &Act) -> usize {
+    match act {
+        Act::Inflate { bytes, .. } | Act::Prime { bytes, .. } => bytes.len(),
+        _ => 0,
+    }
 }
 
 #[derive(Drop)]
@@ -68,7 +79,10 @@ impl Port {
                 line.len = 0;
                 line.acts.push_back(Act::Reset(code));
             }
-            act => line.acts.push_back(act),
+            act => {
+                line.len = line.len.saturating_add(inflated(&act));
+                line.acts.push_back(act);
+            }
         }
     }
 
@@ -87,6 +101,7 @@ impl Port {
     pub fn take(&mut self, stream: u64, most: usize) -> Option<Act> {
         let line = self.lines.get_mut(&stream)?;
         let act = line.acts.pop_front()?;
+        line.len = line.len.saturating_sub(inflated(&act));
         let Act::Write(mut bytes) = act else { return Some(act) };
         if most > 0 && bytes.len() > most {
             let rest = bytes.split_off(most);
@@ -138,6 +153,14 @@ impl Transport for Port {
         if !bytes.is_empty() {
             self.act(stream, Act::Write(bytes.to_vec()));
         }
+    }
+
+    fn inflate(&mut self, stream: u64, bytes: &[u8], size: u32, is_last: bool) {
+        self.act(stream, Act::Inflate { bytes: bytes.to_vec(), size, is_last });
+    }
+
+    fn prime(&mut self, stream: u64, bytes: &[u8], size: u32, is_last: bool) {
+        self.act(stream, Act::Prime { bytes: bytes.to_vec(), size, is_last });
     }
 
     fn is_full(&self, stream: u64) -> bool {

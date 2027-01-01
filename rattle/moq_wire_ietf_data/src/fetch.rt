@@ -4,7 +4,7 @@
 
 use moq_coding::coding::{Decoder, EncodeError, Encoder};
 use moq_wire_ietf_wire::Version;
-use moq_wire_ietf_wire::filter::{Location, Order};
+use moq_wire_ietf_wire::filter::{Location, Order, WHOLE_GROUP};
 
 use crate::Broken;
 use crate::props::MAX_OBJECT_PROPERTIES;
@@ -243,8 +243,10 @@ impl Reader {
 pub struct Writer {
     version: Version,
     prior: Option<Location>,
-    /// Until there was an object, none can go by the priority of the one before it.
+    /// Until there was an object, or one after a range, none can go by the priority of the one before it.
     has_object: bool,
+    /// The last object ended its group, which the peer doesn't know yet.
+    is_whole: bool,
 }
 
 impl Writer {
@@ -252,7 +254,7 @@ impl Writer {
     pub fn new(id: u64, version: Version, w: &mut Encoder) -> Result<Writer, EncodeError> {
         w.varint(FETCH)?;
         w.varint(id)?;
-        Ok(Writer { version, prior: None, has_object: false })
+        Ok(Writer { version, prior: None, has_object: false, is_whole: false })
     }
 
     /// Writes all of an object but its payload, whose `len` bytes come next.
@@ -297,11 +299,18 @@ impl Writer {
         }
         self.prior = Some(at);
         self.has_object = true;
+        self.is_whole = false;
         w.varint(len as u64)
     }
 
     /// Says that nothing comes from after the last object up to this one. `is_known` says that there never was anything.
     pub fn range(&mut self, last: Location, is_known: bool, w: &mut Encoder) -> Result<(), EncodeError> {
+        if let (Some(prior), true, false) = (self.prior, self.is_whole, is_known) {
+            // Or else the group before would be one that may have gone on.
+            w.varint(NEVER_THERE)?;
+            Location { group: prior.group, object: WHOLE_GROUP }.write(w)?;
+        }
+        self.is_whole = false;
         w.varint(if is_known { NEVER_THERE } else { UNKNOWN })?;
         let shown = match self.prior {
             Some(prior) if self.version.since(23) => {
@@ -317,11 +326,17 @@ impl Writer {
             _ => last,
         };
         self.prior = Some(last);
+        // Some readers take what follows for the first object of all.
+        self.has_object = false;
         shown.write(w)
     }
 
-    /// Says that the last object ends its group. No draft before 23 can.
+    /// Says that the last object ends its group. Before draft 23 only what comes next can say so.
     pub fn end(&mut self, w: &mut Encoder) -> Result<(), EncodeError> {
-        if self.version.since(23) && self.prior.is_some() { w.varint(END_OF_GROUP) } else { Ok(()) }
+        if self.version.since(23) && self.prior.is_some() {
+            return w.varint(END_OF_GROUP);
+        }
+        self.is_whole = self.prior.is_some();
+        Ok(())
     }
 }

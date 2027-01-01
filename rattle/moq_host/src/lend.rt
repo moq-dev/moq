@@ -1,0 +1,190 @@
+//! What a session of moq-lite-08, kixel-00 or moq-transport brings to a track, once whoever has the locks lends it that one.
+//!
+//! Such a session says of each thing what a bridge or a coalescer is told, so there is nothing to work out here. It numbers what it
+//! asked for itself: each number is one of the session's [`uses`](crate::session::Session::uses).
+
+use std::collections::{BTreeMap, VecDeque};
+
+use fetch_coalesce::handler::{Answer, release_answer};
+use kio::clock::Instant;
+use live_track::frame::Frame;
+use live_track::id::Id;
+use live_track::ring::TrackEnd;
+use route_node::{RelayPath, RouteNode};
+use slab_store::store::StreamSlab;
+use track_bridge::{Dropped, Finish, Opening, Took};
+
+use crate::about::About;
+use crate::session::{Arrived, Use, arrive};
+use crate::track::Parts;
+
+#[derive(Drop)]
+pub(crate) struct Lend<'a> {
+    pub(crate) uses: &'a BTreeMap<u64, Use>,
+    pub(crate) arrived: &'a mut VecDeque<Arrived>,
+    pub(crate) conn: u64,
+    pub(crate) now: Instant,
+    /// The track of this number.
+    pub(crate) track: Option<(u32, &'a mut Parts)>,
+    /// What says what a track is comes only while this is there.
+    pub(crate) routes: Option<&'a mut RouteNode>,
+    /// What comes is the answer to a request, not one of its groups, so it goes nowhere without the routes.
+    pub(crate) is_answer: bool,
+}
+
+/// Why a session has no more of a track.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub(crate) enum Loss {
+    /// It ended, or all came that was asked for.
+    Over,
+    /// The peer refused it, or gave it up.
+    Refused,
+    /// The same, since it has no way to it.
+    Unroutable,
+    /// The session goes, so it may go on over another.
+    Closed,
+}
+
+impl Lend<'_> {
+    /// Whether the track of this is there, or it has none that could come. A datagram track hears later of what is its.
+    pub(crate) fn has(&self, sub: u64) -> bool {
+        match (self.uses.get(&sub), &self.track) {
+            (None, _) => true,
+            (Some(it), _) if it.is_cast => true,
+            (Some(it), Some((number, _))) => *number == it.number && (!self.is_answer || self.routes.is_some()),
+            (Some(_), None) => false,
+        }
+    }
+
+    fn lent(&mut self, sub: u64) -> Option<(&mut Parts, Use)> {
+        let it = self.uses.get(&sub).copied()?;
+        let (number, parts) = self.track.as_mut()?;
+        if *number == it.number && !it.is_cast { Some((&mut **parts, it)) } else { None }
+    }
+
+    /// Whether this is of a track of datagrams.
+    pub(crate) fn is_cast(&self, sub: u64) -> bool {
+        self.uses.get(&sub).is_some_and(|it| it.is_cast)
+    }
+
+    /// A datagram came, for whoever has the track of those.
+    pub(crate) fn datagram(&mut self, sub: u64, ts: u64, payload: Vec<u8>, ext: Option<Vec<u8>>) {
+        if let Some(it) = self.uses.get(&sub).filter(|it| it.is_cast) {
+            arrive(self.arrived, Arrived { number: it.number, is_own: true, ts, payload, ext });
+        }
+    }
+
+    /// Where the bytes of the track go that is there. Nothing ever comes for `spare`, which only has to be there.
+    pub(crate) fn slab<'b>(&'b mut self, spare: &'b mut StreamSlab) -> &'b mut StreamSlab {
+        match self.track.as_mut() {
+            Some((_, parts)) => &mut parts.slab,
+            None => spare,
+        }
+    }
+
+    pub(crate) fn opened(&mut self, sub: u64, about: About, live_key: Option<u64>, track_end: Option<u64>, largest: Option<u64>) {
+        let (conn, now) = (self.conn, self.now);
+        let Some(it) = self.uses.get(&sub).copied() else { return };
+        let (Some((number, parts)), Some(routes)) = (self.track.as_mut(), self.routes.as_deref_mut()) else { return };
+        if *number == it.number && it.fetch.is_none() && it.probe.is_none() {
+            parts.learned(Some(about.clone()), track_end, largest);
+            if largest.is_none() {
+                parts.is_empty();
+            }
+            let opening = parts.opening(&about, live_key, largest, track_end);
+            parts.opened_direct(conn, sub, opening, routes, now);
+        }
+    }
+
+    /// The same, from whoever made the opening itself. `table` has the routes, which it only is without if it can't need them.
+    pub(crate) fn opened_as(
+        &mut self,
+        sub: u64,
+        about: About,
+        opening: Opening,
+        table: Option<&mut RouteNode>,
+        spare: &mut StreamSlab,
+    ) {
+        let (conn, now) = (self.conn, self.now);
+        match (self.lent(sub), table) {
+            (Some((parts, Use { fetch: None, probe: None, .. })), Some(routes)) => {
+                parts.learned(Some(about), None, None);
+                parts.opened_direct(conn, sub, Some(opening), routes, now);
+            }
+            _ => {
+                if let Some(ext) = opening.info.ext {
+                    self.slab(spare).release(ext);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open(&mut self, sub: u64, id: Id, first: u64) -> Took {
+        let (conn, now) = (self.conn, self.now);
+        let Some((parts, it)) = self.lent(sub) else { return Took::Stop };
+        if it.probe.is_some() { Took::Kept } else { parts.open_direct(conn, sub, id, first, now) }
+    }
+
+    pub(crate) fn frame(&mut self, sub: u64, key: u64, frame: Frame, spare: &mut StreamSlab) -> Took {
+        let (conn, now) = (self.conn, self.now);
+        match self.lent(sub) {
+            Some((parts, it)) => {
+                if let Some(probe) = it.probe {
+                    parts.timing(probe, frame.ts, now);
+                    frame.release(&mut parts.slab);
+                    return Took::Kept;
+                }
+                parts.frame_direct(conn, sub, key, frame, now)
+            }
+            None => {
+                frame.release(self.slab(spare));
+                Took::Stop
+            }
+        }
+    }
+
+    pub(crate) fn end(&mut self, sub: u64, key: u64, finish: Finish) {
+        let (conn, now) = (self.conn, self.now);
+        if let Some((parts, _)) = self.lent(sub) {
+            parts.end_direct(conn, sub, key, finish, now);
+        }
+    }
+
+    pub(crate) fn drop_groups(&mut self, sub: u64, dropped: Dropped) {
+        let (conn, now) = (self.conn, self.now);
+        if let Some((parts, _)) = self.lent(sub) {
+            parts.drop_direct(conn, sub, dropped, now);
+        }
+    }
+
+    /// The track ended. Its subscription is over, which the track hears later.
+    pub(crate) fn finish(&mut self, sub: u64, end: TrackEnd) {
+        let (conn, now) = (self.conn, self.now);
+        if let Some((parts, _)) = self.lent(sub) {
+            parts.finish_direct(conn, sub, end, now);
+        }
+    }
+
+    /// What a track says of itself on a fetch.
+    pub(crate) fn learned(&mut self, sub: u64, about: Option<About>, track_end: Option<u64>, largest: Option<u64>) {
+        if let Some((parts, _)) = self.lent(sub) {
+            parts.learned(about, track_end, largest);
+        }
+    }
+
+    /// What a subscription brings comes through these relays now.
+    pub(crate) fn path(&mut self, sub: u64, path: RelayPath) {
+        let conn = self.conn;
+        if let Some((parts, _)) = self.lent(sub) {
+            parts.path(conn, sub, path);
+        }
+    }
+
+    pub(crate) fn answer(&mut self, sub: u64, answer: Answer, spare: &mut StreamSlab) {
+        let conn = self.conn;
+        match self.lent(sub) {
+            Some((parts, Use { fetch: Some(fetch), .. })) => parts.answer_direct(conn, sub, fetch, answer),
+            _ => release_answer(answer, self.slab(spare)),
+        }
+    }
+}

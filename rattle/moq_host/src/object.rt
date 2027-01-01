@@ -1,0 +1,794 @@
+//! What answers a request of moq-transport for a track: a subscription with its fills, a FETCH, or a TRACK_STATUS.
+
+use fetch_coalesce::coalesce::Coalescer;
+use fetch_coalesce::inflight::PullStep;
+use fetch_coalesce::span::{End as Until, Order, Span, Start as From};
+use group_cache::group::{Frame, Group, Prev, State};
+use live_track::reader::{Next, Reader};
+use moq_coding::coding::EncodeError;
+use moq_wire_ietf::{About, Cut, Edge, Facts, Plan, Reply, Serve, Served, edge, fill, is_coming, is_open_ended, plan, priority_of, status};
+use moq_wire_ietf_session::Session;
+use moq_wire_ietf_wire::message::Wanted;
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::{Version, error::request};
+use route_node::Permit;
+use slab_store::store::{SliceRef, StreamSlab};
+use track_bridge::{Ask, Desk, Line, Status};
+use track_reader::past::{Past, Step as Read};
+
+use crate::ietf::Alone;
+use crate::port::Port;
+
+/// More fills of one subscription than this at once are too many.
+const MAX_FILLS: usize = 8;
+
+/// More groups that were over than this don't go out at once. Each has a stream of its own, so one that the peer doesn't read holds
+/// none of the others back, and it would have to leave that many unread.
+const MAX_BEHIND: usize = 8;
+
+/// A FETCH keeps no more gaps than this until it is known what its track is, and only then hears of more.
+const MAX_MISSING: usize = 256;
+
+/// A FETCH, or a fill, on its way out.
+struct Fetching {
+    id: u64,
+    is_fill: bool,
+    /// What a FETCH is for. `None` for a fill.
+    wanted: Option<Wanted>,
+    params: Params,
+    waiter: u64,
+    plan: Option<Plan>,
+    /// Where that starts and ends is known.
+    is_placed: bool,
+    past: Option<Past>,
+    /// What isn't there before the first group that is, for as long as nothing can be said of it.
+    missing: Vec<(u64, u64, bool)>,
+    /// The group that is on its way out in part.
+    held: Option<Group>,
+    /// The start of the live group, once that has to come from elsewhere.
+    head: Head,
+    /// The frame of it that is on its way out.
+    part: Option<Frame>,
+    reply: Option<Reply>,
+}
+
+/// Where the start of the live group comes from. A node that came to the group late has only the rest of it.
+#[derive(Clone, Copy, Drop)]
+enum Head {
+    Live,
+    /// Whoever has it was asked, and `past` hears of that.
+    Asked,
+    /// It is on its way.
+    Pulled(Prev),
+}
+
+fn share(piece: &SliceRef, slab: &mut StreamSlab) -> Option<SliceRef> {
+    slab.slice(piece, 0, piece.len())
+}
+
+/// The same frame once more. `None` if there is no room for it.
+fn copy(frame: &Frame, slab: &mut StreamSlab) -> Option<Frame> {
+    let mut to = Frame { ts: frame.ts, payload: None, rest: Vec::new(), inflated_size: frame.inflated_size, ext: None };
+    let mut is_whole = true;
+    if let Some(piece) = &frame.payload {
+        to.payload = share(piece, slab);
+        is_whole = to.payload.is_some();
+    }
+    'rest: for piece in frame.rest.iter() {
+        match share(piece, slab) {
+            Some(piece) => to.rest.push(piece),
+            None => is_whole = false,
+        }
+    }
+    if let Some(ext) = &frame.ext {
+        to.ext = share(ext, slab);
+        is_whole = is_whole && to.ext.is_some();
+    }
+    if is_whole {
+        return Some(to);
+    }
+    to.release(slab);
+    None
+}
+
+/// The groups of a subscription that were over when it came. Only for a peer that names the first one itself.
+struct Behind {
+    waiter: u64,
+    past: Past,
+    is_read: bool,
+    /// Those that are on their way out.
+    held: Vec<Group>,
+}
+
+struct Live {
+    serve: Serve,
+    behind: Option<Behind>,
+    /// What the peer wants otherwise, until it has its answer.
+    early: Vec<(u64, Params)>,
+    is_filled: bool,
+    is_over: bool,
+    fills: Vec<Fetching>,
+    waiter: u64,
+}
+
+enum Task {
+    Live(Live),
+    Status(Params),
+    Fetch(Fetching),
+}
+
+/// One request. It has to be [closed](Object::close).
+pub(crate) struct Object {
+    id: u64,
+    permit: Permit,
+    waiter: u64,
+    task: Task,
+}
+
+/// What a step has at hand.
+#[derive(Drop)]
+pub(crate) struct Stage<'a, 'b> {
+    /// The line that it is attached to, or that others are, if there is one.
+    pub(crate) line: Option<&'a Line>,
+    /// What the track says of itself, once that is known.
+    pub(crate) facts: Option<&'a Facts>,
+    /// Where the subscription began that a joining FETCH names, and whether that is known.
+    pub(crate) joined: Option<Option<Cut>>,
+    pub(crate) coalescer: &'a mut Coalescer,
+    pub(crate) desk: &'a mut Desk<'b>,
+    pub(crate) session: &'a mut Session,
+    pub(crate) port: &'a mut Port,
+}
+
+fn ask_of(params: &Params) -> Ask {
+    Ask { priority: priority_of(params.priority.unwrap_or(128)), max_delay: None }
+}
+
+impl Object {
+    /// It is refused with this code if the peer wants something that nobody here has.
+    pub(crate) fn new(id: u64, about: About, version: Version, params: Params, permit: Permit, waiter: u64) -> Result<Object, (u64, Permit)> {
+        let task = match about {
+            About::Subscribe => match Serve::new(id, version, params) {
+                Ok(serve) => {
+                    Task::Live(Live { serve, behind: None, early: Vec::new(), is_filled: false, is_over: false, fills: Vec::new(), waiter })
+                }
+                Err(code) => return Err((code, permit)),
+            },
+            About::Status => Task::Status(params),
+            About::Fetch(wanted) => Task::Fetch(Fetching::new(id, Some(wanted), params, None, waiter)),
+        };
+        Ok(Object { id, permit, waiter, task })
+    }
+
+
+    pub(crate) fn permit(&self) -> &Permit {
+        &self.permit
+    }
+
+    /// Whether the peer had an answer already, so that this can't be refused any more.
+    pub(crate) fn is_answered(&self) -> bool {
+        match &self.task {
+            Task::Live(live) => live.serve.is_answered(),
+            Task::Status(_) => false,
+            Task::Fetch(it) => it.reply.is_some(),
+        }
+    }
+
+    /// What it wants of the live track. `None` for nothing.
+    pub(crate) fn ask(&self) -> Option<Ask> {
+        match &self.task {
+            Task::Live(live) => Some(ask_of(live.serve.params())),
+            Task::Status(params) => Some(ask_of(params)),
+            Task::Fetch(it) => match &it.wanted {
+                Some(wanted) if is_open_ended(wanted, &it.params) => Some(ask_of(&it.params)),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn past(&mut self, waiter: u64) -> Option<&mut Past> {
+        match &mut self.task {
+            Task::Live(live) => {
+                if let Some(it) = &mut live.behind {
+                    if it.waiter == waiter {
+                        return Some(&mut it.past);
+                    }
+                }
+                'fills: for it in live.fills.iter_mut() {
+                    if it.waiter == waiter {
+                        return it.past.as_mut();
+                    }
+                }
+                None
+            }
+            Task::Status(_) => None,
+            Task::Fetch(it) => it.past.as_mut(),
+        }
+    }
+
+    /// The request that a joining FETCH names, as long as it has to know where that began.
+    pub(crate) fn joins(&self) -> Option<u64> {
+        let Task::Fetch(Fetching { wanted: Some(wanted), plan: None, .. }) = &self.task else { return None };
+        match wanted {
+            Wanted::Joining { id, .. } | Wanted::JoiningAt { id, .. } => Some(*id),
+            Wanted::Track(_) | Wanted::Range { .. } => None,
+        }
+    }
+
+    /// Where a subscription began, once that is known. `None` for anything else.
+    pub(crate) fn began(&self) -> Option<Option<Cut>> {
+        let Task::Live(live) = &self.task else { return None };
+        if live.serve.is_answered() { Some(live.serve.cut()) } else { None }
+    }
+
+    /// Datagrams wait for the answer, and nothing else will say where the groups are.
+    pub(crate) fn go_blind(&mut self) {
+        if let Task::Live(live) = &mut self.task {
+            live.serve.go_blind();
+        }
+    }
+
+    /// What a request wants that nobody answered yet, if a track of datagrams can do that, and whether it only asks what that is.
+    pub(crate) fn alone(&self) -> Option<(Alone, bool)> {
+        match &self.task {
+            Task::Live(live) if !live.serve.is_answered() => {
+                // What they want, the datagrams of this name heard already.
+                let updates = live.early.len() as u64;
+                Some((Alone { params: live.serve.params().clone(), updates }, false))
+            }
+            Task::Status(params) => Some((Alone { params: params.clone(), updates: 0 }, true)),
+            Task::Live(_) | Task::Fetch(_) => None,
+        }
+    }
+
+    pub(crate) fn is_subscription(&self) -> bool {
+        matches!(&self.task, Task::Live(_))
+    }
+
+    /// The peer wants no more of a stream.
+    pub(crate) fn stopped(&mut self, stream: u64, stage: &mut Stage<'_, '_>) {
+        match &mut self.task {
+            Task::Live(live) => {
+                if live.serve.stopped(stream, stage.port) {
+                    return;
+                }
+                'fills: for at in 0..live.fills.len() {
+                    if live.fills[at].is_on(stream) {
+                        live.fills.remove(at).close(stage.coalescer, stage.desk, stage.port);
+                        return;
+                    }
+                }
+            }
+            Task::Status(_) => {}
+            Task::Fetch(it) => {
+                if it.is_on(stream) {
+                    it.fail(request::INTERNAL_ERROR, stage);
+                }
+            }
+        }
+    }
+
+    /// The peer wants it otherwise. False if that ends it.
+    pub(crate) fn update(&mut self, update: u64, params: Params, stage: &mut Stage<'_, '_>) -> bool {
+        let id = self.id;
+        match &mut self.task {
+            Task::Live(live) => {
+                live.early.push((update, params));
+                live.update(id, stage)
+            }
+            Task::Status(_) => true,
+            Task::Fetch(it) => {
+                if let (Some(reply), Some(priority)) = (&mut it.reply, params.priority) {
+                    reply.update(priority, stage.port);
+                }
+                stage.session.updated(id, Ok(None), stage.port);
+                true
+            }
+        }
+    }
+
+    /// The next thing that the peer gets.
+    pub(crate) fn step(&mut self, stage: &mut Stage<'_, '_>) -> Served {
+        let id = self.id;
+        match &mut self.task {
+            Task::Live(live) => live.step(id, stage),
+            Task::Status(params) => {
+                let Some(line) = stage.line else { return Served::Pending };
+                let is_timed = stage.facts.is_some_and(|facts| facts.timescale > 0);
+                let largest = match edge(line, is_timed) {
+                    Edge::Unknown if line.status() == Status::Failed => {
+                        stage.session.refuse(id, request::DOES_NOT_EXIST, stage.port);
+                        return Served::Over;
+                    }
+                    Edge::Unknown if !line.has_ended() || is_coming(line, stage.desk.now) => return Served::Pending,
+                    Edge::At(cut) => Some(cut.location),
+                    Edge::Empty | Edge::Unknown => None,
+                };
+                let Some(facts) = stage.facts else { return Served::Pending };
+                status(id, params, largest, facts, stage.session, stage.port);
+                Served::Over
+            }
+            Task::Fetch(it) => it.step(stage),
+        }
+    }
+
+    /// Ends all of it. The request itself has to be over, or is ended by whoever calls this.
+    pub(crate) fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>, port: &mut Port) -> Permit {
+        let Object { id: _, permit, waiter: _, task } = self;
+        match task {
+            Task::Live(Live { mut serve, behind, early: _, is_filled: _, is_over: _, mut fills, waiter: _ }) => {
+                serve.close(port);
+                if let Some(it) = behind {
+                    it.close(coalescer, desk);
+                }
+                'fills: while let Some(it) = fills.pop() {
+                    it.close(coalescer, desk, port);
+                }
+                fills.destroy_empty();
+            }
+            Task::Status(_) => {}
+            Task::Fetch(it) => it.close(coalescer, desk, port),
+        }
+        permit
+    }
+}
+
+impl Behind {
+    fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
+        let Behind { waiter: _, past, is_read: _, mut held } = self;
+        past.close(coalescer, desk);
+        'held: while let Some(group) = held.pop() {
+            group.release(desk.slab);
+        }
+        held.destroy_empty();
+    }
+
+    /// Hands over the next of it.
+    fn step(&mut self, serve: &mut Serve, stage: &mut Stage<'_, '_>) -> Served {
+        if !serve.is_behind() {
+            // The peer has no use for it any more.
+            return Served::Over;
+        }
+        'held: for at in 0..self.held.len() {
+            let Some(group) = self.held.get(at) else { break };
+            if serve.group(group, stage.desk.slab, stage.session, stage.port) != Ok(false) {
+                self.held.remove(at).release(stage.desk.slab);
+                return Served::Again;
+            }
+        }
+        if self.is_read && self.held.is_empty() {
+            serve.caught_up(stage.port);
+            return Served::Over;
+        }
+        if self.is_read || self.held.len() >= MAX_BEHIND {
+            return Served::Pending;
+        }
+        let live = stage.line.filter(|line| line.status() == Status::Fine).and_then(|line| track_reader::edge(line));
+        match self.past.poll(live, stage.coalescer, stage.desk) {
+            Read::Group(group) => self.held.push(group),
+            Read::Stream { key, prev: _, first_frame: _ } => stage.coalescer.detach_pull(self.waiter, key, stage.desk.slab),
+            // A subscription has no word for what isn't there.
+            Read::Span { start: _, end: _ } | Read::Drop { start: _, end: _, permanent: _ } | Read::Refused { start: _, end: _ } | Read::Again => {}
+            Read::Waiting => return Served::Pending,
+            Read::Done => self.is_read = true,
+        }
+        Served::Again
+    }
+}
+
+impl Live {
+    /// Does what the peer wants otherwise, once it had its answer. False if that ends the request.
+    fn update(&mut self, id: u64, stage: &mut Stage<'_, '_>) -> bool {
+        let Some(line) = stage.line else { return true };
+        if !self.serve.is_answered() {
+            return true;
+        }
+        let is_timed = stage.facts.is_some_and(|facts| facts.timescale > 0);
+        for (update, params) in std::mem::take(&mut self.early) {
+            let mut filled = None;
+            let result = match self.serve.update(&params, line, stage.port) {
+                Ok(cut) => match fill(&params, cut, is_timed) {
+                    Ok(Some(_)) if self.fills.len() >= MAX_FILLS => Err(request::EXCESSIVE_LOAD),
+                    Ok(plan) => {
+                        filled = plan;
+                        Ok(cut.map(|cut| cut.location))
+                    }
+                    Err(code) => Err(code),
+                },
+                Err(code) => Err(code),
+            };
+            let is_fine = result.is_ok();
+            stage.session.updated(id, result, stage.port);
+            if !is_fine {
+                return false;
+            }
+            if let Some(plan) = filled {
+                self.fill(update, params, plan);
+            }
+        }
+        true
+    }
+
+    /// A number at the coalescer that none of its parts has. There are never more than [`MAX_FILLS`] and what is behind, so however
+    /// many came before, it is one of the first ones after its own, and no other reader's.
+    fn free(&self) -> u64
+        ensures after { self.now.waiter ≤ result }
+        ensures within { result ≤ self.now.waiter + 1 + types.object-MAX_FILLS }
+    {
+        let first = self.waiter.saturating_add(1);
+        let last = first.saturating_add(MAX_FILLS as u64);
+        'numbers: for number in first..last {
+            let is_behind = self.behind.as_ref().is_some_and(|it| it.waiter == number);
+            if !is_behind && !self.fills.iter().any(|it| it.waiter == number) {
+                return number;
+            }
+        }
+        last
+    }
+
+    fn fill(&mut self, id: u64, params: Params, plan: Plan) {
+        self.serve.filled();
+        let waiter = self.free();
+        self.fills.push(Fetching::new(id, None, params, Some(plan), waiter));
+    }
+
+    fn step(&mut self, id: u64, stage: &mut Stage<'_, '_>) -> Served {
+        let mut result = Served::Pending;
+        if !self.is_over {
+            let Some(line) = stage.line else { return Served::Pending };
+            let nothing = Facts::default();
+            let facts = match stage.facts {
+                Some(facts) => facts,
+                None if line.status() == Status::Failed => &nothing,
+                None => return Served::Pending,
+            };
+            result = self.serve.next(line, facts, stage.desk.slab, stage.desk.now, stage.session, stage.port);
+            if result == Served::Over {
+                self.is_over = true;
+                result = Served::Pending;
+            } else if self.serve.is_answered() && !std::mem::replace(&mut self.is_filled, true) {
+                if let Some(span) = self.serve.behind() {
+                    let waiter = self.free();
+                    let past = Past::serve_whole(waiter, span, ask_of(self.serve.params()).priority);
+                    if let Some(before) = self.behind.replace(Behind { waiter, past, is_read: false, held: Vec::new() }) {
+                        before.close(stage.coalescer, stage.desk);
+                    }
+                    result = Served::Again;
+                }
+                if let Ok(Some(plan)) = fill(self.serve.params(), self.serve.cut(), facts.timescale > 0) {
+                    let params = self.serve.params().clone();
+                    self.fill(id, params, plan);
+                    return Served::Again;
+                }
+            }
+        }
+        if !self.early.is_empty() && !self.update(id, stage) {
+            return Served::Over;
+        }
+        if let Some(it) = &mut self.behind {
+            match it.step(&mut self.serve, stage) {
+                Served::Again => result = Served::Again,
+                Served::Pending => {}
+                Served::Over => {
+                    if let Some(it) = self.behind.take() {
+                        it.close(stage.coalescer, stage.desk);
+                    }
+                    return Served::Again;
+                }
+            }
+        }
+        'fills: for at in 0..self.fills.len() {
+            let Some(it) = self.fills.get_mut(at) else { break };
+            match it.step(stage) {
+                Served::Again => result = Served::Again,
+                Served::Pending => {}
+                Served::Over => {
+                    self.fills.remove(at).close(stage.coalescer, stage.desk, stage.port);
+                    return Served::Again;
+                }
+            }
+        }
+        if self.is_over && self.behind.is_none() && self.fills.is_empty() { Served::Over } else { result }
+    }
+}
+
+impl Fetching {
+    fn new(id: u64, wanted: Option<Wanted>, params: Params, plan: Option<Plan>, waiter: u64) -> Fetching {
+        Fetching { id, is_fill: wanted.is_none(), wanted, params, waiter, plan, is_placed: false, past: None, missing: Vec::new(), held: None, head: Head::Live, part: None, reply: None }
+    }
+
+    fn is_on(&self, stream: u64) -> bool {
+        self.reply.as_ref().is_some_and(|reply| reply.stream() == Some(stream))
+    }
+
+    fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>, port: &mut Port) {
+        let Fetching { id: _, is_fill: _, wanted: _, params: _, waiter: _, plan: _, is_placed: _, past, missing: _, held, head: _, part, reply } = self;
+        if let Some(frame) = part {
+            frame.release(desk.slab);
+        }
+        if let Some(reply) = reply {
+            reply.close(port);
+        }
+        if let Some(past) = past {
+            past.close(coalescer, desk);
+        }
+        if let Some(group) = held {
+            group.release(desk.slab);
+        }
+    }
+
+    /// The peer is told that there is no more.
+    fn fail(&mut self, code: u64, stage: &mut Stage<'_, '_>) -> Served {
+        let reply = match self.reply.take() {
+            Some(reply) => reply,
+            None => Reply::new(self.id, self.is_fill, &self.params, &Facts::default(), stage.session.version()),
+        };
+        reply.fail(code, stage.session, stage.port);
+        // Whatever it still has goes when it is closed.
+        self.wanted = None;
+        Served::Over
+    }
+
+    fn step(&mut self, stage: &mut Stage<'_, '_>) -> Served {
+        let line = stage.line;
+        let is_fine = line.is_some_and(|line| line.status() == Status::Fine);
+        let is_timed = stage.facts.is_some_and(|facts| facts.timescale > 0);
+        let Some(plan) = self.plan else {
+            let Some(wanted) = &self.wanted else { return Served::Over };
+            let mut newest = None;
+            if let Wanted::Joining { .. } | Wanted::JoiningAt { .. } = wanted {
+                let Some(joined) = stage.joined else { return Served::Pending };
+                newest = joined;
+            } else if let Some(line) = line {
+                match edge(line, is_timed) {
+                    Edge::At(cut) => newest = Some(cut),
+                    // Whoever wants all that there is has a line of its own.
+                    Edge::Unknown if is_open_ended(wanted, &self.params) && is_fine && !line.has_ended() => {
+                        return Served::Pending;
+                    }
+                    Edge::Empty | Edge::Unknown => {}
+                }
+            }
+            return match plan(wanted, &self.params, newest, is_timed) {
+                Ok(plan) => {
+                    self.plan = Some(plan);
+                    Served::Again
+                }
+                Err(code) => self.fail(code, stage),
+            };
+        };
+        if self.reply.is_none() {
+            return self.begin(plan, stage);
+        }
+        self.go_on(plan, stage)
+    }
+
+    /// Answers it, once it is known where that starts and ends.
+    fn begin(&mut self, plan: Plan, stage: &mut Stage<'_, '_>) -> Served {
+        let mut plan = plan;
+        if self.past.is_none() && !self.is_placed {
+            if let Some(span) = plan.span {
+                let past = Past::serve_ordered(self.waiter, span, ask_of(&self.params).priority);
+                if let Some(before) = self.past.replace(past) {
+                    before.close(stage.coalescer, stage.desk);
+                }
+                return Served::Again;
+            }
+        }
+        let live = stage.line.filter(|line| line.status() == Status::Fine).and_then(|line| track_reader::edge(line));
+        if let (None, true, Some(past)) = (stage.facts, self.is_placed, &mut self.past) {
+            // The answer says what the track is, and whoever brings it says that.
+            if self.held.is_some() || self.missing.len() >= MAX_MISSING {
+                return Served::Pending;
+            }
+            match past.poll(live, stage.coalescer, stage.desk) {
+                Read::Waiting => return Served::Pending,
+                Read::Group(group) => self.hold(group, stage),
+                Read::Stream { key, prev: _, first_frame: _ } => stage.coalescer.detach_pull(self.waiter, key, stage.desk.slab),
+                Read::Span { start: _, end: _ } | Read::Again => {}
+                // There may be more after it.
+                Read::Drop { start, end, permanent } => self.missing.push((start, end, permanent)),
+                Read::Refused { start, end } => self.missing.push((start, end, false)),
+                // Nobody has anything of it.
+                Read::Done => {
+                    if plan.head.is_none() {
+                        return self.fail(request::DOES_NOT_EXIST, stage);
+                    }
+                    if let Some(past) = self.past.take() {
+                        past.close(stage.coalescer, stage.desk);
+                    }
+                }
+            }
+            return Served::Again;
+        }
+        if let (false, Some(past)) = (self.is_placed, &mut self.past) {
+            match past.poll(live, stage.coalescer, stage.desk) {
+                Read::Span { start, end } => {
+                    self.is_placed = true;
+                    if start < end {
+                        plan.span = Some(Span { from: From::Key(start), end: Until::Before(end), order: Order::Ascending });
+                        self.plan = Some(plan);
+                    } else if plan.head.is_none() {
+                        return self.fail(request::INVALID_RANGE, stage);
+                    }
+                }
+                Read::Waiting => return Served::Pending,
+                Read::Again => return Served::Again,
+                Read::Group(group) => {
+                    // It never comes before the span.
+                    group.release(stage.desk.slab);
+                    return self.fail(request::INTERNAL_ERROR, stage);
+                }
+                Read::Stream { key, prev: _, first_frame: _ } => {
+                    stage.coalescer.detach_pull(self.waiter, key, stage.desk.slab);
+                    return self.fail(request::INTERNAL_ERROR, stage);
+                }
+                Read::Drop { start: _, end: _, permanent: _ } | Read::Refused { start: _, end: _ } | Read::Done => return self.fail(request::DOES_NOT_EXIST, stage),
+            }
+        }
+        let Some(facts) = stage.facts else {
+            return if self.past.is_some() { Served::Again } else { Served::Pending };
+        };
+        let mut reply = Reply::new(self.id, self.is_fill, &self.params, facts, stage.session.version());
+        if !reply.begin(plan, &self.params, false, stage.session, stage.port) {
+            return Served::Over;
+        }
+        'missing: for (start, end, is_known) in std::mem::take(&mut self.missing) {
+            reply.absent(start, end, is_known);
+        }
+        self.reply = Some(reply);
+        Served::Again
+    }
+
+    fn hold(&mut self, group: Group, stage: &mut Stage<'_, '_>) {
+        if let Some(before) = self.held.replace(group) {
+            before.release(stage.desk.slab);
+        }
+    }
+
+    /// Sends what is past, and then the head of the live group.
+    fn go_on(&mut self, plan: Plan, stage: &mut Stage<'_, '_>) -> Served {
+        let Some(reply) = &mut self.reply else { return Served::Over };
+        if reply.is_full(stage.port) {
+            return Served::Pending;
+        }
+        if let Some(group) = self.held.take() {
+            // The start of the live group is the last of it, and goes no further than the subscription begins.
+            let is_head = !matches!(&self.head, Head::Live);
+            let end = match plan.head {
+                Some(cut) if is_head => cut.frames,
+                _ => u64::MAX,
+            };
+            let sent = reply.frames(&group, end, stage.desk.slab, stage.port);
+            if sent == Ok(false) {
+                self.hold(group, stage);
+                return Served::Pending;
+            }
+            group.release(stage.desk.slab);
+            if sent.is_err() {
+                return self.fail(request::INTERNAL_ERROR, stage);
+            }
+            return if is_head { self.finish(stage) } else { Served::Again };
+        }
+        if let (Some(cut), Head::Asked | Head::Pulled(_)) = (plan.head, &self.head) {
+            return self.bring(cut, stage);
+        }
+        if let Some(past) = &mut self.past {
+            let live = stage.line.filter(|line| line.status() == Status::Fine).and_then(|line| track_reader::edge(line));
+            match past.poll(live, stage.coalescer, stage.desk) {
+                Read::Group(group) => self.hold(group, stage),
+                Read::Stream { key, prev: _, first_frame: _ } => stage.coalescer.detach_pull(self.waiter, key, stage.desk.slab),
+                Read::Span { start: _, end: _ } | Read::Again => {}
+                Read::Drop { start, end, permanent } => reply.absent(start, end, permanent),
+                Read::Refused { start, end } => reply.absent(start, end, false),
+                Read::Waiting => return Served::Pending,
+                Read::Done => {
+                    if let Some(past) = self.past.take() {
+                        past.close(stage.coalescer, stage.desk);
+                    }
+                }
+            }
+            return Served::Again;
+        }
+        let result = match plan.head {
+            None => Ok(true),
+            Some(cut) => match stage.line.and_then(|line| line.track()).filter(|track| reply.is_live(cut, track)) {
+                Some(track) => {
+                    let id = match track.next_group(&mut Reader::new(cut.key, None), stage.desk.now) {
+                        Next::Group(id) if id.key() == cut.key => Some(id),
+                        _ => None,
+                    };
+                    reply.head(cut, id, track, stage.desk.slab, stage.port)
+                }
+                None => {
+                    let end = cut.key.saturating_add(1);
+                    let span = Span { from: From::Key(cut.key), end: Until::Before(end), order: Order::Ascending };
+                    let mut past = Past::serve(self.waiter, span, ask_of(&self.params).priority);
+                    past.join(end);
+                    if let Some(before) = self.past.replace(past) {
+                        before.close(stage.coalescer, stage.desk);
+                    }
+                    self.head = Head::Asked;
+                    return Served::Again;
+                }
+            },
+        };
+        match result {
+            Ok(false) => Served::Pending,
+            Ok(true) => self.finish(stage),
+            Err(_) => self.fail(request::INTERNAL_ERROR, stage),
+        }
+    }
+
+    fn finish(&mut self, stage: &mut Stage<'_, '_>) -> Served {
+        if let Some(reply) = self.reply.take() {
+            reply.finish(stage.session, stage.port);
+        }
+        Served::Over
+    }
+
+    fn keep(&mut self, frame: Frame, stage: &mut Stage<'_, '_>) {
+        if let Some(before) = self.part.replace(frame) {
+            before.release(stage.desk.slab);
+        }
+    }
+
+    /// Nobody has the start of the live group. What went out of it already can't be taken back.
+    fn go_without(&mut self, start: u64, end: u64, permanent: bool, stage: &mut Stage<'_, '_>) -> Served {
+        match &mut self.reply {
+            Some(reply) if reply.next() == 0 => reply.absent(start, end, permanent),
+            _ => return self.fail(request::INTERNAL_ERROR, stage),
+        }
+        self.finish(stage)
+    }
+
+    /// Sends the start of the live group, as it comes from whoever has that.
+    fn bring(&mut self, cut: Cut, stage: &mut Stage<'_, '_>) -> Served {
+        let Some(reply) = &mut self.reply else { return Served::Over };
+        let Head::Pulled(prev) = self.head else {
+            let Some(past) = &mut self.past else { return self.fail(request::INTERNAL_ERROR, stage) };
+            let live = stage.line.filter(|line| line.status() == Status::Fine).and_then(|line| track_reader::edge(line));
+            match past.poll(live, stage.coalescer, stage.desk) {
+                Read::Group(group) => self.hold(group, stage),
+                Read::Stream { key: _, prev, first_frame: _ } => self.head = Head::Pulled(prev),
+                Read::Drop { start, end, permanent } => return self.go_without(start, end, permanent, stage),
+                Read::Refused { start, end } => return self.go_without(start, end, false, stage),
+                Read::Done => return self.fail(request::INTERNAL_ERROR, stage),
+                Read::Waiting => return Served::Pending,
+                Read::Span { start: _, end: _ } | Read::Again => {}
+            }
+            return Served::Again;
+        };
+        if let Some(frame) = self.part.take() {
+            let sent = reply.frame(cut.key, prev, &frame, stage.desk.slab, stage.port);
+            if sent == Ok(false) {
+                self.keep(frame, stage);
+                return Served::Pending;
+            }
+            frame.release(stage.desk.slab);
+            return if sent.is_ok() { Served::Again } else { self.fail(request::INTERNAL_ERROR, stage) };
+        }
+        if reply.next() >= cut.frames {
+            stage.coalescer.detach_pull(self.waiter, cut.key, stage.desk.slab);
+            return self.finish(stage);
+        }
+        let part = match stage.coalescer.next_pull_frame(self.waiter, cut.key, stage.desk.slab) {
+            PullStep::Pending => return Served::Pending,
+            // That one went from the live track.
+            PullStep::Frame { index, frame: _ } if index < reply.next() => return Served::Again,
+            PullStep::Frame { index: _, frame } => copy(frame, stage.desk.slab),
+            PullStep::End(state) => {
+                let is_said = reply.over(cut.key, state, stage.port).is_ok();
+                return if is_said { self.finish(stage) } else { self.fail(request::INTERNAL_ERROR, stage) };
+            }
+            PullStep::Skipped | PullStep::Evicted { .. } => None,
+        };
+        match part {
+            Some(frame) => {
+                self.keep(frame, stage);
+                Served::Again
+            }
+            None => self.fail(request::INTERNAL_ERROR, stage),
+        }
+    }
+}

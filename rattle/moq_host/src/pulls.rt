@@ -22,6 +22,8 @@ use crate::request::{Request, bounds};
 pub(crate) enum By {
     /// A subscription of moq-lite below 8, by [`Fetches`].
     Wire,
+    /// A session that answers it as a handler does.
+    Direct,
     /// The handler that the track has here.
     Here,
 }
@@ -34,6 +36,7 @@ pub(crate) enum Call {
     /// Its subscription is for this range instead of the first one.
     Bound { fetch: u64, range: Range },
     Update { fetch: u64, id: u64, priority: i8 },
+    Pause { fetch: u64, pause: Pause },
     /// Whoever brought it is done with that.
     Reset { fetch: u64 },
 }
@@ -132,6 +135,7 @@ impl Pulls {
                 }
                 self.pulls.get_mut(&fetch)?.range.take()
             }
+            By::Direct => None,
             By::Here => {
                 if before == Some(By::Here) {
                     return None;
@@ -153,24 +157,40 @@ impl Pulls {
         }
     }
 
+    pub(crate) fn by(&self, fetch: u64) -> Option<By> {
+        self.pulls.get(&fetch)?.by
+    }
+
+    /// Has a session answer a fetch. Returns what that is for: which groups, whether only where they start, and how urgent it is.
+    pub(crate) fn give_direct(&mut self, fetch: u64) -> Option<(Span, bool, i8)> {
+        self.give(fetch, By::Direct, None);
+        let pull = self.pulls.get(&fetch)?;
+        Some((pull.span, pull.is_probe, pull.priority))
+    }
+
+    /// What nobody was asked for yet is this now.
+    pub(crate) fn bound(&mut self, fetch: u64, range: Range) {
+        if let Some(Pull { range: Some(before), .. }) = self.pulls.get_mut(&fetch) {
+            *before = range;
+        }
+    }
+
+    /// Whoever answered a fetch is gone, and the coalescer opens it again for what is left. What that has already stays.
+    pub(crate) fn drop_pull(&mut self, fetch: u64) {
+        if let Some(Pull { by: Some(By::Wire), .. }) = self.pulls.get(&fetch) {
+            self.wire.cancel(fetch);
+            // Whoever is asked next must not hear of that.
+            self.sort(None);
+        }
+        self.pulls.remove(&fetch);
+    }
+
     /// Takes in what anyone but [`Pulls::wire`] answers. Whoever waited may have gone.
-    fn answer(&mut self, fetch: u64, answer: Answer, slab: &mut StreamSlab) {
+    pub(crate) fn answer(&mut self, fetch: u64, answer: Answer, slab: &mut StreamSlab) {
         if self.pulls.contains_key(&fetch) {
             self.answers.push_back((fetch, answer));
         } else {
             release_answer(answer, slab);
-        }
-    }
-
-    /// The session of a fetch is over, so another has to bring the rest. `range` is what that wasn't even asked for yet.
-    pub(crate) fn moved(&mut self, fetch: u64, range: Option<Range>, slab: &mut StreamSlab) {
-        let Some(range) = range else {
-            self.wire.moved(fetch, slab);
-            return;
-        };
-        if let Some(pull) = self.pulls.get_mut(&fetch) {
-            pull.range = Some(range);
-            self.calls.push_back(Call::Open { fetch });
         }
     }
 
@@ -179,7 +199,7 @@ impl Pulls {
         match self.pulls.get(&fetch).and_then(|pull| pull.by) {
             Some(By::Wire) => self.wire.failed(fetch, slab),
             Some(By::Here) => self.fail(fetch, slab),
-            None => self.answer(fetch, Answer::Failed, slab),
+            Some(By::Direct) | None => self.answer(fetch, Answer::Failed, slab),
         }
     }
 
@@ -332,6 +352,7 @@ impl FetchHandler for Pulls {
         }
         match pull.by {
             Some(By::Wire) => self.wire.update(fetch, priority),
+            Some(By::Direct) => self.calls.push_back(Call::Update { fetch, id: 0, priority }),
             Some(By::Here) if !pull.is_over => self.requests.push_back(Request::Update { fetch, priority }),
             _ => {}
         }
@@ -346,7 +367,7 @@ impl FetchHandler for Pulls {
                     self.forget(fetch);
                 }
             }
-            None => self.calls.push_back(Call::Reset { fetch }),
+            Some(By::Direct) | None => self.calls.push_back(Call::Reset { fetch }),
         }
     }
 
@@ -355,6 +376,7 @@ impl FetchHandler for Pulls {
         pull.pause = pause;
         match pull.by {
             Some(By::Wire) => self.wire.pause(fetch, pause),
+            Some(By::Direct) => self.calls.push_back(Call::Pause { fetch, pause }),
             Some(By::Here) if !pull.is_over => self.requests.push_back(match pause {
                 Pause::None => Request::More { fetch },
                 Pause::Opens => Request::Pause { fetch, is_all: false },

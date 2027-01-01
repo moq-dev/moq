@@ -64,7 +64,6 @@ pub mod done {
     pub const INTERNAL_ERROR: u64 = 0x0;
     pub const UNAUTHORIZED: u64 = 0x1;
     pub const TRACK_ENDED: u64 = 0x2;
-    pub const SUBSCRIPTION_ENDED: u64 = 0x3;
     pub const EXPIRED_AUTH_TOKEN: u64 = 0x7;
     pub const UPDATE_FAILED: u64 = 0x8;
     pub const MALFORMED_TRACK: u64 = 0x12;

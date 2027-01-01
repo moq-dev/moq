@@ -21,6 +21,8 @@ pub enum Out {
     /// that stopped, and the peer never gets more than that. By [`Outbox::wrote`] it says how many of `bytes` it took, not how
     /// many they became.
     Inflate { stream: u64, bytes: Vec<u8>, size: u32, is_last: bool },
+    /// The same, but nothing goes out: the peer doesn't get this frame, and those that follow it can't be inflated without it.
+    Prime { stream: u64, bytes: Vec<u8>, size: u32, is_last: bool },
     Fin { stream: u64 },
     /// Nothing more goes out on it. What was written before is still wanted, so a transport that has RESET_STREAM_AT uses that.
     Reset { stream: u64, code: u64 },
@@ -72,6 +74,13 @@ impl Outbox {
         self.start(stream)
     }
 
+    /// The same for whoever numbers its own streams, which have to be the ones that this would give.
+    pub fn open(&mut self, stream: u64) {
+        let next = if is_uni(stream) { &mut self.next_uni } else { &mut self.next_bi };
+        *next = stream.saturating_add(4).max(*next);
+        self.start(stream);
+    }
+
     fn start(&mut self, stream: u64) -> u64 {
         self.queue.push_back(Out::Open { stream });
         self.unsent.insert(stream, 0);
@@ -106,6 +115,12 @@ impl Outbox {
         let Some(unsent) = self.unsent.get_mut(&stream) else { return };
         *unsent = unsent.saturating_add(bytes.len());
         self.queue.push_back(Out::Inflate { stream, bytes, size, is_last });
+    }
+
+    pub fn prime(&mut self, stream: u64, bytes: Vec<u8>, size: u32, is_last: bool) {
+        let Some(unsent) = self.unsent.get_mut(&stream) else { return };
+        *unsent = unsent.saturating_add(bytes.len());
+        self.queue.push_back(Out::Prime { stream, bytes, size, is_last });
     }
 
     /// The transport took so many bytes.

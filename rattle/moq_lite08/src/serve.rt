@@ -64,6 +64,9 @@ pub enum Served {
     Pending,
     /// All is said. [Close](Serve::close) it.
     Over,
+    /// Nobody brings the track. [Close](Serve::close) it with the reason, which is `Unroutable` only if this node has no way to the
+    /// broadcast: the peer gives up all of that here then.
+    Lost,
 }
 
 /// Where live groups come from.
@@ -692,24 +695,22 @@ impl Sending {
     }
 }
 
+/// When `key` has outlived `delay` since a later group arrived at this hop. `None` for the latest group, which never expires.
+fn expires_at(key: u64, delay: Duration, track: &LiveTrack) -> Option<Instant> {
+    if track.frames(key).is_some() {
+        return track.stale_at(key, delay);
+    }
+    // It is below the live ring, so what counts is when the earliest group above it arrived.
+    let later = track.key_from(key.checked_add(1)?)?;
+    track.arrived_at(later)?.checked_add(delay)
+}
+
 /// Whether `key` has outlived `delay` since a later group arrived at this hop. The latest group never expires.
 fn is_expired(key: u64, delay: Duration, source: &Source<'_>, now: Instant) -> bool {
     match source {
         Source::Line(line) => {
             let Some(track) = line.track() else { return false };
-            if let Some(at) = track.stale_at(key, delay) {
-                return now >= at;
-            }
-            if track.frames(key).is_some() {
-                // Present in track and `stale_at` is `None`: this is the latest group.
-                return false;
-            }
-            // Key is below the live ring; check when the earliest group strictly above it arrived.
-            let Some(later) = key.checked_add(1).and_then(|next| track.key_from(next)) else { return false };
-            match track.arrived_at(later) {
-                Some(arrived) => now.saturating_duration_since(arrived) >= delay,
-                None => false,
-            }
+            expires_at(key, delay, track).is_some_and(|at| now >= at)
         }
         Source::Timing { track, .. } => match track.stale_at(key, delay) {
             Some(at) => now >= at,
@@ -744,6 +745,8 @@ struct Work {
     is_initialized: bool,
     is_answered: bool,
     past: Option<Past>,
+    /// What it answers once someone says what the track is.
+    known_span: Option<(u64, u64)>,
     past_done: bool,
     live: Option<LiveReader>,
     live_done: bool,
@@ -831,6 +834,7 @@ impl Serve {
             is_initialized: !has_live,
             is_answered: false,
             past,
+            known_span: None,
             past_done: false,
             live: None,
             live_done: !has_live,
@@ -864,6 +868,11 @@ impl Serve {
     /// Exposes the internal [`Past`] for `track_reader::pump` delivery.
     pub fn past(&mut self) -> Option<&mut Past> {
         self.work.past.as_mut()
+    }
+
+    /// The permit that it has until it is closed.
+    pub fn permit_id(&self) -> u64 {
+        self.permit.id()
     }
 
     pub fn priority(&self) -> i8 {
@@ -999,6 +1008,36 @@ impl Serve {
         }
     }
 
+    /// When to [step](Serve::next) it again though nothing happens before: a group of its own is too old then, or it no longer
+    /// waits for one that comes late.
+    pub fn due(&self, line: &Line) -> Option<Instant> {
+        let work = &self.work;
+        let mut first = match work.stop_passed_at {
+            Some(at) if !work.live_done => Some(at.saturating_add(work.stop_grace())),
+            _ => None,
+        };
+        let Some(track) = line.track() else { return first };
+        let mut keys = Vec::new();
+        for sending in work.sending.iter() {
+            if !sending.is_historical_live {
+                keys.push(sending.key);
+            }
+        }
+        if let Some(ready) = &work.pending_live {
+            keys.push(ready.key);
+        }
+        if let Some((id, _)) = &work.parked_live {
+            keys.push(id.key());
+        }
+        for key in keys {
+            let Some(at) = work.max_delay_for(key).and_then(|delay| expires_at(key, delay, track)) else { continue };
+            if first.is_none_or(|first| at < first) {
+                first = Some(at);
+            }
+        }
+        first
+    }
+
     /// Advances this subscription one step. Checks the active `ScopeView` permit before any outgoing write.
     pub fn next<T: Transport>(
         &mut self,
@@ -1043,6 +1082,7 @@ impl Serve {
             is_initialized: _,
             is_answered: _,
             past,
+            known_span: _,
             past_done: _,
             live: _,
             live_done: _,
@@ -1156,6 +1196,14 @@ impl Work {
         if key < threshold { None } else { millis(self.max_delay) }
     }
 
+    /// For how long it waits for the groups below a bounded end once one past that came.
+    fn stop_grace(&self) -> Duration {
+        match self.resolved_end {
+            Some(stop) => self.max_delay_for(stop.saturating_sub(1)).unwrap_or(STOP_GRACE),
+            None => STOP_GRACE,
+        }
+    }
+
     fn past_sending_cap(&self) -> usize
         ensures { result ≤ types.serve-MAX_SENDING }
     {
@@ -1164,6 +1212,22 @@ impl Work {
         } else {
             MAX_SENDING
         }
+    }
+
+    /// The live track has only the end of a group, since this node came to it late. Whoever has all of it brings that.
+    fn want_whole(&mut self, key: u64, stock: &mut Stock<'_, '_>) {
+        let end = key.saturating_add(1);
+        if !self.past_done {
+            if let Some(past) = &mut self.past {
+                past.want(key, end);
+                return;
+            }
+        }
+        let span = Span { from: span::Start::Key(key), end: span::End::Before(end), order: way(self.order) };
+        let mut past = Past::serve(self.waiter, span, self.priority);
+        past.join(end);
+        self.set_past(past, stock.coalescer, stock.desk);
+        self.past_done = false;
     }
 
     fn finish_past(&mut self) {
@@ -1468,6 +1532,7 @@ impl Work {
             match self.step_live(pass, stock, streams, out) {
                 Served::Again => return Served::Again,
                 Served::Over => return Served::Over,
+                Served::Lost => return Served::Lost,
                 Served::Pending => {}
             }
         }
@@ -1476,6 +1541,7 @@ impl Work {
             match self.step_past(pass, stock, streams, out) {
                 Served::Again => return Served::Again,
                 Served::Over => return Served::Over,
+                Served::Lost => return Served::Lost,
                 Served::Pending => {}
             }
         }
@@ -1552,20 +1618,17 @@ impl Work {
         out: &mut T,
     ) -> Served {
         let Some(source) = stock.source else {
-            self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-            return Served::Over;
+            return Served::Lost;
         };
         let Some(facts) = stock.facts else {
             if source.is_failed() {
-                self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-                return Served::Over;
+                return Served::Lost;
             }
             return Served::Pending;
         };
         let Some(latest) = source.live_key() else {
             if source.is_failed() {
-                self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-                return Served::Over;
+                return Served::Lost;
             }
             return Served::Pending;
         };
@@ -1823,7 +1886,10 @@ impl Work {
             self.finish_past();
             return Served::Again;
         };
-        let step = past.poll(stock.live, stock.coalescer, stock.desk);
+        let step = match self.known_span.take() {
+            Some((start, end)) => PastStep::Span { start, end },
+            None => past.poll(stock.live, stock.coalescer, stock.desk),
+        };
         match step {
             PastStep::Waiting => Served::Pending,
             PastStep::Again => Served::Again,
@@ -1832,8 +1898,9 @@ impl Work {
                     return Served::Again;
                 }
                 let Some(facts) = stock.facts else {
-                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-                    return Served::Over;
+                    // Moq-lite before 07 says what the track is on a stream of its own.
+                    self.known_span = Some((start, end));
+                    return Served::Pending;
                 };
                 let largest = if self.has_live {
                     stock.source.and_then(|s| s.live_key()).flatten().or_else(|| stock.largest.flatten())
@@ -1929,8 +1996,7 @@ impl Work {
                 }
                 let Some(facts) = stock.facts else {
                     group.release(stock.desk.slab);
-                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-                    return Served::Over;
+                    return Served::Lost;
                 };
                 let first = match self.start {
                     Start::Position { group: g, frame } if g == key => frame,
@@ -1963,8 +2029,7 @@ impl Work {
                 }
                 let Some(facts) = stock.facts else {
                     stock.coalescer.detach_pull(self.waiter, key, stock.desk.slab);
-                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-                    return Served::Over;
+                    return Served::Lost;
                 };
                 let first = match self.start {
                     Start::Position { group: g, frame } if g == key => frame.max(first_frame),
@@ -2003,8 +2068,7 @@ impl Work {
             }
             PastStep::Refused { start, end } => {
                 if !self.is_answered {
-                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-                    return Served::Over;
+                    return Served::Lost;
                 }
                 let (s, e) = self.clip_span(start, end);
                 if s < e {
@@ -2053,8 +2117,7 @@ impl Work {
             }
             let Some(live_edge_opt) = source.live_key() else {
                 if source.is_failed() {
-                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-                    return Served::Over;
+                    return Served::Lost;
                 }
                 return Served::Pending;
             };
@@ -2127,8 +2190,7 @@ impl Work {
                 && self.pending_live.is_none()
                 && self.pending_past.is_none()
             {
-                self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-                return Served::Over;
+                return Served::Lost;
             }
             return Served::Pending;
         }
@@ -2151,6 +2213,18 @@ impl Work {
             Next::Group(id) => {
                 let key = id.key();
                 self.pass_prev(id, live_low);
+                let from = match self.start {
+                    Start::Position { group, frame } if group == key => frame,
+                    _ => 0,
+                };
+                let (first, next) = match source.track().and_then(|track| track.frames(key)) {
+                    Some((first, next)) => (first.max(from), next),
+                    None => (from, from),
+                };
+                if first > from {
+                    self.want_whole(key, stock);
+                    return Served::Again;
+                }
                 if !self.take_ledger(key, live_low) {
                     return Served::Again;
                 }
@@ -2161,14 +2235,6 @@ impl Work {
                     }
                 }
                 self.recheck_live_done();
-                let from = match self.start {
-                    Start::Position { group, frame } if group == key => frame,
-                    _ => 0,
-                };
-                let (first, next) = match source.track().and_then(|track| track.frames(key)) {
-                    Some((first, next)) => (first.max(from), next),
-                    None => (from, from),
-                };
                 if next < first {
                     self.parked_live = Some((id, first));
                     return Served::Again;
@@ -2239,10 +2305,7 @@ impl Work {
                 self.live_done = true;
                 Served::Again
             }
-            Next::Closed => {
-                self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-                Served::Over
-            }
+            Next::Closed => Served::Lost,
             Next::Pending => {
                 // Poll source drops ONLY after `next_group` drains held groups, so merged Retryable spans never beat held groups.
                 if let Some(Dropped { start, end, permanent }) = source.next_drop(&mut self.drops) {
@@ -2272,7 +2335,7 @@ impl Work {
                 // If a group past `stop` arrived earlier and left unproven lower keys, wait until the grace period elapses
                 // (or `LiveTrack`'s ring moves past `stop`) before settling remaining gaps as `Retryable`.
                 if let Some(passed_at) = self.stop_passed_at {
-                    let grace = self.max_delay_for(stop.saturating_sub(1)).unwrap_or(STOP_GRACE);
+                    let grace = self.stop_grace();
                     let past_ring = live_low.is_some_and(|low| low >= stop);
                     if past_ring || stock.desk.now.saturating_duration_since(passed_at) >= grace {
                         let proven_floor = self.stop_proven_floor.unwrap_or(stop);
@@ -2288,8 +2351,7 @@ impl Work {
                     && self.pending_live.is_none()
                     && self.pending_past.is_none()
                 {
-                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
-                    return Served::Over;
+                    return Served::Lost;
                 }
                 Served::Pending
             }

@@ -17,7 +17,7 @@ use live_track::frame::Frame;
 use live_track::id::Id;
 use live_track::ring::TrackEnd;
 use live_track::track::{Compression, Info};
-use moq_wire_ietf::{Engine, Facts};
+use moq_wire_ietf::{Engine, Facts, Of, Table};
 use route_node::{Answer as Way, BroadcastRef, RouteId, RouteNode, Rules, ScopeId, TrackRef};
 use slab_store::store::{SliceRef, StreamSlab};
 use track_bridge::{Ask, Desk, Dropped, Finish, Opening, Start, Took, TrackBridge};
@@ -119,6 +119,7 @@ pub struct Entry {
 #[derive(Drop)]
 struct Home {
     facts: Facts,
+    compression: Compression,
     has_groups: bool,
     has_datagrams: bool,
     groups: BTreeMap<u64, Whole>,
@@ -159,6 +160,18 @@ pub struct Hub {
     pub now: Instant,
     /// The number of the next reader or fetch.
     next: u64,
+    /// How often a session had something to do with a track that wasn't lent to it, which must never be.
+    pub strays: u64,
+    /// What a session gets that has no track at hand. Whatever it puts there or releases to it is lost, so nothing may be.
+    spare: StreamSlab,
+}
+
+/// A hub as a session gets it. Whoever has a lock for each track lends them one by one, and so does this.
+#[derive(Drop)]
+pub struct Lending<'a> {
+    hub: &'a mut Hub,
+    /// `None` for all of them.
+    lent: Option<Vec<usize>>,
 }
 
 /// The number of a track's source or fetch among those of all tracks.
@@ -169,6 +182,12 @@ fn number(entry: usize, source: u64) -> u64 {
 /// The number of a track in the cache.
 fn shelf(entry: usize) -> u32 {
     u32::try_from(entry).unwrap_or(u32::MAX)
+}
+
+fn entry_of(of: Of) -> usize {
+    match of {
+        Of::Source(number) | Of::Fetch(number) => split(number).0,
+    }
 }
 
 fn split(number: u64) -> (usize, u64) {
@@ -192,8 +211,9 @@ fn drop_answer(answer: Answer, slab: &mut StreamSlab) {
 }
 
 impl Home {
-    fn new(facts: Facts, has_groups: bool, has_datagrams: bool) -> Home {
-        Home { facts, has_groups, has_datagrams, groups: BTreeMap::new(), open: Vec::new(), end: None }
+    fn new(facts: Facts, is_deflated: bool, has_groups: bool, has_datagrams: bool) -> Home {
+        let compression = if is_deflated { Compression::Deflate } else { Compression::None };
+        Home { facts, compression, has_groups, has_datagrams, groups: BTreeMap::new(), open: Vec::new(), end: None }
     }
 
     fn latest(&self) -> Option<u64> {
@@ -247,7 +267,9 @@ impl Hub {
         let mut routes = RouteNode::new(me, is_relay, now);
         let scope = routes.derive(None, Rules::new(Path::empty(), Prefixes::all()))?;
         Some(Hub {
-            slab: StreamSlab::new(256, 1 << 16),
+            // Room for a group that outgrows the window of a live track.
+            slab: StreamSlab::new(256, 1 << 18),
+            spare: StreamSlab::new(256, 1 << 16),
             shard: Shard::new(capacity),
             routes,
             scope,
@@ -258,12 +280,13 @@ impl Hub {
             lists: BTreeMap::new(),
             now,
             next: 1 << 40,
+            strays: 0,
         })
     }
 
     /// Whether nothing is left that somebody held.
     pub fn close(self) -> bool {
-        let Hub { mut slab, mut shard, mut routes, scope: _, entries, homes: _, broadcasts: _, woken, lists: _, now, next: _ } = self;
+        let Hub { mut slab, mut shard, mut routes, scope: _, entries, homes: _, broadcasts: _, woken, lists: _, now, next: _, strays, spare } = self;
         let mut woken = woken;
         let mut entries = entries;
         'entries: while let Some(entry) = entries.pop() {
@@ -276,7 +299,21 @@ impl Hub {
         woken.destroy_empty();
         shard.close(&mut slab);
         let usage = routes.usage();
-        slab.in_use() == 0 && usage.tracks == 0 && usage.tickets == 0 && usage.permits == 0
+        strays == 0 && spare.in_use() == 0 && slab.in_use() == 0 && usage.tracks == 0 && usage.tickets == 0 && usage.permits == 0
+    }
+
+    /// For a session to go on with, which gets this track.
+    pub fn lend(&mut self, of: Option<Of>) -> Lending<'_> {
+        let mut lent = Vec::new();
+        if let Some(of) = of {
+            lent.push(entry_of(of));
+        }
+        Lending { hub: self, lent: Some(lent) }
+    }
+
+    /// The same with all tracks, as only what never locks one can.
+    pub fn lend_all(&mut self) -> Lending<'_> {
+        Lending { hub: self, lent: None }
     }
 
     pub fn count(&mut self) -> u64 {
@@ -379,8 +416,8 @@ impl Hub {
         }
     }
 
-    pub fn make(&mut self, path: Path, name: String, facts: Facts, has_groups: bool, has_datagrams: bool) {
-        self.homes.insert((path, name), Home::new(facts, has_groups, has_datagrams));
+    pub fn make(&mut self, path: Path, name: String, facts: Facts, is_deflated: bool, has_groups: bool, has_datagrams: bool) {
+        self.homes.insert((path, name), Home::new(facts, is_deflated, has_groups, has_datagrams));
     }
 
     /// The numbers of those who read a track where it is made.
@@ -477,16 +514,18 @@ impl Hub {
             Start::Position { group, frame } => (group, frame),
         };
         let facts = home.facts.clone();
-        let live_key = home.latest().map(|latest| from.min(latest));
-        let end = home.end;
+        let largest = home.latest();
+        let live_key = largest.map(|latest| from.min(latest));
+        let (end, compression) = (home.end, home.compression);
         let mut groups = Vec::new();
         for (key, group) in home.groups.range(from..) {
             groups.push((group.clone(), home.open.contains(key)));
         }
-        let info = Info { compression: Compression::None, ext: self.ext(&facts) };
+        let info = Info { compression, ext: self.ext(&facts) };
         let opening = Opening {
             info,
             live_key,
+            largest,
             has_ended: end.is_some(),
             timescale: facts.timescale,
             max_age: facts.max_age,
@@ -734,8 +773,8 @@ impl Engine for Hub {
         &mut self.slab
     }
 
-    fn routes(&mut self) -> &mut RouteNode {
-        &mut self.routes
+    fn has(&self, _of: Of) -> bool {
+        true
     }
 
     fn opened(&mut self, source: u64, facts: &Facts, opening: Opening) {
@@ -863,6 +902,107 @@ impl Engine for Hub {
             Some(entry) => entry.upstream.answers.push_back((fetch, answer)),
             None => drop_answer(answer, &mut self.slab),
         }
+    }
+}
+
+impl Lending<'_> {
+    fn check(&mut self, of: Of) {
+        if !self.has(of) {
+            self.hub.strays = self.hub.strays.saturating_add(1);
+        }
+    }
+}
+
+impl Table for Lending<'_> {
+    fn routes(&mut self) -> &mut RouteNode {
+        &mut self.hub.routes
+    }
+}
+
+impl Engine for Lending<'_> {
+    fn slab(&mut self) -> &mut StreamSlab {
+        if self.lent.as_ref().map_or(false, |lent| lent.is_empty()) { &mut self.hub.spare } else { &mut self.hub.slab }
+    }
+
+    fn has(&self, of: Of) -> bool {
+        self.lent.as_ref().map_or(true, |lent| lent.contains(&entry_of(of)))
+    }
+
+    fn opened(&mut self, source: u64, facts: &Facts, opening: Opening) {
+        self.check(Of::Source(source));
+        self.hub.opened(source, facts, opening);
+    }
+
+    fn open(&mut self, source: u64, id: Id, first: u64) -> Took {
+        self.check(Of::Source(source));
+        self.hub.open(source, id, first)
+    }
+
+    fn frame(&mut self, source: u64, key: u64, frame: Frame) -> Took {
+        self.check(Of::Source(source));
+        self.hub.frame(source, key, frame)
+    }
+
+    fn end(&mut self, source: u64, key: u64, finish: Finish) {
+        self.check(Of::Source(source));
+        self.hub.end(source, key, finish);
+    }
+
+    fn drop_groups(&mut self, source: u64, dropped: Dropped) {
+        self.check(Of::Source(source));
+        self.hub.drop_groups(source, dropped);
+    }
+
+    fn finish(&mut self, source: u64, end: TrackEnd) {
+        self.check(Of::Source(source));
+        self.hub.finish(source, end);
+    }
+
+    fn closed(&mut self, source: u64) {
+        self.check(Of::Source(source));
+        self.hub.closed(source);
+    }
+
+    fn failed(&mut self, source: u64) {
+        self.check(Of::Source(source));
+        self.hub.failed(source);
+    }
+
+    fn datagrams_opened(&mut self, source: u64, facts: &Facts, ext: Option<SliceRef>) {
+        self.check(Of::Source(source));
+        self.hub.datagrams_opened(source, facts, ext);
+    }
+
+    fn datagram(&mut self, source: u64, datagram: Datagram) {
+        self.check(Of::Source(source));
+        self.hub.datagram(source, datagram);
+    }
+
+    fn datagrams_over(&mut self, source: u64, has_ended: bool) {
+        self.check(Of::Source(source));
+        self.hub.datagrams_over(source, has_ended);
+    }
+
+    fn listed(&mut self, list: u64, name: &str, facts: &Facts) {
+        self.hub.listed(list, name, facts);
+    }
+
+    fn unlisted(&mut self, list: u64, name: &str) {
+        self.hub.unlisted(list, name);
+    }
+
+    fn list_failed(&mut self, list: u64) {
+        self.hub.list_failed(list);
+    }
+
+    fn learned(&mut self, fetch: u64, facts: &Facts) {
+        self.check(Of::Fetch(fetch));
+        self.hub.learned(fetch, facts);
+    }
+
+    fn answer(&mut self, fetch: u64, answer: Answer) {
+        self.check(Of::Fetch(fetch));
+        self.hub.answer(fetch, answer);
     }
 }
 

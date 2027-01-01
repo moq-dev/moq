@@ -24,11 +24,11 @@ use route_node::{BadPath, RelayPath};
 use track_bridge::{Ask, Took};
 
 use crate::claims::{Claims, Wanted, wanted};
-use crate::engine::Engine;
+use crate::engine::{Engine, Of};
 use crate::facts::count;
 use crate::intake::Intake;
 use crate::listing::Names;
-use crate::pull::{Lane, LaneStep, Target, Tracked, held_prev, prev_floor};
+use crate::pull::{Lane, LaneStep, Tracked, held_prev, prev_floor};
 use crate::serve::say;
 use crate::table::Table;
 use crate::transport::{self, Half, Open, Streams, Transport};
@@ -264,6 +264,21 @@ impl<D: Dialect + Drop> Session<D> {
     /// A stream whose bytes may be taken now, though they weren't before. Offer them again, even if there are none.
     pub fn resumed(&mut self) -> Option<u64> {
         self.resumed.pop_front()
+    }
+
+    /// What comes on this stream is for this, once that is known. It goes on only while the engine [has](Engine::has) that, and so
+    /// does [`reset`](Session::reset).
+    pub fn of_stream(&self, stream: u64) -> Option<Of> {
+        self.of(&self.all.get(stream)?.role)
+    }
+
+    fn of(&self, role: &Role) -> Option<Of> {
+        match role {
+            Role::Sub(id) | Role::Early(id) => Some(self.subs.get(id)?.of),
+            Role::Lane(lane) => Some(lane.of),
+            Role::Cast(id) => Some(Of::Source(self.ears.get(id)?.source)),
+            _ => None,
+        }
     }
 
     // ---- What the transport has
@@ -651,6 +666,9 @@ impl<D: Dialect + Drop> Session<D> {
         engine: &mut E,
         out: &mut T,
     ) -> Step {
+        if !self.of(&it.role).map_or(true, |of| engine.has(of)) {
+            return Ok(Turn::Stuck);
+        }
         match &mut it.role {
             Role::New => {
                 let mut r = Decoder::new(*rest, FORM);
@@ -1037,7 +1055,7 @@ impl<D: Dialect + Drop> Session<D> {
             max_delay: count(ask.max_delay),
         };
         let stream = self.request(stream::SUBSCRIBE, &msg, Role::Sub(id), out)?;
-        self.subs.insert(id, Tracked::new(Target::Sub(source), stream, mode, start, end));
+        self.subs.insert(id, Tracked::new(Of::Source(source), stream, mode, start, end));
         self.by_stream.insert(stream, id);
         Some(stream)
     }
@@ -1089,7 +1107,7 @@ impl<D: Dialect + Drop> Session<D> {
             max_delay: None,
         };
         let stream = self.request(stream::SUBSCRIBE, &msg, Role::Sub(id), out)?;
-        self.subs.insert(id, Tracked::new(Target::Pull(fetch), stream, mode, start, end));
+        self.subs.insert(id, Tracked::new(Of::Pull(fetch), stream, mode, start, end));
         self.by_stream.insert(stream, id);
         Some(stream)
     }
@@ -1161,6 +1179,11 @@ impl<D: Dialect + Drop> Session<D> {
         if sub.mode.is_info() {
             return Err(Fault::Stream(StreamError::MalformedTrack));
         }
+        if !engine.has(sub.of) {
+            sub.lanes.insert(it.stream);
+            it.role = Role::Early(group.id);
+            return Ok(Turn::Stuck);
+        }
         let Some(facts) = &sub.facts else {
             sub.lanes.insert(it.stream);
             sub.paused.insert(it.stream);
@@ -1188,9 +1211,9 @@ impl<D: Dialect + Drop> Session<D> {
             return Err(Fault::Stream(StreamError::MalformedTrack));
         };
         *rest = r.rest();
-        let target = sub.target;
-        match target {
-            Target::Sub(source) => {
+        let of = sub.of;
+        match of {
+            Of::Source(source) => {
                 if engine.open(source, named_id, group.first) == Took::Stop {
                     let floor = prev_floor(group.prev, group.key);
                     let top = group.key.saturating_add(1);
@@ -1206,7 +1229,7 @@ impl<D: Dialect + Drop> Session<D> {
                     return Err(Fault::Stream(StreamError::Cancel));
                 }
             }
-            Target::Pull(fetch) => {
+            Of::Pull(fetch) => {
                 engine.answer(
                     fetch,
                     fetch_coalesce::handler::Answer::GroupOpen {
@@ -1221,7 +1244,7 @@ impl<D: Dialect + Drop> Session<D> {
         sub.paused.remove(&it.stream);
         let shape = facts.shape(sub.mode.is_timing(), group.has_ext);
         let intake = Intake::new(group.key, shape, group.first);
-        it.role = Role::Lane(Lane { id: group.id, target, key: group.key, prev: group.prev, intake });
+        it.role = Role::Lane(Lane { id: group.id, of, key: group.key, prev: group.prev, intake });
         Ok(Turn::Again)
     }
 

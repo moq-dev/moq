@@ -2,16 +2,18 @@
 
 use std::collections::VecDeque;
 
+use fetch_coalesce::span::{End as Until, Order as Way, Span, Start};
+use group_cache::group::Group;
 use kio::clock::Instant;
-use live_datagrams::{LiveDatagrams, Next as Sent, Reader as Ears};
+use live_datagrams::{Datagram as Kept, LiveDatagrams, Next as Sent, Reader as Ears};
 use live_track::frame::Payload;
 use live_track::id::Id;
 use live_track::reader::{Cursor, Next, Reader};
 use live_track::ring::{Cause, End};
-use live_track::track::{LiveTrack, Step};
+use live_track::track::{Compression, LiveTrack, Step};
 use moq_coding::coding::{EncodeError, Encoder};
 use moq_wire_ietf_data::datagram::Datagram;
-use moq_wire_ietf_data::{props, subgroup};
+use moq_wire_ietf_data::subgroup;
 use moq_wire_ietf_session::{Answer, Open, Rank, Session, Transport};
 use moq_wire_ietf_wire::filter::{Filter, Last, Location, Order};
 use moq_wire_ietf_wire::params::Params;
@@ -19,8 +21,10 @@ use moq_wire_ietf_wire::{Version, error::done, error::request, error::stream};
 use slab_store::store::StreamSlab;
 use track_bridge::{Line, Status};
 
+use crate::behind::{Behind, finish as end_group};
 use crate::facts::{DEFAULT_PRIORITY, Facts};
 use crate::place::{Places, gap, properties};
+use crate::reply::filled;
 
 /// The most groups that one step passes over.
 const MAX_STEPS: usize = 64;
@@ -50,9 +54,48 @@ pub(crate) fn rank(subscriber: u8, publisher: u8, order: Order, key: u64) -> Ran
     Rank { subscriber, publisher, group }
 }
 
+/// How the bytes of a frame get to the peer.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub(crate) enum How {
+    Plain,
+    /// The host inflates them to so many.
+    Inflated(u32),
+    /// The same, but only for those that follow. The peer doesn't get these.
+    Primed(u32),
+}
+
+impl How {
+    /// How a frame goes out, and how long it is then.
+    pub(crate) fn of(len: u32, inflated_size: Option<u32>) -> Result<(How, u32), EncodeError> {
+        match inflated_size {
+            None => Ok((How::Plain, len)),
+            Some(size) if len > 0 || size == 0 => Ok((How::Inflated(size), size)),
+            // Nothing inflates to that.
+            Some(_) => Err(EncodeError::InvalidState),
+        }
+    }
+
+    /// The same frame, for a peer that has no use for it. `None` if none that follow need it.
+    pub(crate) fn primed(self) -> Option<How> {
+        match self {
+            How::Plain => None,
+            How::Inflated(size) | How::Primed(size) => Some(How::Primed(size)),
+        }
+    }
+
+    pub(crate) fn write<T: Transport>(self, stream: u64, bytes: &[u8], is_last: bool, out: &mut T) {
+        match self {
+            How::Plain => out.write(stream, bytes),
+            How::Inflated(size) => out.inflate(stream, bytes, size, is_last),
+            How::Primed(size) => out.prime(stream, bytes, size, is_last),
+        }
+    }
+}
+
 /// Writes what is left of a payload while the stream has room. True once that is all.
 pub(crate) fn write<T: Transport>(
     payload: &Payload,
+    how: How,
     piece: &mut usize,
     stream: u64,
     slab: &StreamSlab,
@@ -63,10 +106,10 @@ pub(crate) fn write<T: Transport>(
         if out.is_full(stream) {
             return false;
         }
-        if let Some(bytes) = slab.get(it) {
-            out.write(stream, bytes);
-        }
         *piece = piece.saturating_add(1);
+        if let Some(bytes) = slab.get(it) {
+            how.write(stream, bytes, payload.piece(*piece).is_none(), out);
+        }
     }
     false
 }
@@ -78,8 +121,9 @@ struct Sending {
     stream: u64,
     writer: subgroup::Writer,
     places: Places,
-    /// The next frame.
+    /// The next frame, and the first one that the peer gets. It gets none of those before, which only serve to inflate the others.
     next: u64,
+    from: u64,
     /// How many pieces of it went already, once its header did.
     piece: Option<usize>,
 }
@@ -123,6 +167,16 @@ pub fn edge(line: &Line, is_timed: bool) -> Edge {
     Edge::Empty
 }
 
+/// Whether the newest group of a track that has ended is on its way, so that [`edge`] is still to know its newest object.
+pub fn is_coming(line: &Line, now: Instant) -> bool {
+    let (Some(Some(latest)), Some(track)) = (line.live_key(), line.track()) else { return false };
+    match track.next_group(&mut Reader::new(latest, None), now) {
+        Next::Pending => true,
+        Next::Group(id) => id.key() == latest && track.end_of(latest).is_none(),
+        Next::Skipped(_) | Next::Dropped { .. } | Next::End(_) | Next::Closed => false,
+    }
+}
+
 /// Where the last one of so many frames is.
 fn locate(track: &LiveTrack, key: u64, frames: u64, is_timed: bool) -> Option<Cut> {
     let mut places = Places::new(key, is_timed);
@@ -155,11 +209,18 @@ pub struct Serve {
     /// `None` until it is answered, and while the peer pauses it.
     reader: Option<Reader>,
     cut: Option<Cut>,
+    /// Nothing will say where the newest object is, so there may as well be none.
+    is_blind: bool,
     /// It gets the newest group from the object after that one on.
     has_tail: bool,
     /// The last group that it wants.
     last: Option<u64>,
     sending: VecDeque<Sending>,
+    /// Its owner still brings groups that were over when it began, which end before this one, and those of these under way.
+    until: Option<u64>,
+    behind: Vec<Behind>,
+    /// A fill brings the groups from the first of these to before the second.
+    filled: (u64, u64),
     streams: u64,
     is_over: bool,
 }
@@ -180,9 +241,13 @@ impl Serve {
             is_answered: false,
             reader: None,
             cut: None,
+            is_blind: false,
             has_tail: false,
             last: None,
             sending: VecDeque::new(),
+            until: None,
+            behind: Vec::new(),
+            filled: (0, 0),
             streams: 0,
             is_over: false,
         })
@@ -208,15 +273,98 @@ impl Serve {
         self.params.forward == Some(false)
     }
 
+    /// Answers it even if nobody knows where the newest object is. For a track whose datagrams wait for that, and whose upstream
+    /// only says it with a group.
+    pub fn go_blind(&mut self) {
+        self.is_blind = true;
+    }
+
     /// Another stream was opened for it: that of a fill.
     pub fn filled(&mut self) {
         self.streams = self.streams.saturating_add(1);
     }
 
+    /// The groups that the peer named and that were over when this began, for an owner that can bring them. They go out with
+    /// [`group`](Serve::group), and until the owner is [done](Serve::caught_up) with them the subscription doesn't end. Without
+    /// that the peer gets those that the track still has. Only for one that was just [answered](Serve::is_answered). Those that a
+    /// fill brings aren't among them.
+    pub fn behind(&mut self) -> Option<Span> {
+        let (Some(cut), Some(reader)) = (self.cut, &self.reader) else { return None };
+        let mut from = reader.low();
+        if from >= cut.key {
+            return None;
+        }
+        let mut end = self.last.map_or(cut.key, |last| cut.key.min(last.saturating_add(1)));
+        self.reader = Some(Reader::new(cut.key, None));
+        if let (Some(fill), Some((first, next))) = (&self.params.fill, filled(&self.params, Some(cut), self.facts.timescale > 0)) {
+            // What there is of the newest one comes with that, unless it ends before.
+            self.has_tail = first <= cut.key && next >= cut.key && !matches!(fill.filter.or(self.params.filter), Some(Filter::Range { last: Some(_), .. }));
+            self.filled = (first, next);
+            if first <= from {
+                from = from.max(next);
+            }
+            if next >= end {
+                end = end.min(first);
+            }
+        }
+        if from >= end {
+            return None;
+        }
+        self.until = Some(end);
+        Some(Span { from: Start::Key(from), end: Until::Before(end), order: Way::Ascending })
+    }
+
+    /// Whether the peer still wants what is [behind](Serve::behind).
+    pub fn is_behind(&self) -> bool {
+        self.until.is_some()
+    }
+
+    /// Nothing more comes of that.
+    pub fn caught_up<T: Transport>(&mut self, out: &mut T) {
+        self.until = None;
+        for behind in std::mem::take(&mut self.behind) {
+            if let Some(stream) = behind.stream {
+                out.reset(stream, stream::CANCELLED);
+            }
+        }
+    }
+
+    /// Sends one of the groups behind, or as much of it as there is room for. True once that is all. Its owner brings each again
+    /// until that, and others in the meantime, since each has a stream of its own. It may bring no more at once than it can hold.
+    pub fn group<T: Transport>(
+        &mut self,
+        group: &Group,
+        slab: &StreamSlab,
+        session: &mut Session,
+        out: &mut T,
+    ) -> Result<bool, EncodeError> {
+        let key = group.key();
+        if self.until.is_none() || self.is_over || self.filled.0 <= key && key < self.filled.1 {
+            return Ok(true);
+        }
+        let mut behind = match self.behind.iter().position(|it| it.key == key) {
+            Some(at) => self.behind.swap_remove(at),
+            None => {
+                if self.last.map_or(false, |last| key > last) || self.reader.is_none() {
+                    return Ok(true);
+                }
+                let (stream, writer) = self.header(key, true, true, session, out)?;
+                Behind::new(key, self.facts.timescale > 0, stream, writer)
+            }
+        };
+        let result = behind.send(group, &self.facts, self.version, slab, out);
+        match (&result, behind.stream) {
+            (Ok(false), _) => self.behind.push(behind),
+            (Err(_), Some(stream)) => out.reset(stream, stream::INTERNAL_ERROR),
+            _ => {}
+        }
+        result
+    }
+
     /// Finds where it begins, which is `None` until the track says that.
     fn join(&mut self, line: &Line, is_timed: bool) -> Option<Reader> {
         let (cut, live) = match edge(line, is_timed) {
-            Edge::Unknown if line.has_ended() && line.track().is_some() => (None, 0),
+            Edge::Unknown if self.is_blind || line.has_ended() && line.track().is_some() => (None, 0),
             Edge::Unknown => return None,
             Edge::Empty => (None, 0),
             Edge::At(cut) => (Some(cut), cut.key),
@@ -296,6 +444,11 @@ impl Serve {
             for sending in self.sending.iter() {
                 out.rank(sending.stream, self.rank(sending.id.key()));
             }
+            for behind in self.behind.iter() {
+                if let Some(stream) = behind.stream {
+                    out.rank(stream, self.rank(behind.key));
+                }
+            }
         }
         let was_paused = self.is_paused();
         if params.forward.is_some() {
@@ -319,6 +472,7 @@ impl Serve {
         for sending in std::mem::take(&mut self.sending) {
             out.reset(sending.stream, stream::CANCELLED);
         }
+        self.caught_up(out);
     }
 
     fn rank(&self, key: u64) -> Rank {
@@ -333,6 +487,13 @@ impl Serve {
 
     /// The peer has no use for one of its streams. False if it has none of this number.
     pub fn stopped<T: Transport>(&mut self, stream: u64, out: &mut T) -> bool {
+        'behind: for behind in self.behind.iter_mut() {
+            if behind.stream == Some(stream) {
+                behind.stream = None;
+                out.reset(stream, stream::CANCELLED);
+                return true;
+            }
+        }
         let Some(at) = self.sending.iter().position(|it| it.stream == stream) else { return false };
         self.sending.remove(at);
         out.reset(stream, stream::CANCELLED);
@@ -341,6 +502,7 @@ impl Serve {
 
     /// Ends the subscription, whose streams have to be over.
     fn finish<T: Transport>(&mut self, status: u64, session: &mut Session, out: &mut T) -> Served {
+        self.caught_up(out);
         session.done(self.id, status, self.streams, out);
         self.end()
     }
@@ -365,7 +527,10 @@ impl Serve {
             }
             return self.begin(line, facts, session, out);
         }
-        let Some(track) = line.track() else { return Served::Pending };
+        let Some(track) = line.track() else {
+            // It was answered before anyone knew of groups, and now nobody has any.
+            return if line.status() == Status::Failed { self.finish(done::INTERNAL_ERROR, session, out) } else { Served::Pending };
+        };
         let mut is_busy = false;
         for _ in 0..self.sending.len() {
             let Some(mut sending) = self.sending.pop_front() else { break };
@@ -394,7 +559,7 @@ impl Serve {
                 }
                 Next::Skipped(_) | Next::Dropped { .. } => {}
                 Next::End(_) => {
-                    if self.sending.is_empty() {
+                    if self.sending.is_empty() && self.until.is_none() {
                         return self.finish(done::TRACK_ENDED, session, out);
                     }
                     has_more = false;
@@ -405,15 +570,13 @@ impl Serve {
                     return self.finish(done::INTERNAL_ERROR, session, out);
                 }
                 Next::Pending => {
-                    if self.sending.is_empty() {
+                    if self.sending.is_empty() && self.until.is_none() {
                         if line.status() == Status::Failed {
                             return self.finish(done::INTERNAL_ERROR, session, out);
                         }
                         if self.last.map_or(false, |last| track.live_key().map_or(false, |live| live > last)) {
-                            // Later drafts have no word for that, and a peer takes any other for an error.
-                            let is_new = self.version.since(20);
-                            let status = if is_new { done::TRACK_ENDED } else { done::SUBSCRIPTION_ENDED };
-                            return self.finish(status, session, out);
+                            // Only draft 18 has another word for that, which moq-net takes for an error there, too.
+                            return self.finish(done::TRACK_ENDED, session, out);
                         }
                     }
                     has_more = false;
@@ -424,7 +587,33 @@ impl Serve {
         if is_busy || has_more { Served::Again } else { Served::Pending }
     }
 
-    /// Opens the stream of a group.
+    /// Begins the stream of a group.
+    fn header<T: Transport>(
+        &mut self,
+        key: u64,
+        has_properties: bool,
+        has_first: bool,
+        session: &mut Session,
+        out: &mut T,
+    ) -> Result<(u64, subgroup::Writer), EncodeError> {
+        let header = subgroup::Header {
+            alias: self.id,
+            group: key,
+            // It is the track's.
+            priority: None,
+            has_properties,
+            has_end: false,
+            has_first,
+        };
+        let mut w = Encoder::new(Vec::new(), self.version.form());
+        let writer = subgroup::Writer::new(header, &mut w)?;
+        self.streams = self.streams.saturating_add(1);
+        let stream = session.open(Open::Data(self.rank(key)), out);
+        out.write(stream, &w.finish());
+        Ok((stream, writer))
+    }
+
+    /// Sends a group of the live track from here on.
     fn open<T: Transport>(
         &mut self,
         id: Id,
@@ -449,22 +638,17 @@ impl Serve {
                 }
             }
         }
+        let from = next;
+        if track.compression() == Compression::Deflate {
+            if first > 0 {
+                // Nobody can inflate the rest of a group without its start. Whoever began before that went has what it needs.
+                return Err(EncodeError::InvalidState);
+            }
+            next = 0;
+        }
         let has_properties = is_timed || self.facts.ext.is_some() || gap(id).is_some();
-        let header = subgroup::Header {
-            alias: self.id,
-            group: key,
-            // It is the track's.
-            priority: None,
-            has_properties,
-            has_end: false,
-            has_first: next == 0,
-        };
-        let mut w = Encoder::new(Vec::new(), self.version.form());
-        let writer = subgroup::Writer::new(header, &mut w)?;
-        self.streams = self.streams.saturating_add(1);
-        let stream = session.open(Open::Data(self.rank(key)), out);
-        out.write(stream, &w.finish());
-        self.sending.push_back(Sending { id, stream, writer, places, next, piece: None });
+        let (stream, writer) = self.header(key, has_properties, from == 0, session, out)?;
+        self.sending.push_back(Sending { id, stream, writer, places, next, from, piece: None });
         Ok(())
     }
 
@@ -477,7 +661,7 @@ impl Serve {
         now: Instant,
         out: &mut T,
     ) -> Result<Going, EncodeError> {
-        let Sending { id, stream, writer, places, next, piece } = sending;
+        let Sending { id, stream, writer, places, next, from, piece } = sending;
         if out.is_full(*stream) {
             return Ok(Going::Wait);
         }
@@ -485,16 +669,19 @@ impl Serve {
         let mut w = Encoder::new(Vec::new(), self.version.form());
         match track.next_frame(&mut cursor, now, None) {
             Step::Frame { frame, .. } => {
-                if piece.is_none() {
+                let (mut how, len) = How::of(frame.payload.len(), frame.inflated_size)?;
+                if *next < *from {
+                    how = how.primed().ok_or(EncodeError::InvalidState)?;
+                } else if piece.is_none() {
                     let (object, tie) = places.place(frame.ts);
                     let group_gap = if *next == 0 { gap(*id) } else { None };
-                    let from = self.facts.version();
-                    let list = properties(frame.ext.as_ref(), from, self.version, group_gap, tie, slab);
-                    writer.object(object, &list, frame.payload.len(), &mut w)?;
+                    let ours = self.facts.version();
+                    let list = properties(frame.ext.as_ref(), ours, self.version, group_gap, tie, slab);
+                    writer.object(object, &list, len, &mut w)?;
                     out.write(*stream, &w.finish());
                 }
                 let mut at = piece.unwrap_or(0);
-                if write(&frame.payload, &mut at, *stream, slab, out) {
+                if write(&frame.payload, how, &mut at, *stream, slab, out) {
                     *piece = None;
                     *next = next.saturating_add(1);
                 } else {
@@ -504,14 +691,7 @@ impl Serve {
             }
             Step::Pending => Ok(Going::Wait),
             Step::End(End::Complete { end_ts }) => {
-                if let (Some(ts), true) = (end_ts, self.facts.timescale > 0) {
-                    let (object, tie) = places.place(ts);
-                    let fin = props::Object { tie, is_fin: true, ..props::Object::default() };
-                    writer.object(object, &fin.write(self.version).unwrap_or(Vec::new()), 0, &mut w)?;
-                }
-                writer.end(places.next(), false, &mut w)?;
-                out.write(*stream, &w.finish());
-                out.finish(*stream);
+                end_group(writer, places, end_ts.filter(|_| self.facts.timescale > 0), self.version, *stream, out)?;
                 Ok(Going::Over)
             }
             Step::End(End::Incomplete(Cause::Declared | Cause::Closed)) => {
@@ -543,15 +723,68 @@ enum Going {
     Over,
 }
 
-/// The datagrams of a track, for a peer that asked for the track.
+/// Says the datagrams of a track to a peer that asked for the track. Its owner reads them.
 #[derive(Drop)]
-pub struct Datagrams {
+pub struct Carrier {
     id: u64,
     version: Version,
     facts: Facts,
-    reader: Ears,
     /// The group of the last one.
     last: Option<u64>,
+}
+
+impl Carrier {
+    /// Of those beside the groups of a request that a [`Serve`] answers.
+    pub fn beside(id: u64, facts: &Facts, version: Version) -> Carrier {
+        Carrier { id, version, facts: facts.clone(), last: None }
+    }
+
+    /// Answers the request of a track that has no groups. `None` if it is gone, or if we can't say what the track is.
+    pub fn accept<T: Transport>(id: u64, params: &Params, facts: &Facts, session: &mut Session, out: &mut T) -> Option<Carrier> {
+        let version = session.version();
+        let Some(properties) = said(facts, params, version) else {
+            session.refuse(id, request::UNSUPPORTED_EXTENSION, out);
+            return None;
+        };
+        if !session.accept(id, Answer::Subscribed { alias: id, params: Params::default(), properties }, out) {
+            return None;
+        }
+        Some(Carrier::beside(id, facts, version))
+    }
+
+    pub fn send<T: Transport>(&mut self, datagram: &Kept, slab: &StreamSlab, out: &mut T) {
+        // Each is a group of its own, so two at the same time can't both have that as their number.
+        let group = match self.last {
+            Some(last) => datagram.ts.max(last.saturating_add(1)),
+            None => datagram.ts,
+        };
+        self.last = Some(group);
+        let tie = if self.facts.timescale > 0 { group.saturating_sub(datagram.ts) } else { 0 };
+        let list = properties(datagram.ext.as_ref(), self.facts.version(), self.version, None, tie, slab);
+        let payload = match &datagram.payload {
+            Some(payload) => slab.get(payload).unwrap_or(&[]),
+            None => &[],
+        };
+        let object = Datagram {
+            alias: self.id,
+            group,
+            object: 0,
+            priority: None,
+            is_end: false,
+            properties: &list,
+            payload: Some(payload),
+        };
+        if let Ok(bytes) = object.write(self.version) {
+            out.datagram(&bytes);
+        }
+    }
+}
+
+/// The datagrams of a track, for a peer that asked for the track.
+#[derive(Drop)]
+pub struct Datagrams {
+    carrier: Carrier,
+    reader: Ears,
     is_alone: bool,
 }
 
@@ -559,7 +792,7 @@ impl Datagrams {
     /// Those beside the groups of a request that a [`Serve`] answers. That one says when the request is over.
     pub fn beside(id: u64, track: &LiveDatagrams, facts: &Facts, version: Version) -> Datagrams {
         // moq-transport has no word for how long one may wait, so none is too old.
-        Datagrams { id, version, facts: facts.clone(), reader: track.reader(None), last: None, is_alone: false }
+        Datagrams { carrier: Carrier::beside(id, facts, version), reader: track.reader(None), is_alone: false }
     }
 
     /// Answers the request of a track that has no groups. `None` if it is gone, or if we can't say what the track is.
@@ -571,15 +804,8 @@ impl Datagrams {
         session: &mut Session,
         out: &mut T,
     ) -> Option<Datagrams> {
-        let version = session.version();
-        let Some(properties) = said(facts, params, version) else {
-            session.refuse(id, request::UNSUPPORTED_EXTENSION, out);
-            return None;
-        };
-        if !session.accept(id, Answer::Subscribed { alias: id, params: Params::default(), properties }, out) {
-            return None;
-        }
-        Some(Datagrams { is_alone: true, ..Datagrams::beside(id, track, facts, version) })
+        let carrier = Carrier::accept(id, params, facts, session, out)?;
+        Some(Datagrams { carrier, reader: track.reader(None), is_alone: true })
     }
 
     /// Sends the next one.
@@ -593,30 +819,7 @@ impl Datagrams {
     ) -> Served {
         match track.poll(&mut self.reader, now) {
             Sent::Got { datagram, .. } => {
-                // Each is a group of its own, so two at the same time can't both have that as their number.
-                let group = match self.last {
-                    Some(last) => datagram.ts.max(last.saturating_add(1)),
-                    None => datagram.ts,
-                };
-                self.last = Some(group);
-                let tie = if self.facts.timescale > 0 { group.saturating_sub(datagram.ts) } else { 0 };
-                let list = properties(datagram.ext.as_ref(), self.facts.version(), self.version, None, tie, slab);
-                let payload = match &datagram.payload {
-                    Some(payload) => slab.get(payload).unwrap_or(&[]),
-                    None => &[],
-                };
-                let object = Datagram {
-                    alias: self.id,
-                    group,
-                    object: 0,
-                    priority: None,
-                    is_end: false,
-                    properties: &list,
-                    payload: Some(payload),
-                };
-                if let Ok(bytes) = object.write(self.version) {
-                    out.datagram(&bytes);
-                }
+                self.carrier.send(datagram, slab, out);
                 Served::Again
             }
             Sent::Lost(_) => Served::Again,
@@ -628,7 +831,7 @@ impl Datagrams {
 
     fn end<T: Transport>(&self, status: u64, session: &mut Session, out: &mut T) -> Served {
         if self.is_alone {
-            session.done(self.id, status, 0, out);
+            session.done(self.carrier.id, status, 0, out);
         }
         Served::Over
     }

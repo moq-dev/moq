@@ -5,9 +5,7 @@ mod net;
 use std::collections::BTreeMap;
 
 use moq_host::{End, Finish, Got, Governor, Origin, Prev, Since, Track, Wrote};
-use net::{Net, Random};
-
-const VERSIONS: std::ops::RangeInclusive<u64> = if cfg!(miri) { 7..=7 } else { 1..=7 };
+use net::{Net, Random, VERSIONS, few};
 
 fn hub(version: u64, budget: u64) -> Net {
 	let mut net = Net::new(4);
@@ -28,8 +26,9 @@ fn close(mut net: Net) {
 
 /// With nothing to cache, whoever reads what is live still gets it, also two of them at once, and so does whoever wants what is over.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn without_a_budget_everything_still_gets_through() {
-	for version in VERSIONS {
+	for version in few(VERSIONS.iter().copied()) {
 		let mut net = hub(version, 0);
 		let number = net.nodes[0].create("room", "cam", "video", false);
 		let readers = [2, 3].map(|at| (at, net.nodes[at].subscribe("room", "video")));

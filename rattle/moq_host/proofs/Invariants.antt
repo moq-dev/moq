@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.moq_host.crate.given use cast-impl-Parts-close-given, governor-impl-Governor-close-given, list-impl-Parts-close-given, pulls-impl-Pulls-close-given, track-impl-Parts-close-given, track-settle-given, viewer-impl-Viewer-close-given
+from Rattle.moq_host.crate.given use cast-impl-Parts-close-given, eight-impl-Eight-end-given, governor-impl-Governor-close-given, list-impl-Parts-close-given, object-impl-Behind-close-given, object-impl-Object-close-given, pulls-impl-Pulls-close-given, track-impl-Parts-close-given, track-settle-given, viewer-impl-Viewer-close-given
 from RattleGenerated.Prelude use length, ⊤
 
 abbrev pub track-settle {𝓁} : track-settle-given {𝓁, _}
@@ -40,6 +40,26 @@ cast-impl-Parts-close = record {
   places-measure = λ now. length now.places;
   asking = λ now. ⊤;
   asking-measure = λ now. length now.asking;
+}
+
+abbrev pub eight-impl-Eight-end {𝓁} : eight-impl-Eight-end-given {𝓁, _}
+eight-impl-Eight-end = record {
+  waiting = λ now. ⊤;
+  waiting-measure = λ now. length now.halves;
+  halves = λ now. ⊤;
+  halves-measure = λ now. length now.halves;
+}
+
+abbrev pub object-impl-Behind-close {𝓁} : object-impl-Behind-close-given {𝓁, _}
+object-impl-Behind-close = record {
+  held = λ now. ⊤;
+  held-measure = λ now. length now.held;
+}
+
+abbrev pub object-impl-Object-close {𝓁} : object-impl-Object-close-given {𝓁, _}
+object-impl-Object-close = record {
+  fills = λ now. ⊤;
+  fills-measure = λ now. length now.fills;
 }
 
 abbrev pub list-impl-Parts-close {𝓁} : list-impl-Parts-close-given {𝓁, _}

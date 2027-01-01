@@ -2,19 +2,32 @@
 //! twice.
 //!
 //! Node 0 publishes, 1 and 2 are relays, 3 is one that reads by way of 1 for as long as that is the better way, and 4 is a
-//! viewer of it. A broadcast has an identity of its own only in moq-lite-07, so nothing older goes on with it elsewhere, but its
-//! viewers may be of any version.
+//! viewer of it. A broadcast has an identity of its own only since moq-lite-07, so nothing older goes on with it elsewhere, but
+//! its viewers may be of any version.
 
 mod net;
 
 use std::collections::BTreeMap;
 
 use moq_host::{End, Got, Out, Read, Since};
-use net::{Net, Random, few};
+use net::{KIXEL, Net, Random, VERSIONS, few, moqt};
 
-const VIEWERS: std::ops::RangeInclusive<u64> = if cfg!(miri) { 7..=7 } else { 1..=7 };
-/// Those that can ask for what is past.
-const FETCHERS: std::ops::RangeInclusive<u64> = if cfg!(miri) { 7..=7 } else { 5..=7 };
+/// The version between all nodes but the viewer, and that of the viewer.
+const WITH: &[(u64, u64)] = if cfg!(miri) {
+	&[(7, 7)]
+} else {
+	&[
+		(7, 1), (7, 2), (7, 3), (7, 4), (7, 5), (7, 6), (7, 7), (7, 8), (7, KIXEL), (7, moqt(18)), (7, moqt(23)),
+		(8, 6), (8, 7), (8, 8), (8, KIXEL), (8, moqt(18)),
+		(KIXEL, 6), (KIXEL, 7), (KIXEL, 8), (KIXEL, KIXEL), (KIXEL, moqt(23)),
+	]
+};
+
+/// Whether a viewer can ask for what is past.
+fn may_fetch(version: u64) -> bool {
+	version >= 5
+}
+
 const SECOND: u64 = 1_000_000_000;
 
 /// Whether a viewer of this version is told where a track ends. Before moq-lite-05, its subscription is over, and that is all.
@@ -42,21 +55,27 @@ const WAYS: [Way; 5] = [Way::Cut, Way::Lost, Way::Goaway, Way::Better, Way::Stal
 struct Diamond {
 	net: Net,
 	number: u32,
+	inner: u64,
 	/// The sessions of the publisher with 1, and of the reader with 1 and with 2.
 	source: u64,
 	first: u64,
 	second: u64,
 }
 
-fn diamond(version: u64) -> Diamond {
+fn diamond((inner, version): (u64, u64)) -> Diamond {
+	woven([inner; 4], version)
+}
+
+/// The same, whose sessions of the publisher with 1 and with 2, and of the reader with these, each have a version of their own.
+fn woven(inner: [u64; 4], version: u64) -> Diamond {
 	let mut net = Net::new(5);
 	for node in &mut net.nodes {
 		node.origin.watch(SECOND);
 	}
-	let source = net.link(0, 1, 7, false);
-	net.link(0, 2, 7, false);
-	let first = net.dial(3, 1, &[7], true, 5, None);
-	let second = net.dial(3, 2, &[7], true, 20, None);
+	let source = net.link(0, 1, inner[0], false);
+	net.link(0, 2, inner[1], false);
+	let first = net.dial(3, 1, &[inner[2]], true, 5, None);
+	let second = net.dial(3, 2, &[inner[3]], true, 20, None);
 	net.link(4, 3, version, false);
 	net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
 	let number = net.nodes[0].create("room", "cam", "video", false);
@@ -64,6 +83,7 @@ fn diamond(version: u64) -> Diamond {
 	Diamond {
 		net,
 		number,
+		inner: inner[0],
 		source,
 		first,
 		second,
@@ -107,7 +127,7 @@ impl Diamond {
 			Way::Lost => self.net.sever(self.source),
 			Way::Goaway => self.net.nodes[1].goaway(self.first),
 			Way::Better => {
-				self.net.dial(3, 2, &[7], true, 1, None);
+				self.net.dial(3, 2, &[self.inner], true, 1, None);
 			}
 			Way::Stalled => {
 				self.net.stalled.insert(self.first);
@@ -146,9 +166,12 @@ impl Reader {
 	fn read(&mut self, net: &mut Net) {
 		loop {
 			let got = net.nodes[self.at].poll(self.id);
+				if std::env::var("TRACE").is_ok() {
+					eprintln!("reader at {}: {got:?}", self.at);
+				}
 			match got {
 				Got::Group { key, frame } => {
-					assert_eq!(frame, 0, "a group that it has no start of");
+					assert_eq!(frame, 0, "group {key} at {} has no start", self.at);
 					assert!(self.groups.insert(key, (0, None)).is_none(), "group {key} comes twice");
 				}
 				Got::Dropped { .. } | Got::Again => {}
@@ -200,11 +223,11 @@ impl Reader {
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn an_open_group_goes_on() {
-	for version in VIEWERS {
+	for (inner, version) in WITH.iter().copied() {
 		for way in few(WAYS) {
 			for had in few([1, 12]) {
-				let mut it = diamond(version);
-				let what = format!("version {version}, {way:?}, had {had}");
+				let mut it = diamond((inner, version));
+				let what = format!("version {version} by {inner}, {way:?}, had {had}");
 				let mut readers = [3, 4].map(|at| Reader::new(at, it.net.nodes[at].subscribe("room", "video")));
 				it.net.run();
 				it.group(0, 2);
@@ -215,7 +238,7 @@ fn an_open_group_goes_on() {
 					reader.read(&mut it.net);
 				}
 				let before = it.net.carried.values().sum::<usize>();
-				let by_second = it.net.carried[&it.second];
+				let by_second = it.net.carried.get(&it.second).copied().unwrap_or(0);
 				it.end(way);
 				it.net.run();
 				for index in had..had + 5 {
@@ -232,7 +255,7 @@ fn an_open_group_goes_on() {
 				}
 				if way != Way::Better {
 					// Nothing that it had before.
-					let more = it.net.carried[&it.second] - by_second;
+					let more = it.net.carried.get(&it.second).copied().unwrap_or(0) - by_second;
 					assert!((5 * LEN..6 * LEN).contains(&more), "{what}: {more} of {before}");
 				}
 				it.finish(100);
@@ -261,15 +284,15 @@ fn an_open_group_goes_on() {
 fn a_fetch_goes_on() {
 	const GROUPS: u64 = 6;
 	const COUNT: u64 = 5;
-	for version in FETCHERS {
+	for (inner, version) in WITH.iter().copied().filter(|with| may_fetch(with.1)) {
 		for way in few(WAYS) {
 			if way == Way::Stalled && version < 7 {
 				// They take it for the end of what they ask for that nothing of it came for so long.
 				continue;
 			}
 			for rounds in few(0..14) {
-				let mut it = diamond(version);
-				let what = format!("version {version}, {way:?} after {rounds}");
+				let mut it = diamond((inner, version));
+				let what = format!("version {version} by {inner}, {way:?} after {rounds}");
 				for group in 0..GROUPS {
 					it.group(group * 100, COUNT);
 				}
@@ -336,6 +359,7 @@ fn group_of_fetch(key: u8) -> Vec<u8> {
 /// The next source brings the first group before it says where the fetch starts there, and goes as well. So the one after that is
 /// asked only for what comes after the group, and the reader has that by then.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_group_that_comes_before_its_start_stays_after_another_way_ends() {
 	let (mut net, number, ways) = relays(&[0, 10, 20, 30]);
 	net.holds = [0, 10, 20].map(|key| (ways[0], group_of_fetch(key))).to_vec();
@@ -364,6 +388,7 @@ fn a_group_that_comes_before_its_start_stays_after_another_way_ends() {
 /// A group of a fetch waits for those before it, whose session ends. The next source is behind and says so, or has lost some, but the
 /// reader still gets this one, and hears only of what is missing between.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_group_stays_if_the_next_way_lacks_it() {
 	// Where the fetch starts there and the latest group, and then also that some aren't there any more.
 	const BEHIND: &[&[u8]] = &[&[4, 6, 0, 1, 2, 20, 0, 1]];
@@ -452,9 +477,9 @@ fn a_fetch_outlives_any_ways() {
 /// A relay that comes to a group late has only the rest of it live, and still gives all of it to whoever wants that.
 #[test]
 fn a_cold_relay_has_whole_groups() {
-	for version in VIEWERS {
+	for (inner, version) in WITH.iter().copied() {
 		for way in few(WAYS) {
-			let mut it = diamond(version);
+			let mut it = diamond((inner, version));
 			let late = 2;
 			let mut first = Reader::new(3, it.net.nodes[3].subscribe("room", "video"));
 			it.net.run();
@@ -483,7 +508,7 @@ fn a_cold_relay_has_whole_groups() {
 				assert_eq!(
 					reader.whole(),
 					[(100, 11)],
-					"version {version}, {way:?}, at {}",
+					"version {version} by {inner}, {way:?}, at {}",
 					reader.at
 				);
 			}
@@ -495,7 +520,7 @@ fn a_cold_relay_has_whole_groups() {
 /// With no other way, the readers wait until there is one again. What they had doesn't come again.
 #[test]
 fn readers_wait_for_a_way() {
-	for version in VIEWERS {
+	for (inner, version) in WITH.iter().copied() {
 		for hops in few(1..=2) {
 			for is_told in few([false, true]) {
 				let mut net = Net::new(3 + hops);
@@ -503,7 +528,7 @@ fn readers_wait_for_a_way() {
 				for node in &mut net.nodes {
 					node.origin.watch(SECOND);
 				}
-				let mut links: Vec<_> = (0..hops).map(|at| net.link(at + 1, at, 7, true)).collect();
+				let mut links: Vec<_> = (0..hops).map(|at| net.link(at + 1, at, inner, true)).collect();
 				net.link(last, hops, version, false);
 				net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
 				let number = net.nodes[0].create("room", "cam", "video", false);
@@ -529,10 +554,10 @@ fn readers_wait_for_a_way() {
 					assert_eq!(
 						(reader.last, reader.groups[&0]),
 						(Some(Got::Pending), (3, None)),
-						"{version} {hops}"
+						"{version} by {inner}, {hops}"
 					);
 				}
-				net.link(1, 0, 7, true);
+				net.link(1, 0, inner, true);
 				net.nodes[0].end(number, 0);
 				net.nodes[0].finish(number, Some(0));
 				for reader in &mut readers {
@@ -540,7 +565,7 @@ fn readers_wait_for_a_way() {
 					assert_eq!(
 						reader.whole(),
 						[(0, 5)],
-						"version {version}, {hops} hops, at {}",
+						"version {version} by {inner}, {hops} hops, at {}",
 						reader.at
 					);
 				}
@@ -554,8 +579,8 @@ fn readers_wait_for_a_way() {
 /// left without asks the other, which never waits for it in turn.
 #[test]
 fn relays_never_ask_in_a_circle() {
-	for version in VIEWERS {
-		let fetches = if FETCHERS.contains(&version) { 0..14 } else { 0..0 };
+	for (inner, version) in WITH.iter().copied() {
+		let fetches = if may_fetch(version) { 0..14 } else { 0..0 };
 		// How far a fetch got by then, or `None` if they only want what is live.
 		let all = [None].into_iter().chain(fetches.map(Some));
 		for (past, is_first) in few(all.flat_map(|past| [(past, false), (past, true)])) {
@@ -563,9 +588,9 @@ fn relays_never_ask_in_a_circle() {
 			for node in &mut net.nodes {
 				node.origin.watch(SECOND);
 			}
-			let first = net.dial(1, 0, &[7], true, 9, None);
-			let second = net.dial(2, 0, &[7], true, 1, None);
-			net.dial(1, 2, &[7], true, 1, None);
+			let first = net.dial(1, 0, &[inner], true, 9, None);
+			let second = net.dial(2, 0, &[inner], true, 1, None);
+			net.dial(1, 2, &[inner], true, 1, None);
 			net.link(3, 1, version, false);
 			net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
 			let number = net.nodes[0].create("room", "cam", "video", false);
@@ -604,21 +629,29 @@ fn relays_never_ask_in_a_circle() {
 				assert_eq!(
 					reader.whole(),
 					all[usize::from(past.is_none())..],
-					"version {version}, {past:?} {is_first}, at {}",
+					"version {version} by {inner}, {past:?} {is_first}, at {}",
 					reader.at
 				);
 			}
 			// All that was missing came by the only way that is left.
-			assert!(net.carried[&first] > 2 * LEN);
+			assert!(net.carried.get(&first).copied().unwrap_or(0) > 2 * LEN);
 			close(net);
 		}
 	}
 }
 
 /// Each of these found something that no lower one did.
-const FOUND: [u64; 13] = [
-	1185, 1963, 3906, 5133, 5814, 6051, 6897, 6922, 9210, 12902, 13530, 16939, 18305,
+const FOUND: [u64; 34] = [
+	1185, 1963, 3906, 5133, 5814, 6051, 6897, 6922, 9210, 12902, 13530, 16939, 18305, 31343, 52446, 1000248, 1002394, 1002860, 1003038, 1005173,
+	1006178, 1007587, 1027726, 1084653, 1094345, 2000617, 2001176, 2001916, 2004530, 2006147, 2006190,
+	2000929, 2003025, 2006097,
 ];
+
+/// From this seed on, all versions take part.
+const NEWER: u64 = 1_000_000;
+const INNER: [u64; 3] = [7, 8, KIXEL];
+/// From this one on, the sessions between the relays are of different versions, too.
+const WOVEN: u64 = 2 * NEWER;
 
 /// Whichever stream goes first, and whenever a way ends, each reader gets each group once and whole.
 #[test]
@@ -635,10 +668,11 @@ fn any_order_of_streams() {
 	std::thread::scope(|scope| {
 		let run = |worker: u64| {
 			let one = |seed: &u64| std::panic::catch_unwind(|| any_order(*seed)).is_err();
-			let all = (worker..seeds).step_by(WORKERS);
+			let all = (worker..seeds).step_by(WORKERS).chain((NEWER + worker..NEWER + seeds).step_by(WORKERS));
+			let all = all.chain((WOVEN + worker..WOVEN + seeds).step_by(WORKERS));
 			let found = FOUND
 				.into_iter()
-				.filter(|it| *it >= seeds && it % WORKERS as u64 == worker);
+				.filter(|it| it % NEWER >= seeds && it % WORKERS as u64 == worker);
 			all.chain(found).filter(one).collect::<Vec<_>>()
 		};
 		let threads: Vec<_> = (0..WORKERS as u64)
@@ -651,8 +685,17 @@ fn any_order_of_streams() {
 }
 
 fn any_order(seed: u64) {
-	let version = 1 + seed % 7;
-	let mut it = diamond(version);
+	// Those that have the older versions alone go by moq-lite-07, as when they were found.
+	let (inner, version) = if seed < NEWER {
+		(7, 1 + seed % 7)
+	} else {
+		(INNER[(seed / 13 % 3) as usize], VERSIONS[(seed % 13) as usize % VERSIONS.len()])
+	};
+	let mut it = if seed < WOVEN {
+		diamond((inner, version))
+	} else {
+		woven([1, 3, 9, 27].map(|by| INNER[(seed / 13 / by % 3) as usize]), version)
+	};
 	let mut random = Random::new(seed);
 	it.net.random = Some(Random::new(seed + 1_000_000));
 	for (at, node) in it.net.nodes.iter_mut().enumerate() {
@@ -664,7 +707,7 @@ fn any_order(seed: u64) {
 	let mut ended = None;
 	// Nobody waits for a live group for longer than a second once a later one came.
 	let mut patience = SECOND / 2;
-	for _ in 0..60 {
+	for _ in 0..if cfg!(miri) { 20 } else { 60 } {
 		match random.below(12) {
 			0 if count > 0 => {
 				it.finish(key);
@@ -677,7 +720,7 @@ fn any_order(seed: u64) {
 			}
 			5 if readers.len() < 5 => {
 				let at = 1 + random.below(4) as usize;
-				let may_fetch = at < 4 || FETCHERS.contains(&version);
+				let may_fetch = at < 4 || may_fetch(version);
 				let start = if may_fetch && random.below(2) == 0 {
 					Since::Oldest
 				} else {
@@ -688,7 +731,7 @@ fn any_order(seed: u64) {
 			}
 			6 if ended.is_none() && random.below(3) == 0 => {
 				// These viewers take it for the end of what they ask for that nothing of it came for so long.
-				let is_hasty = FETCHERS.contains(&version) && version < 7;
+				let is_hasty = may_fetch(version) && version < 7;
 				let way = WAYS[random.below(if is_hasty { 4 } else { 5 }) as usize];
 				it.end(way);
 				ended = Some(way);
@@ -719,22 +762,19 @@ fn any_order(seed: u64) {
 	}
 	let last = counts.keys().next_back().copied();
 	it.net.nodes[0].finish(it.number, last);
+	let is_hasty = version < 7 && readers.iter().any(|(reader, _)| reader.at == 4);
+	// Such a viewer has no patience until it knows where it starts, so the next group may take the place of its first live one by
+	// then. It reads what came before from elsewhere, so that isn't always the first it has. The relays on its way read that group
+	// once for all, so all lack the same one.
+	let mut cut = None;
 	for (reader, start) in &mut readers {
 		reader.finish(&mut it.net, reader.at != 4 || names_end(version));
 		let whole: BTreeMap<_, _> = reader.whole().into_iter().collect();
 		// Whichever group was the latest where it was asked, which may be behind.
 		let first = reader.groups.keys().next().copied().or(last);
 		let from = if *start == Since::Oldest { 0 } else { first.unwrap_or(0) };
-		// Such a viewer has no patience until it knows where it starts, so the next group may take the place of the first by then.
-		let is_blunt = reader.at == 4 && version < 7 && *start == Since::Latest;
 		for (key, count) in counts.range(from..) {
-			if is_blunt
-				&& *key == from
-				&& reader
-					.groups
-					.get(key)
-					.is_some_and(|(_, is_whole)| *is_whole == Some(false))
-			{
+			if is_hasty && !whole.contains_key(key) && *cut.get_or_insert(*key) == *key {
 				continue;
 			}
 			assert_eq!(
@@ -846,6 +886,7 @@ fn a_track_ends_though_the_stream_of_its_last_group_is_late() {
 /// What a track is comes on a stream of its own, and here only after the end of the track, which has no groups. Nobody watches over
 /// its source after that either.
 #[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
 fn a_track_that_ended_before_it_is_known_is_not_watched() {
 	let mut net = Net::new(4);
 	net.nodes[3].origin.watch(SECOND);

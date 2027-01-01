@@ -17,10 +17,15 @@ pub(crate) enum Kind {
     Groups,
     /// Only the headers of its frames.
     Sizes,
+    /// Only when its frames are, by whatever says no more than that. They have a cache of their own, so whoever wants those has no
+    /// use for one with the frames' bytes.
+    Times,
     /// Datagrams, by a subscription of their own.
     Datagrams,
     /// Datagrams, on the subscription for its groups.
     Beside,
+    /// Both have one name, though each may be wanted alone.
+    Mixed,
     /// Which tracks its broadcast lists.
     Lists,
 }
@@ -455,7 +460,7 @@ impl Origin {
     }
 
     /// The track that a peer's request is about.
-    pub(crate) fn find(&mut self, peer: Option<PeerId>, wanted: &Wanted) -> Result<u32, Refusal> {
+    pub(crate) fn find(&mut self, peer: Option<PeerId>, wanted: &Wanted, kind: Kind) -> Result<u32, Refusal> {
         let Some(peer) = peer else { return Err(Refusal::Unroutable) };
         if !self.routes.allows(peer, Access::Subscribe, &wanted.path) {
             return Err(Refusal::Unauthorized);
@@ -465,8 +470,12 @@ impl Origin {
             None => self.latest(&wanted.path, Some(peer)).ok_or(Refusal::Unroutable)?,
         };
         let broadcast = (wanted.path.clone(), identity);
-        let is_direct = wanted.is_meta && self.is_direct(&broadcast, peer, Kind::Sizes);
-        let kind = if is_direct { Kind::Sizes } else { Kind::Groups };
+        // What nobody can bring apart from the frames comes from those.
+        let kind = match kind {
+            Kind::Times if self.is_direct(&broadcast, peer, Kind::Times) => Kind::Times,
+            Kind::Times | Kind::Sizes if self.is_direct(&broadcast, peer, Kind::Sizes) => Kind::Sizes,
+            _ => Kind::Groups,
+        };
         Ok(self.numbered((broadcast, wanted.track.clone(), kind)))
     }
 
@@ -535,7 +544,7 @@ impl Origin {
     }
 
     pub(crate) fn dismiss(&mut self, permit: Permit) {
-        self.given.remove(&permit.id());
+        self.dismissed(permit.id());
         self.routes.end_permit(permit);
     }
 }

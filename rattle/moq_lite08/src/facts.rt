@@ -68,7 +68,13 @@ impl Facts {
     }
 
     /// What a bridge is told of a track that was answered so. `None` if there is no room for its `ext`.
-    pub fn opening(&self, live_key: Option<u64>, track_end: Option<u64>, slab: &mut StreamSlab) -> Option<Opening> {
+    pub fn opening(
+        &self,
+        live_key: Option<u64>,
+        largest: Option<u64>,
+        track_end: Option<u64>,
+        slab: &mut StreamSlab,
+    ) -> Option<Opening> {
         let ext = match &self.ext {
             Some(ext) => Some(slab.append_whole(ext)?),
             None => None,
@@ -76,6 +82,7 @@ impl Facts {
         Some(Opening {
             info: Info { compression: if self.deflate { Compression::Deflate } else { Compression::None }, ext },
             live_key,
+            largest,
             has_ended: track_end.is_some(),
             timescale: match self.scale {
                 Some(scale) => scale.as_u64(),

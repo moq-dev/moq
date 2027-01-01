@@ -17,7 +17,7 @@ use live_track::id::Id;
 use live_track::ring::{Cause, End as RingEnd, TrackEnd};
 use live_track::timing::Timing;
 use moq_coding::StreamError;
-use moq_lite08::{Cast, Engine, Facts, Half, Listing, Serve, Wanted};
+use moq_lite08::{Cast, Engine, Facts, Half, Listing, Of, Serve, Wanted};
 use moq_lite08_wire::auth::Auth;
 use moq_lite08_wire::control::Probe;
 use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsUpdate, limit};
@@ -33,6 +33,7 @@ use track_reader::{TrackReader, Waiting};
 use waiters::Owed;
 
 use crate::origin::Origin;
+use crate::wire::Lend;
 
 /// The numbers of the sources that aren't the bridge's.
 pub(crate) const TIMING: u64 = u64::MAX;
@@ -156,6 +157,12 @@ pub(crate) struct Air {
 
 pub(crate) struct Hub {
     pub(crate) slab: StreamSlab,
+    /// Whether the session that is speaking has the track at hand. Whoever has a lock for each lends them one by one, and so does this.
+    pub(crate) is_lent: bool,
+    /// How often a session had something to do with the track without that, which must never be.
+    pub(crate) strays: u64,
+    /// What a session gets in place of the track's. Nothing may ever be in there.
+    pub(crate) spare: StreamSlab,
     pub(crate) shard: Shard,
     pub(crate) routes: RouteNode,
     pub(crate) name: BroadcastRef,
@@ -372,9 +379,27 @@ pub(crate) fn millis(count: Option<u64>) -> Option<Duration> {
     count.map(Duration::from_millis)
 }
 
+impl Hub {
+    fn check(&mut self) {
+        if !self.is_lent {
+            self.strays = self.strays.saturating_add(1);
+        }
+    }
+}
+
+impl Lend for Hub {
+    fn lend(&mut self, is_lent: bool) {
+        self.is_lent = is_lent;
+    }
+}
+
 impl Engine for Hub {
     fn slab(&mut self) -> &mut StreamSlab {
-        &mut self.slab
+        if self.is_lent { &mut self.slab } else { &mut self.spare }
+    }
+
+    fn has(&self, _of: Of) -> bool {
+        self.is_lent
     }
 
     fn subscribe(&mut self, half: Half, broadcast: Wanted, ask: Subscribe<'_>) {
@@ -517,6 +542,7 @@ impl Engine for Hub {
         track_end: Option<u64>,
         largest: Option<u64>,
     ) {
+        self.check();
         self.know(&facts, track_end, largest, true);
         let live_key = start.or(largest);
         if source == TIMING {
@@ -525,13 +551,14 @@ impl Engine for Hub {
             }
             return;
         }
-        match facts.opening(live_key, track_end, &mut self.slab) {
+        match facts.opening(live_key, largest, track_end, &mut self.slab) {
             Some(opening) => bridge!(self, opened(source, opening, &mut self.routes, None)),
             None => bridge!(self, failed(source, &mut self.routes, None)),
         }
     }
 
     fn open(&mut self, source: u64, id: Id, first: u64) -> Took {
+        self.check();
         if source != TIMING {
             return bridge!(self, open(source, id, first));
         }
@@ -543,10 +570,12 @@ impl Engine for Hub {
     }
 
     fn frame(&mut self, source: u64, key: u64, frame: Frame) -> Took {
+        self.check();
         bridge!(self, frame(source, key, frame, None))
     }
 
     fn time(&mut self, source: u64, key: u64, delta: u64) -> Took {
+        self.check();
         let (TIMING, Some(pace)) = (source, &mut self.pace) else { return Took::Stop };
         match pace.track.append(key, delta, &mut self.woken) {
             Ok(()) => Took::Kept,
@@ -555,6 +584,7 @@ impl Engine for Hub {
     }
 
     fn end(&mut self, source: u64, key: u64, finish: Finish) {
+        self.check();
         if source != TIMING {
             return bridge!(self, end(source, key, finish));
         }
@@ -569,6 +599,7 @@ impl Engine for Hub {
     }
 
     fn drop_groups(&mut self, source: u64, dropped: Dropped) {
+        self.check();
         if source != TIMING {
             return bridge!(self, drop_groups(source, dropped));
         }
@@ -591,6 +622,7 @@ impl Engine for Hub {
     }
 
     fn finish(&mut self, source: u64, end: Option<TrackEnd>) {
+        self.check();
         let Some(end) = end else {
             return self.closed(source);
         };
@@ -609,6 +641,7 @@ impl Engine for Hub {
     }
 
     fn closed(&mut self, source: u64) {
+        self.check();
         self.retire(source);
         if source != TIMING {
             return bridge!(self, closed(source, &mut self.routes, None));
@@ -619,6 +652,7 @@ impl Engine for Hub {
     }
 
     fn failed(&mut self, source: u64, error: StreamError) {
+        self.check();
         if error == StreamError::Unroutable {
             self.routes.refused(self.at.peer, self.name.id());
         }
@@ -630,6 +664,7 @@ impl Engine for Hub {
     }
 
     fn datagrams_opened(&mut self, _source: u64, info: DatagramsInfo<'_>) {
+        self.check();
         let ext = match info.ext {
             Some(ext) => self.slab.append_whole(ext),
             None => None,
@@ -649,6 +684,7 @@ impl Engine for Hub {
     }
 
     fn datagram(&mut self, _source: u64, datagram: Datagram<'_>) {
+        self.check();
         let ext = match datagram.ext {
             Some(ext) => self.slab.append_whole(ext),
             None => None,
@@ -658,6 +694,7 @@ impl Engine for Hub {
     }
 
     fn datagrams_over(&mut self, _source: u64, error: Option<StreamError>) {
+        self.check();
         self.retire(DATAGRAMS);
         self.heard = None;
         if error == Some(StreamError::Unroutable) {
@@ -670,10 +707,12 @@ impl Engine for Hub {
     }
 
     fn learned(&mut self, _fetch: u64, facts: Facts, track_end: Option<u64>, largest: Option<u64>) {
+        self.check();
         self.know(&facts, track_end, largest, false);
     }
 
     fn learned_end(&mut self, _fetch: u64, end: TrackEnd) {
+        self.check();
         self.ended = Some(end);
         self.track_end = Some(match end.last_key {
             Some(key) => key.saturating_add(1),
@@ -682,6 +721,7 @@ impl Engine for Hub {
     }
 
     fn answer(&mut self, fetch: u64, answer: Answer) {
+        self.check();
         let is_over = matches!(answer, Answer::End | Answer::Failed);
         let shop = self.shop(fetch % 2 == 1);
         let at = if is_over { shop.fetches.remove(&(fetch / 2)) } else { None };
@@ -692,6 +732,7 @@ impl Engine for Hub {
     }
 
     fn pull_closed(&mut self, fetch: u64) {
+        self.check();
         let shop = self.shop(fetch % 2 == 1);
         let at = shop.fetches.remove(&(fetch / 2));
         shop.coalescer.disconnected(fetch / 2);
@@ -701,6 +742,7 @@ impl Engine for Hub {
     }
 
     fn pull_failed(&mut self, fetch: u64, error: StreamError) {
+        self.check();
         if error == StreamError::Unroutable {
             self.routes.refused(self.at.peer, self.name.id());
         }

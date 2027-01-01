@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use fetch_coalesce::span::{End, Order as Way, Span, Start};
-use group_cache::group::{Group, Prev as Before, State};
+use group_cache::group::{Frame, Group, Prev as Before, State};
 use kio::clock::Instant;
 use live_track::id::{Id, Prev};
 use live_track::reader::Cursor;
@@ -20,7 +20,7 @@ use slab_store::store::{SliceRef, StreamSlab};
 
 use crate::facts::{DEFAULT_PRIORITY, Facts};
 use crate::place::{Places, gap, properties};
-use crate::serve::{Cut, rank, said, write};
+use crate::serve::{Cut, How, rank, said, write};
 
 /// What a FETCH or a fill is about.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
@@ -66,6 +66,10 @@ fn back(cut: Cut, groups: u64, is_timed: bool) -> Result<u64, u64> {
 fn filtered(filter: Option<Filter>, newest: Option<Cut>, is_timed: bool) -> Result<Plan, u64> {
     if let Some(Filter::Range { start, last: Some(Last { group, object }) }) = filter {
         if group < start.group || group == start.group && object.map_or(false, |object| object < start.object) {
+            return Err(request::INVALID_RANGE);
+        }
+        if newest.map_or(false, |cut| cut.location.before(start)) {
+            // There is nothing yet.
             return Err(request::INVALID_RANGE);
         }
         let plan = match newest {
@@ -132,6 +136,24 @@ pub fn fill(params: &Params, newest: Option<Cut>, is_timed: bool) -> Result<Opti
     }
 }
 
+/// The groups that the fill of a subscription brings in full up to the newest one, as the first and the one after the last, if it
+/// brings any. What the subscription asks for besides is no business of the fill.
+pub(crate) fn filled(params: &Params, newest: Option<Cut>, is_timed: bool) -> Option<(u64, u64)> {
+    let Ok(Some(Plan { span, head, first, last })) = fill(params, newest, is_timed) else { return None };
+    let end = match (head, span) {
+        (Some(cut), _) => cut.key,
+        (None, Some(Span { end: End::Before(end), .. })) => end,
+        _ => return None,
+    };
+    let explicit = params.fill.and_then(|fill| fill.filter);
+    if explicit.is_none() || explicit == params.filter {
+        return Some((first.group, end));
+    }
+    // It may have but a part of its first and its last group.
+    let from = if first.object > 0 { first.group.saturating_add(1) } else { first.group };
+    Some((from, last.map_or(end, |last| end.min(last.group))))
+}
+
 /// Answers a TRACK_STATUS.
 pub fn status<T: Transport>(
     id: u64,
@@ -164,6 +186,8 @@ pub struct Reply {
     places: Option<Places>,
     next: u64,
     piece: Option<usize>,
+    /// The next frame is only there to inflate those that follow.
+    is_primer: bool,
     /// What isn't there, by its first group: the group after its last, and whether that is known. Each waits for its turn, of which
     /// there are no more than of groups that the cache has in the span.
     gaps: BTreeMap<u64, (u64, bool)>,
@@ -187,6 +211,7 @@ impl Reply {
             places: None,
             next: 0,
             piece: None,
+            is_primer: false,
             gaps: BTreeMap::new(),
             said: 0,
             first: Location::default(),
@@ -261,33 +286,42 @@ impl Reply {
         }
     }
 
-    /// Writes the start of the next frame. False if that isn't one that the peer wants.
+    /// Writes the start of the next frame. Returns how its bytes go out, or `None` if they don't as the peer doesn't want that one.
     fn object<T: Transport>(
         &mut self,
         id: Option<Id>,
         key: u64,
         ts: u64,
         ext: Option<&SliceRef>,
-        len: u32,
+        how: (How, u32),
         slab: &StreamSlab,
         out: &mut T,
-    ) -> Result<bool, EncodeError> {
+    ) -> Result<Option<How>, EncodeError> {
         let (Some(stream), Some(writer)) = (self.stream, &mut self.writer) else {
             return Err(EncodeError::InvalidState);
         };
+        let (how, len) = how;
         let mut places = self.places.unwrap_or(Places::new(key, self.facts.timescale > 0));
         let (object, tie) = places.place(ts);
         self.places = Some(places);
-        let is_early = key == self.first.group && object < self.first.object;
-        if is_early || self.last.map_or(false, |last| key == last.group && object > last.object) {
-            return Ok(false);
+        self.is_primer = key == self.first.group && object < self.first.object;
+        if self.is_primer {
+            return Ok(how.primed());
+        }
+        if self.last.map_or(false, |last| key == last.group && object > last.object) {
+            return Ok(None);
         }
         let group_gap = if self.next == 0 { id.and_then(gap) } else { None };
         let list = properties(ext, self.facts.version(), self.version, group_gap, tie, slab);
         let mut w = Encoder::new(Vec::new(), self.version.form());
         writer.object(Location { group: key, object }, self.facts.priority, &list, len, &mut w)?;
         out.write(stream, &w.finish());
-        Ok(true)
+        Ok(Some(how))
+    }
+
+    /// How the bytes of the frame under way go out.
+    fn how(&self, how: How) -> How {
+        if self.is_primer { how.primed().unwrap_or(how) } else { how }
     }
 
     /// Says how a group ends.
@@ -342,59 +376,107 @@ impl Reply {
         slab: &StreamSlab,
         out: &mut T,
     ) -> Result<bool, EncodeError> {
-        let Some(stream) = self.stream else { return Err(EncodeError::InvalidState) };
-        let key = group.key();
-        self.catch_up(key, out)?;
-        let id = Id::new(
-            key,
-            match group.prev() {
-                Before::First => Prev::First,
-                Before::Group(before) => Prev::Group(before),
-                Before::Unknown => Prev::Unknown,
-            },
-        );
+        self.frames(group, u64::MAX, slab, out)
+    }
+
+    /// Sends the next frames of a group that the cache has, up to the one with this number. True once that is all.
+    pub fn frames<T: Transport>(
+        &mut self,
+        group: &Group,
+        end: u64,
+        slab: &StreamSlab,
+        out: &mut T,
+    ) -> Result<bool, EncodeError> {
+        let (key, prev) = (group.key(), group.prev());
         for _ in 0..=group.frames().len() {
+            if self.next >= end {
+                // Whoever reads this knows that the group goes on after it, unless it is told otherwise.
+                if group.frames().len() as u64 > end {
+                    return Ok(true);
+                }
+                break;
+            }
             let Some(frame) = usize::try_from(self.next).ok().and_then(|at| group.frames().get(at)) else { break };
-            if out.is_full(stream) {
+            if !self.frame(key, prev, frame, slab, out)? {
                 return Ok(false);
             }
-            if self.piece.is_none() {
-                let mut len = match &frame.payload {
-                    Some(piece) => piece.len(),
-                    None => 0,
-                };
-                for piece in frame.rest.iter() {
-                    len = len.saturating_add(piece.len());
-                }
-                if !self.object(id, key, frame.ts, frame.ext.as_ref(), len, slab, out)? {
-                    self.next = self.next.saturating_add(1);
-                    continue;
-                }
-            }
-            let mut at = self.piece.unwrap_or(0);
-            for _ in at..=frame.rest.len() {
-                let piece = match at.checked_sub(1) {
-                    None => frame.payload.as_ref(),
-                    Some(at) => frame.rest.get(at),
-                };
-                if out.is_full(stream) {
-                    self.piece = Some(at);
-                    return Ok(false);
-                }
-                if let Some(bytes) = piece.and_then(|piece| slab.get(piece)) {
-                    out.write(stream, bytes);
-                }
-                at = at.saturating_add(1);
-            }
-            self.piece = None;
-            self.next = self.next.saturating_add(1);
         }
-        let end = match group.state() {
+        self.over(key, group.state(), out)?;
+        Ok(true)
+    }
+
+    /// The number of the next frame of the group under way.
+    pub fn next(&self) -> u64 {
+        self.next
+    }
+
+    /// Sends the next frame of the group under way, or as much as there is room for. True once that is all.
+    pub fn frame<T: Transport>(
+        &mut self,
+        key: u64,
+        prev: Before,
+        frame: &Frame,
+        slab: &StreamSlab,
+        out: &mut T,
+    ) -> Result<bool, EncodeError> {
+        let Some(stream) = self.stream else { return Err(EncodeError::InvalidState) };
+        self.catch_up(key, out)?;
+        let prev = match prev {
+            Before::First => Prev::First,
+            Before::Group(before) => Prev::Group(before),
+            Before::Unknown => Prev::Unknown,
+        };
+        if out.is_full(stream) {
+            return Ok(false);
+        }
+        let mut len = match &frame.payload {
+            Some(piece) => piece.len(),
+            None => 0,
+        };
+        for piece in frame.rest.iter() {
+            len = len.saturating_add(piece.len());
+        }
+        let how = How::of(len, frame.inflated_size)?;
+        if self.piece.is_none()
+            && self.object(Id::new(key, prev), key, frame.ts, frame.ext.as_ref(), how, slab, out)?.is_none()
+        {
+            self.next = self.next.saturating_add(1);
+            return Ok(true);
+        }
+        let how = self.how(how.0);
+        let mut at = self.piece.unwrap_or(0);
+        for _ in at..=frame.rest.len() {
+            let piece = match at.checked_sub(1) {
+                None => frame.payload.as_ref(),
+                Some(at) => frame.rest.get(at),
+            };
+            if out.is_full(stream) {
+                self.piece = Some(at);
+                return Ok(false);
+            }
+            if let Some(bytes) = piece.and_then(|piece| slab.get(piece)) {
+                how.write(stream, bytes, at == frame.rest.len(), out);
+            }
+            at = at.saturating_add(1);
+        }
+        self.piece = None;
+        self.next = self.next.saturating_add(1);
+        Ok(true)
+    }
+
+    /// That was all there is of the group under way.
+    pub fn over<T: Transport>(&mut self, key: u64, state: State, out: &mut T) -> Result<(), EncodeError> {
+        self.catch_up(key, out)?;
+        let end = match state {
             State::Complete { end_ts } => Ok(end_ts),
             State::Incomplete(_) => Err(()),
         };
-        self.close_group(key, end, out)?;
-        Ok(true)
+        self.close_group(key, end, out)
+    }
+
+    /// Whether the track still has what [`Reply::head`] sends next, and could from the first frame on.
+    pub fn is_live(&self, cut: Cut, track: &LiveTrack) -> bool {
+        track.frames(cut.key).map_or(false, |(first, _)| first <= self.next)
     }
 
     /// These groups never were, or nobody can tell. The peer gets to know once all before that is said, whatever the order in which
@@ -429,7 +511,12 @@ impl Reply {
                 return Err(EncodeError::InvalidState);
             };
             let mut w = Encoder::new(Vec::new(), self.version.form());
-            writer.range(Location { group: last, object: WHOLE_GROUP }, is_known, &mut w)?;
+            // Not past what the peer asked for, even of the last group.
+            let object = match self.last {
+                Some(bound) if bound.group == last => bound.object,
+                _ => WHOLE_GROUP,
+            };
+            writer.range(Location { group: last, object }, is_known, &mut w)?;
             out.write(stream, &w.finish());
             self.said = end;
         }
@@ -459,14 +546,14 @@ impl Reply {
                 // The track let go of it.
                 return Err(EncodeError::InvalidState);
             };
-            if self.piece.is_none() {
-                if !self.object(id, cut.key, frame.ts, frame.ext.as_ref(), frame.payload.len(), slab, out)? {
-                    self.next = self.next.saturating_add(1);
-                    continue;
-                }
+            let how = How::of(frame.payload.len(), frame.inflated_size)?;
+            if self.piece.is_none() && self.object(id, cut.key, frame.ts, frame.ext.as_ref(), how, slab, out)?.is_none() {
+                self.next = self.next.saturating_add(1);
+                continue;
             }
+            let how = self.how(how.0);
             let mut at = self.piece.unwrap_or(0);
-            if !write(&frame.payload, &mut at, stream, slab, out) {
+            if !write(&frame.payload, how, &mut at, stream, slab, out) {
                 self.piece = Some(at);
                 return Ok(false);
             }
@@ -474,10 +561,13 @@ impl Reply {
             self.next = self.next.saturating_add(1);
         }
         // Whoever reads this knows that the group goes on after it, unless it is told otherwise.
-        if let Some(ring::End::Complete { end_ts }) = track.end_of(cut.key) {
-            if track.frames(cut.key).map_or(false, |frames| frames.1 == cut.frames) {
-                self.close_group(cut.key, Ok(end_ts), out)?;
-            }
+        let end = match track.end_of(cut.key) {
+            Some(ring::End::Complete { end_ts }) => Ok(end_ts),
+            Some(ring::End::Incomplete(_)) => Err(()),
+            None => return Ok(true),
+        };
+        if track.frames(cut.key).map_or(false, |frames| frames.1 == cut.frames) {
+            self.close_group(cut.key, end, out)?;
         }
         Ok(true)
     }

@@ -29,7 +29,7 @@ Decided 2026-12-31 (maintainer, `/quest-plan` bug-hunt audit): ✅ fix these ver
 1. **`rattle/moq_lite08`:**
    - Add `Serve::deadline(&self) -> Option<Instant>` and `Session::deadline(&self) -> Option<Instant>` aggregating `stop_passed_at + STOP_GRACE`, stalled `Sending` `Max Delay` expiry, and outgoing bounded-`SUBSCRIBE` post-`FIN` grace expiry; add `Session::timeout(&mut self, now)` (or drive through `step(now)`).
    - Fix `serve::is_expired` (`serve.rt:710-715`) to check strict `>` and earliest `arrived_at` among all live groups `> key` (exposing a helper on `live_track::ring` if needed).
-   - Wire `moq_host` (`moq-host-protocols.md` if already merged) to surface `moq_lite08::Session::deadline()` alongside `moq_wire_lite06`'s deadline.
+   - Wire `moq_host` ([#15092](https://github.com/moq-dev/moq/pull/15092)) to surface `moq_lite08::Session::deadline()` alongside `moq_wire_lite06`'s deadline.
 2. **`rattle/moq_wire_ietf/src/serve.rt`:**
    - Cap `Serve.sending.len()` (shedding/evicting oldest stalled streams or pausing open-stream creation per `AGENTS.md` bounds) and wire `max_delay` through `Reader::new` / `next_frame`.
    - Make `locate()` O(log N) (binary search over frame timestamps in the group or an indexed lookup helper on `live_track`).
@@ -50,7 +50,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) - touches `rattle/moq_host` and wires `moq_lite08` sessions; coordinate merge order cleanly
 - [Deduplicate moq_lite08::Serve onto track_reader::TrackReader](/quest/0.23.x/moq-lite08-serve-via-track-reader.md) - post-0.23 consolidation eliminating `Serve` vs `TrackReader` duplication
 - [Prove moq_lite08 span accounting, stream credit, liveness, and host bounds in Rattle MIR](/quest/0.23.x/rattle-moq-lite08-proofs.md) - follows up with crate-level MIR specs
 - [Prove route_node advertise == forward and waiter-wakeup completeness in Rattle MIR](/quest/0.24/route-node-proofs.md) - proves wakeup completeness across `penalize`/`forgive`

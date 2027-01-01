@@ -46,6 +46,8 @@ pub struct Shape {
     /// In milliseconds.
     pub max_age: Option<u64>,
     pub is_dynamic: bool,
+    /// Its frames are compressed. Only a publisher says so here.
+    pub is_deflated: bool,
     pub ext: Option<Vec<u8>>,
 }
 
@@ -180,6 +182,7 @@ fn shape(facts: &Facts) -> Shape {
         timescale: facts.timescale,
         max_age: facts.max_age.map(|it| u64::try_from(it.as_millis()).unwrap_or(u64::MAX)),
         is_dynamic: facts.is_dynamic,
+        is_deflated: false,
         ext: facts.ext.clone(),
     }
 }
@@ -263,7 +266,8 @@ impl Parts {
             }
             (Act::Write(bytes), Some(theirs)) => node.came(wire, theirs, &bytes, false),
             (Act::Finish, Some(theirs)) => node.came(wire, theirs, &[], true),
-            (Act::Reset(_), Some(theirs)) => node.was_reset(wire, theirs),
+            // Nothing here inflates, so these go only to a peer that the caller plays.
+            (Act::Inflate { .. } | Act::Prime { .. } | Act::Reset(_), Some(theirs)) => node.was_reset(wire, theirs),
             (Act::Stop(_), Some(theirs)) => node.was_stopped(wire, theirs),
             _ => {}
         }
@@ -352,7 +356,8 @@ impl Parts {
             }
             Op::Make { node, path, name, shape, has_groups, has_datagrams } => {
                 let path = Path::new(&path).ok()?;
-                self.node(node)?.hub.make(path, name, facts(shape), has_groups, has_datagrams);
+                let is_deflated = shape.is_deflated;
+                self.node(node)?.hub.make(path, name, facts(shape), is_deflated, has_groups, has_datagrams);
             }
             Op::Open { node, path, name, key, prev } => {
                 let path = Path::new(&path).ok()?;

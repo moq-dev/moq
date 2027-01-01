@@ -23,7 +23,8 @@ pub enum Open {
 /// Each call takes effect, or is lost with the whole connection. It has to hold what it can't send yet, so whoever has much to
 /// say asks before that whether it [is full](Transport::is_full).
 ///
-/// The session numbers the streams. Those that it opens are even, and those of its peer are odd.
+/// A stream's number says who opened it, in its lowest bit, and whether only they write on it, in the next one. Those that the
+/// session opens have the lowest bit clear.
 pub trait Transport {
     fn open(&mut self, stream: u64, what: Open);
 
@@ -31,6 +32,16 @@ pub trait Transport {
     fn rank(&mut self, stream: u64, rank: Rank);
 
     fn write(&mut self, stream: u64, bytes: &[u8]);
+
+    /// What these inflate to goes out, for the peer's version has no compression. The frame has to have `size` bytes then, and is over
+    /// if this `is_last`. What a stream was told to inflate is one raw DEFLATE stream, with
+    /// a sync flush after each frame that lacks its last four bytes: `00 00 ff ff`. The groups of a FETCH follow each other in it, for
+    /// each of them ends at a flush and refers to nothing before its start. If a frame doesn't inflate to its size, the stream is
+    /// reset, and counts as stopped by the peer.
+    fn inflate(&mut self, stream: u64, bytes: &[u8], size: u32, is_last: bool);
+
+    /// The same, but nothing goes out: the peer doesn't get this frame, and those that follow it can't be inflated without it.
+    fn prime(&mut self, stream: u64, bytes: &[u8], size: u32, is_last: bool);
 
     /// Whether the stream has enough to send for now.
     fn is_full(&self, stream: u64) -> bool;

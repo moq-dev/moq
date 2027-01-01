@@ -75,13 +75,20 @@ impl Door {
         if self.known.len() < MAX_TOKENS {
             return true;
         }
-        match self.known.iter().position(|it| it.state != State::Pending) {
+        // A token that grants something goes last.
+        let at = self.known.iter().position(|it| it.state == State::Bad);
+        match at.or_else(|| self.known.iter().position(|it| it.state == State::Good)) {
             Some(at) => {
                 self.known.remove(at);
                 true
             }
             None => false,
         }
+    }
+
+    /// Whether what the token of this number grants still counts. That of one that had to make room does no more.
+    pub fn knows(&self, number: u64) -> bool {
+        self.known.iter().any(|it| it.number == number)
     }
 
     /// Someone has to look at this token if it is a new one, as [`Knock::judge`] says.

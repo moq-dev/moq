@@ -11,7 +11,7 @@ use slab_store::store::StreamSlab;
 use track_bridge::{Dropped, Finish, Took};
 
 use crate::assembly::{Assembly, Whole};
-use crate::engine::Engine;
+use crate::engine::{Engine, Of};
 use crate::pull::{Head, Pull};
 
 /// The most frames of a group that is fetched, whatever their size. A group isn't kept until all of it is here.
@@ -139,8 +139,20 @@ impl Pull {
         self.lanes.contains_key(&stream)
     }
 
+    /// What a stream is for, once that is known. It goes on only while the engine [has](Engine::has) that.
+    pub fn of_stream(&self, stream: u64) -> Option<Of> {
+        self.about(self.lanes.get(&stream)?.of?)
+    }
+
+    fn is_ready<E: Engine>(&self, lane: &Lane, engine: &E) -> bool {
+        match lane.of.and_then(|id| self.about(id)) {
+            Some(of) => engine.has(of),
+            None => true,
+        }
+    }
+
     /// Takes what came on a stream. If it is [`Later`](Flow::Later), the rest of `bytes` has to stay in the transport until the
-    /// stream is [`resumed`](Pull::resumed).
+    /// stream is [`resumed`](Pull::resumed), or until the engine has what it [is for](Pull::of_stream).
     pub fn recv<E: Engine, T: Transport>(
         &mut self,
         stream: u64,
@@ -153,16 +165,23 @@ impl Pull {
             *bytes = &[];
             return Flow::Taken;
         };
+        lane.is_waiting = !self.is_ready(&lane, engine);
+        if lane.is_waiting {
+            self.lanes.insert(stream, lane);
+            return Flow::Later;
+        }
         let next = if lane.carry.is_empty() {
             self.read(&mut lane, bytes, engine)
         } else {
             // Only the start of an object is ever carried over, so this copies little that it didn't have to.
             let mut joined = std::mem::take(&mut lane.carry);
             joined.extend_from_slice(*bytes);
-            *bytes = &[];
             let mut rest = joined.as_slice();
             let next = self.read(&mut lane, &mut rest, engine);
-            lane.carry = rest.to_vec();
+            // What it has no use for yet stays in the transport, but for what was carried before.
+            let left = if let Ok(Next::Wait) = &next { rest.len().min(bytes.len()) } else { 0 };
+            lane.carry = rest[..rest.len() - left].to_vec();
+            *bytes = &bytes[bytes.len() - left..];
             next
         };
         match next {
@@ -227,16 +246,20 @@ impl Pull {
             };
         }
         // Each round takes at least a byte, but for the last one and those that only look whether to go on.
-        for _ in 0..=bytes.len().saturating_add(2) {
+        for _ in 0..=bytes.len().saturating_add(3) {
             if lane.is_over && bytes.is_empty() {
                 return Ok(Next::More);
             }
+            let was_known = lane.of.is_some();
             let next = match &lane.what {
                 What::Group { .. } => self.read_group(lane, bytes, engine)?,
                 _ => self.read_fetch(lane, bytes, engine)?,
             };
             if let Some(next) = next {
                 return Ok(next);
+            }
+            if !was_known && !self.is_ready(lane, engine) {
+                return Ok(Next::Wait);
             }
         }
         Ok(Next::More)
@@ -272,6 +295,7 @@ impl Pull {
             sub.seen = sub.seen.saturating_add(1);
             sub.open = sub.open.saturating_add(1);
             lane.of = Some(id);
+            return Ok(None);
         }
         let Some(sub) = lane.of.and_then(|id| self.subs.get_mut(&id)) else { return Ok(Some(Next::Stop)) };
         // Nobody reads it, or somebody did and the next one has yet to begin.
@@ -432,6 +456,7 @@ impl Pull {
                 return Ok(Some(Next::Stop));
             }
             lane.of = Some(id);
+            return Ok(None);
         }
         let Some(id) = lane.of else { return Err(Broken::Session) };
         let (is_timed, limit) = match (self.subs.get(&id), self.fetches.get(&id)) {
@@ -485,6 +510,14 @@ impl Pull {
             }
             fetch::Got::Range { last, is_known } => {
                 let is_whole = last.object >= WHOLE_GROUP;
+                let key = lane.current.as_ref().map(|current| current.assembly.key);
+                if is_known && is_whole && key == Some(last.group) {
+                    // That was all of the group. What follows says nothing about it anymore.
+                    *next = last.group.saturating_add(1);
+                    let current = lane.current.take();
+                    self.end_fetched(id, current, State::Complete { end_ts: None }, engine);
+                    return Ok(None);
+                }
                 let mut start = *next;
                 if let Some(current) = &mut lane.current {
                     start = current.assembly.key.saturating_add(1);

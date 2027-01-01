@@ -144,6 +144,11 @@ impl Transport for Wire {
     }
 }
 
+/// Whoever may lack the track.
+pub(crate) trait Lend {
+    fn lend(&mut self, is_lent: bool);
+}
+
 /// Which end of a session this is.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -190,18 +195,30 @@ impl Any {
     }
 
     /// Hands on what came. Returns how many bytes of it the session took.
-    pub(crate) fn hear<E: Engine>(&mut self, what: In, engine: &mut E, out: &mut Wire) -> usize {
+    pub(crate) fn hear<E: Engine + Lend>(&mut self, what: In, engine: &mut E, out: &mut Wire) -> usize {
         let took = match what {
             In::Open { stream, is_bidi } => {
                 on!(self, it => it.accept(stream, is_bidi, out));
                 0
             }
-            In::Bytes { stream, bytes, is_last } => on!(self, it => it.recv(stream, &bytes, is_last, engine, out)),
+            In::Bytes { stream, bytes, is_last } => {
+                // It may only turn out now that this is for the track, and then it waits for that.
+                engine.lend(false);
+                let mut took = on!(self, it => it.recv(stream, &bytes, is_last, engine, out));
+                engine.lend(true);
+                if on!(self, it => it.of_stream(stream)).is_some() {
+                    let rest = bytes.get(took..).unwrap_or(&[]);
+                    took = took.saturating_add(on!(self, it => it.recv(stream, rest, is_last, engine, out)));
+                }
+                took
+            }
             In::Reset { stream, code } => {
+                engine.lend(on!(self, it => it.of_stream(stream)).is_some());
                 on!(self, it => it.reset(stream, code, engine, out));
                 0
             }
             In::Stopped { stream, code } => {
+                engine.lend(false);
                 on!(self, it => it.stopped(stream, code, engine, out));
                 0
             }
@@ -210,6 +227,7 @@ impl Any {
                 0
             }
         };
+        engine.lend(true);
         self.resume(out);
         took
     }

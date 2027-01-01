@@ -11,7 +11,7 @@ use live_track::frame::{Frame, Payload};
 use live_track::id::{self, Id};
 use live_track::ring::TrackEnd;
 use moq_coding::StreamError;
-use moq_lite08::{Engine, Facts, Half, Wanted};
+use moq_lite08::{Engine, Facts, Half, Of, Wanted};
 use moq_lite08_wire::auth::Auth;
 use moq_lite08_wire::control::Probe;
 use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsUpdate};
@@ -24,7 +24,7 @@ use route_node::RelayPath;
 use slab_store::store::{SliceRef, StreamSlab};
 use track_bridge::{Ask, Dropped, Finish, Took};
 
-use crate::wire::{Any, In, Out, Side, Wire, on};
+use crate::wire::{Any, In, Lend, Out, Side, Wire, on};
 
 /// What a credential earns, as prefixes.
 #[derive(Clone, Drop, Debug, PartialEq, Eq)]
@@ -208,9 +208,17 @@ fn texts(them: &[&str]) -> Vec<String> {
     texts
 }
 
+impl Lend for Ear {
+    fn lend(&mut self, _is_lent: bool) {}
+}
+
 impl Engine for Ear {
     fn slab(&mut self) -> &mut StreamSlab {
         &mut self.slab
+    }
+
+    fn has(&self, _of: Of) -> bool {
+        true
     }
 
     fn subscribe(&mut self, half: Half, _broadcast: Wanted, _ask: Subscribe<'_>) {

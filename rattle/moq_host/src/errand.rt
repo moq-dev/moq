@@ -1,5 +1,6 @@
 //! What a track, a datagram track or a list of tracks wants of a session, which is done once both are locked.
 
+use fetch_coalesce::inflight::Pause;
 use health_monitor::ProbeId;
 use kixel_route::NodeName;
 use moq_wire_lite::session::Refusal;
@@ -15,9 +16,11 @@ pub(crate) enum Errand {
     Retune { sub: u64, retune: Retune },
     Unsubscribe { sub: u64 },
     /// Has the peer bring what is over. `node` is whom it follows.
-    Fetch { fetch: u64, range: Range, node: Option<NodeName> },
+    Fetch { fetch: u64, node: Option<NodeName> },
     /// Asks for this range instead of the first one.
     Bound { sub: u64, range: Range },
+    /// Whoever reads what this brings is slow, or not any more.
+    Pause { sub: u64, pause: Pause },
     /// Asks what the track is.
     Ask { node: Option<NodeName> },
     /// Asks for a group from this key on.

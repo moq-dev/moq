@@ -1,0 +1,78 @@
+//! What takes in the live groups that a session brings, in each family of sessions.
+
+use moq_wire_lite::feed::Feed;
+use slab_store::store::StreamSlab;
+
+/// Of one subscription, which is one source of the track's bridge.
+pub(crate) enum Feeding {
+    /// Moq-lite below 8 says something of ranges, which this makes into what the bridge has to hear.
+    Ranges(Feed),
+    /// Any other says that itself.
+    Direct(Direct),
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Direct {
+    pub(crate) source: u64,
+    /// The latest group that came.
+    pub(crate) latest: Option<u64>,
+    pub(crate) is_over: bool,
+    /// The keys that its peer said last that it brings no more of, as the reset of a group's stream may come after that.
+    named: Vec<(u64, u64)>,
+}
+
+/// How many spans are kept of those. Any group beyond has its reset wait for a name in vain, which is for a second.
+const MAX_NAMED: usize = 64;
+
+impl Direct {
+    pub(crate) fn new(source: u64) -> Direct {
+        Direct { source, latest: None, is_over: false, named: Vec::new() }
+    }
+
+    pub(crate) fn name(&mut self, start: u64, end: u64) {
+        if self.named.len() >= MAX_NAMED {
+            self.named.remove(0);
+        }
+        self.named.push((start, end));
+    }
+}
+
+impl Feeding {
+    pub(crate) fn source(&self) -> u64 {
+        match self {
+            Feeding::Ranges(feed) => feed.source(),
+            Feeding::Direct(it) => it.source,
+        }
+    }
+
+    /// Whether a group from this key on is one that the publisher may have yet to begin.
+    pub(crate) fn is_past(&self, key: u64) -> bool {
+        match self {
+            Feeding::Ranges(feed) => feed.is_past(key),
+            Feeding::Direct(it) => it.latest.is_none_or(|latest| key > latest),
+        }
+    }
+
+    /// Whether the track ended, and it brought all that it said it would.
+    pub(crate) fn is_over(&self) -> bool {
+        match self {
+            Feeding::Ranges(feed) => feed.is_over(),
+            Feeding::Direct(it) => it.is_over,
+        }
+    }
+
+    /// Whether the publisher named this group, whose stream isn't over, as one that it brings no more of.
+    pub(crate) fn is_named(&self, key: u64) -> bool {
+        match self {
+            Feeding::Ranges(feed) => feed.is_named(key),
+            Feeding::Direct(it) => it.is_over || it.named.iter().any(|(start, end)| *start <= key && key < *end),
+        }
+    }
+
+    pub(crate) fn close(self, slab: &mut StreamSlab) {
+        match self {
+            Feeding::Ranges(feed) => feed.close(slab),
+            Feeding::Direct(_) => {}
+        }
+    }
+}

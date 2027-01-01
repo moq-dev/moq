@@ -8,7 +8,7 @@ Non-goals: building a custom `MoveToPrimary` reader-migration state machine insi
 
 ## Plan
 
-Decided 2026-12-31 (maintainer, `/quest-import` [#15120](https://github.com/moq-dev/moq/issues/15120)): ✅ retire redundant `Which::Secondary` lines via `Action::Detach` + `Start::Position` failover in `0.23.x` after [moq-host-protocols.md](/quest/0.23/moq-net-redesign/moq-host-protocols.md) (rejected: custom `MoveToPrimary` reader-migration state machine inside `TrackBridge`; accepting persistent 2x post-failover link bandwidth).
+Decided 2026-12-31 (maintainer, `/quest-import` [#15120](https://github.com/moq-dev/moq/issues/15120)): ✅ retire redundant `Which::Secondary` lines via `Action::Detach` + `Start::Position` failover in `0.23.x` after moq-host-protocols.md (rejected: custom `MoveToPrimary` reader-migration state machine inside `TrackBridge`; accepting persistent 2x post-failover link bandwidth).
 
 ### Mechanism & catches
 
@@ -40,10 +40,6 @@ Public API: none. Wire: none.
 ## Role
 
 - advice - Rattle core state machine and MIR proof maintenance
-
-## Required
-
-- [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) - introduces `rattle/moq_host/tests/rings.rs`
 
 ## Closes
 

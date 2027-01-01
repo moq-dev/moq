@@ -92,7 +92,7 @@ pub enum Answer {
 /// What the peer did.
 #[derive(Clone, Drop, PartialEq, Eq)]
 pub enum Event {
-    /// Its SETUP came. What it sent before that waits, so try each stream again that was put off.
+    /// Its SETUP came. What it sent besides waits until [`admit`](Session::admit). Then try each stream again that was put off.
     Opened(Setup),
     /// It wants something. It needs an [`accept`](Session::accept) or a [`refuse`](Session::refuse).
     Asked { id: u64, ask: Ask },
@@ -124,7 +124,7 @@ pub enum Event {
 #[derive(Clone, Drop, Debug, PartialEq, Eq)]
 pub enum Flow {
     Taken,
-    /// It has to wait for the peer's SETUP.
+    /// It has to wait until the peer is [admitted](Session::admit). Nothing was taken of it.
     Later,
     /// It has objects, which are none of the session's business from now on. These bytes come before whatever is left.
     Data(Vec<u8>),
@@ -184,11 +184,13 @@ pub struct Session {
     is_client: bool,
     setup: Setup,
     peer: Option<Setup>,
+    /// Whether what the peer asks for may be looked at.
+    is_admitted: bool,
     is_closed: bool,
     is_leaving: bool,
     control: u64,
-    next_stream: u64,
-    next_peer: u64,
+    next_bidi: u64,
+    next_uni: u64,
     next_id: u64,
     streams: BTreeMap<u64, Stream>,
     /// The stream of each request, by its id.
@@ -206,11 +208,12 @@ impl Session {
             is_client,
             setup,
             peer: None,
+            is_admitted: false,
             is_closed: false,
             is_leaving: false,
             control: 0,
-            next_stream: 0,
-            next_peer: 1,
+            next_bidi: 0,
+            next_uni: 2,
             next_id: if is_client { 0 } else { 1 },
             streams: BTreeMap::new(),
             requests: BTreeMap::new(),
@@ -229,6 +232,12 @@ impl Session {
     /// What the peer says of itself, once it did.
     pub fn peer(&self) -> Option<&Setup> {
         self.peer.as_ref()
+    }
+
+    /// Someone knows what the peer may do, after its SETUP. Until then all but its control stream [waits](Flow::Later), for it is
+    /// nobody that anything should be held for.
+    pub fn admit(&mut self) {
+        self.is_admitted = true;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -259,21 +268,19 @@ impl Session {
 
     /// Opens a stream, for the session or for objects.
     pub fn open<T: Transport>(&mut self, what: Open, out: &mut T) -> u64 {
-        let stream = self.next_stream;
-        self.next_stream = stream.saturating_add(2);
+        let next = if what == Open::Request { &mut self.next_bidi } else { &mut self.next_uni };
+        let stream = *next;
+        *next = stream.saturating_add(4);
         out.open(stream, what);
         stream
     }
 
-    /// The peer opened a stream. This is its number.
-    pub fn accepted(&mut self, is_bidi: bool) -> u64 {
-        let stream = self.next_peer;
-        self.next_peer = stream.saturating_add(2);
+    /// The peer opened a stream. The number has to be one that no other has.
+    pub fn accepted(&mut self, stream: u64, is_bidi: bool) {
         if !self.is_closed {
             let role = if is_bidi { Role::Blank } else { Role::New };
             self.streams.insert(stream, Stream { role, buf: Vec::new() });
         }
-        stream
     }
 
     /// Takes what came on a stream that isn't for objects.
@@ -309,7 +316,7 @@ impl Session {
             it.buf.truncate(before);
             it.role = Role::Control;
         }
-        if self.peer.is_none() && !matches!(it.role, Role::Control) {
+        if !(self.is_admitted && self.peer.is_some()) && !matches!(it.role, Role::Control) {
             self.streams.insert(stream, it);
             return Flow::Later;
         }
@@ -686,6 +693,15 @@ impl Session {
         self.send(stream, &Message::Error { code, retry: 0, reason: String::new() }, out);
         out.finish(stream);
         out.stop(stream, stream::CANCELLED);
+    }
+
+    /// Whether a request that is still there had its answer.
+    pub fn is_answered(&self, id: u64) -> bool {
+        let Some(stream) = self.requests.get(&id) else { return false };
+        match self.streams.get(stream) {
+            Some(Stream { role: Role::Request(request), .. }) => request.is_answered,
+            _ => false,
+        }
     }
 
     /// Says what came of an update. If it failed so did the request, whose streams have to go then.

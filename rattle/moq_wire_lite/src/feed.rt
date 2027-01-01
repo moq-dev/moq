@@ -5,7 +5,7 @@ use std::time::Duration;
 use fetch_coalesce::span::Order;
 use health_monitor::Monitor;
 use live_track::id::{Id, Prev};
-use live_track::ring::{End, TrackEnd};
+use live_track::ring::TrackEnd;
 use live_track::track::Info;
 use route_node::RouteNode;
 use slab_store::store::StreamSlab;
@@ -16,6 +16,7 @@ use crate::assemble::Assembly;
 use crate::closes::Closes;
 use crate::proven::Proven;
 use crate::range::{Anchor, Edge, Range, Response, Retune};
+use crate::serve::span_of;
 
 /// The most groups whose frames are on their way at once. A peer that opens more has its streams stopped.
 pub const MAX_STREAMS: usize = 64;
@@ -80,6 +81,8 @@ pub struct Feed {
     described: Option<Described>,
     /// The lowest key that comes, if there is a group yet.
     live_key: Option<Option<u64>>,
+    /// The track's latest group, as the publisher said at first.
+    largest: Option<u64>,
     is_open: bool,
     end: Option<u64>,
     is_over: bool,
@@ -101,6 +104,7 @@ impl Feed {
             is_counted,
             described: None,
             live_key: None,
+            largest: None,
             is_open: false,
             end: None,
             is_over: false,
@@ -170,7 +174,14 @@ impl Feed {
         let Some(live_key) = self.live_key else { return };
         let Some(Described { info, timescale, max_age }) = self.described.take() else { return };
         self.is_open = true;
-        let opening = Opening { info, live_key, has_ended: self.end.is_some(), timescale, max_age };
+        let opening = Opening {
+            info,
+            live_key,
+            largest: self.largest,
+            has_ended: self.end.is_some(),
+            timescale,
+            max_age,
+        };
         bridge.opened(self.source, opening, routes, monitor.as_deref_mut(), desk);
         self.finish(bridge, monitor, desk);
     }
@@ -188,6 +199,9 @@ impl Feed {
             Response::Start { id, start, edge } => {
                 if id > 0 || self.live_key.is_some() {
                     return Heard::Violation;
+                }
+                if let Edge::Largest { group, .. } = edge {
+                    self.largest = Some(group);
                 }
                 self.live_key = Some(match (edge, start) {
                     (Edge::Largest { group, .. }, None) => Some(group),
@@ -364,8 +378,7 @@ impl Feed {
     /// knows, and that may have been the last one.
     fn stopped(&mut self, key: u64, bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
         'lines: for which in [Which::Primary, Which::Secondary] {
-            let end = bridge.line(which).and_then(Line::track).and_then(|track| track.end_of(key));
-            if let Some(End::Complete { end_ts: Some(end) }) = end {
+            if let Some(end) = bridge.line(which).and_then(Line::track).and_then(|track| span_of(track, key)) {
                 self.proven.group(key, end.max(key.saturating_add(1)));
                 self.mark(key, end, bridge, desk);
                 break 'lines;
@@ -441,7 +454,7 @@ impl Feed {
 
     /// Lets go of all, once the source is not needed any more, or is gone.
     pub fn close(self, slab: &mut StreamSlab) {
-        let Feed { source: _, is_latest: _, is_counted: _, described, live_key: _, is_open: _, end: _, is_over: _, latest: _,
+        let Feed { source: _, is_latest: _, is_counted: _, described, live_key: _, largest: _, is_open: _, end: _, is_over: _, latest: _,
             told: _, proven: _, groups, named: _, cut: _ } = self;
         if let Some(described) = described {
             release(described, slab);

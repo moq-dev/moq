@@ -12,7 +12,7 @@ use moq_wire_ietf_wire::token::Token;
 use moq_wire_ietf_wire::{Version, error::request};
 use route_node::{BroadcastRef, PeerId, Permit, RouteNode};
 
-use crate::engine::Engine;
+use crate::engine::{Engine, Of, Table};
 use crate::pull::Pull;
 
 /// What the peer asks for of one track.
@@ -28,6 +28,9 @@ pub enum About {
 
 /// What the owner of a [`Link`] has to see to.
 pub enum Want {
+    /// The peer's SETUP is here, with this token. Nothing that it asks for is looked at before it is [admitted](Link::admitted), for
+    /// it has nothing to wait for itself.
+    Opened { token: Option<(u64, Token)> },
     /// Someone has to look at this token, widen the peer's scopes by what it grants, and [say so](Link::judged) with this number.
     Judge { number: u64, token: Token },
     /// The peer asks for a track. The owner gives the broadcast and the permit back once the request is over, and ends it with
@@ -39,9 +42,12 @@ pub enum Want {
     Updated { id: u64, update: u64, params: Params },
     /// A request of the peer is over.
     Gone { id: u64 },
+    /// The peer said something of this, which the engine doesn't [have](Engine::has). Ask again once it does.
+    Lend(Of),
     /// The peer goes away in so many milliseconds, and names where else to connect. Move what it brings elsewhere.
     Leaving { uri: String, timeout: u64 },
-    /// The session closed. The owner detaches whatever the peer read, and only then has the route table forget it.
+    /// The session closed. The owner lets go of [all that it brought](Pull::closed), detaches whatever the peer read, and only then has
+    /// the route table forget it.
     Closed(u64),
 }
 
@@ -67,7 +73,12 @@ pub struct Link {
     names: Option<Namespaces>,
     /// Requests that may go on now.
     ready: VecDeque<(u64, Ready)>,
-    /// Streams that wait for the peer's SETUP.
+    /// What the peer said of a track that isn't at hand.
+    held: Option<Event>,
+    /// Subscriptions that came with a datagram which nobody can trust. They end once their track is at hand, since that has to get back
+    /// what there is of its groups here.
+    broken: Vec<u64>,
+    /// Streams that wait until the peer is [admitted](Link::admitted).
     early: Vec<u64>,
     resumed: Vec<u64>,
 }
@@ -84,6 +95,8 @@ impl Link {
             door: Door::new(),
             names: None,
             ready: VecDeque::new(),
+            held: None,
+            broken: Vec::new(),
             early: Vec::new(),
             resumed: Vec::new(),
         }
@@ -104,7 +117,9 @@ impl Link {
             match self.session.recv(stream, bytes, out) {
                 Flow::Taken => return true,
                 Flow::Later => {
-                    self.early.push(stream);
+                    if !self.early.contains(&stream) {
+                        self.early.push(stream);
+                    }
                     return false;
                 }
                 Flow::Data(first) => self.pull.begin(stream, first),
@@ -127,12 +142,17 @@ impl Link {
         if self.pull.has(stream) {
             self.pull.reset(stream, engine, &mut self.session, out);
         } else {
+            self.early.retain(|early| *early != stream);
             self.session.reset(stream, out);
         }
     }
 
     pub fn datagram<E: Engine, T: Transport>(&mut self, bytes: &[u8], engine: &mut E, out: &mut T) {
-        self.pull.datagram(bytes, engine, &mut self.session, out);
+        if let Some(id) = self.pull.datagram(bytes, engine, &mut self.session, out) {
+            if !self.broken.contains(&id) {
+                self.broken.push(id);
+            }
+        }
     }
 
     /// A stream that waited and may go on now, if it is still open. It has to be [read](Link::recv) again, even if none of its bytes are
@@ -142,6 +162,17 @@ impl Link {
     }
 
     // ---- What there is to do
+
+    /// The peer's scopes are what its connection allows, and its token if it had one.
+    pub fn admitted(&mut self) {
+        self.session.admit();
+        self.resumed.append(&mut self.early);
+    }
+
+    /// Whether what a token grants still counts. Ask whenever there was one to look at.
+    pub fn knows(&self, number: u64) -> bool {
+        self.door.knows(number)
+    }
 
     /// Someone looked at a token.
     pub fn judged(&mut self, number: u64, is_good: bool) {
@@ -160,8 +191,15 @@ impl Link {
         Some(Track { namespace: called(routes, self.peer, path)?, name: name.to_string() })
     }
 
+    /// Tells the peer what is new in the route table. [`next`](Link::next) does so too.
+    pub fn pump<T: Transport>(&mut self, routes: &mut RouteNode, out: &mut T) {
+        if let Some(names) = &mut self.names {
+            names.pump(routes, &mut self.session, out);
+        }
+    }
+
     /// The next thing to do, or `None` once there is nothing.
-    pub fn next<E: Engine, T: Transport>(&mut self, engine: &mut E, out: &mut T) -> Option<Want> {
+    pub fn next<E: Engine + Table, T: Transport>(&mut self, engine: &mut E, out: &mut T) -> Option<Want> {
         let mut is_pumped = false;
         for _ in 0..u64::MAX {
             if let Some((id, ready)) = self.ready.pop_front() {
@@ -184,9 +222,25 @@ impl Link {
                 is_pumped = false;
                 continue;
             }
-            match self.session.event() {
+            if let Some(id) = self.broken.last().copied() {
+                match self.pull.about(id) {
+                    Some(of) if !engine.has(of) => return Some(Want::Lend(of)),
+                    Some(_) => self.pull.malformed(id, engine, &mut self.session, out),
+                    None => {}
+                }
+                self.broken.pop();
+                is_pumped = false;
+                continue;
+            }
+            match self.held.take().or_else(|| self.session.event()) {
                 Some(event) => {
                     is_pumped = false;
+                    if let Some(of) = self.about(&event) {
+                        if !engine.has(of) {
+                            self.held = Some(event);
+                            return Some(Want::Lend(of));
+                        }
+                    }
                     if let Some(want) = self.take(event, engine, out) {
                         return Some(want);
                     }
@@ -203,7 +257,19 @@ impl Link {
         None
     }
 
-    fn take<E: Engine, T: Transport>(
+    /// What the peer said something of.
+    fn about(&self, event: &Event) -> Option<Of> {
+        match event {
+            Event::Accepted { id, .. }
+            | Event::Refused { id, .. }
+            | Event::Gone { id }
+            | Event::Settled { id, .. }
+            | Event::Done { id, .. } => self.pull.about(*id),
+            _ => None,
+        }
+    }
+
+    fn take<E: Engine + Table, T: Transport>(
         &mut self,
         event: Event,
         engine: &mut E,
@@ -212,9 +278,7 @@ impl Link {
         match event {
             Event::Opened(setup) => {
                 self.names = Some(Namespaces::new(self.peer, &setup, self.token.clone(), self.seed));
-                self.resumed.append(&mut self.early);
-                let (number, token) = self.door.show(setup.token?)?;
-                Some(Want::Judge { number, token })
+                Some(Want::Opened { token: setup.token.and_then(|token| self.door.show(token)) })
             }
             Event::Asked { id, ask } => self.asked(id, ask, engine, out),
             Event::Updated { id, update, params } => {
@@ -264,9 +328,9 @@ impl Link {
             }
             Event::Leaving { uri, timeout } => Some(Want::Leaving { uri, timeout }),
             Event::Closed(code) => {
-                self.pull.closed(engine);
                 self.ready.clear();
                 self.early.clear();
+                self.broken.clear();
                 self.resumed.clear();
                 self.names = None;
                 Some(Want::Closed(code))
@@ -280,7 +344,7 @@ impl Link {
     }
 
     /// A new request.
-    fn asked<E: Engine, T: Transport>(&mut self, id: u64, ask: Ask, engine: &mut E, out: &mut T) -> Option<Want> {
+    fn asked<E: Engine + Table, T: Transport>(&mut self, id: u64, ask: Ask, engine: &mut E, out: &mut T) -> Option<Want> {
         let routes = engine.routes();
         let (token, is_covered) = match &ask {
             Ask::Subscribe { track, params } | Ask::Status { track, params } => {

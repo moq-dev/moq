@@ -13,7 +13,7 @@ use live_track::ring::{Cause, End};
 use live_track::track::{Compression, Info, Step};
 use moq_wire_ietf::{
     About, Datagrams, Edge, Engine, Facts, Link, Plan, Reply, Serve, Served, Want, edge, fill, is_open_ended, plan,
-    priority_of, status,
+    Of, priority_of, status,
 };
 use moq_wire_ietf_wire::filter::Location;
 use moq_wire_ietf_wire::message::Wanted;
@@ -115,6 +115,8 @@ struct Peer {
     port: Port,
     /// What came on each stream and has to wait, by our number, and whether that is all.
     inputs: BTreeMap<u64, (Vec<u8>, bool)>,
+    /// How many streams the peer opened, both ways and to us alone.
+    opened: (u64, u64),
     /// What a native one says.
     says: VecDeque<Say>,
     /// What we asked a native one for.
@@ -192,7 +194,8 @@ impl Server {
             self.reader = Some(Reader::new(self.from, None));
             self.passed = passed;
             self.drops = line.drops();
-            return Told::Say(Say::Opened { number, facts: facts.clone(), live_key, has_ended: line.has_ended() });
+            let is_deflated = line.track().map_or(false, |track| track.compression() == Compression::Deflate);
+            return Told::Say(Say::Opened { number, facts: facts.clone(), is_deflated, live_key, has_ended: line.has_ended() });
         }
         if let Some(dropped) = self.passed.take() {
             return Told::Say(Say::Drop { number, dropped });
@@ -382,6 +385,7 @@ impl Node {
                 link,
                 port,
                 inputs: BTreeMap::new(),
+                opened: (0, 0),
                 says: VecDeque::new(),
                 sources: Vec::new(),
                 fetches: Vec::new(),
@@ -403,7 +407,10 @@ impl Node {
     /// The peer opened a stream, which gets this number here.
     pub fn accepted(&mut self, number: u64, is_bidi: bool) -> Option<u64> {
         let peer = self.peers.get_mut(&number)?;
-        let stream = peer.link.as_mut()?.session.accepted(is_bidi);
+        let count = if is_bidi { &mut peer.opened.0 } else { &mut peer.opened.1 };
+        let stream = count.saturating_mul(4).saturating_add(if is_bidi { 1 } else { 3 });
+        *count = count.saturating_add(1);
+        peer.link.as_mut()?.session.accepted(stream, is_bidi);
         peer.inputs.insert(stream, (Vec::new(), false));
         Some(stream)
     }
@@ -428,20 +435,32 @@ impl Node {
         // The adapter may have all that came, and even know that nothing follows.
         let (bytes, is_fin) = peer.inputs.remove(&stream).unwrap_or((Vec::new(), false));
         let mut rest = bytes.as_slice();
-        if (is_resumed || !rest.is_empty()) && !link.recv(stream, &mut rest, &mut self.hub, &mut peer.port) {
-            peer.inputs.insert(stream, (rest.to_vec(), is_fin));
-            return;
+        // It may only turn out now whose stream this is, and then it waits for that.
+        for turn in 0..2 {
+            let of = link.pull.of_stream(stream);
+            let is_known = of.is_some();
+            let is_taken = turn == 0 && !is_resumed && rest.is_empty()
+                || link.recv(stream, &mut rest, &mut self.hub.lend(of), &mut peer.port);
+            if is_taken {
+                if is_fin {
+                    let of = link.pull.of_stream(stream);
+                    link.fin(stream, &mut self.hub.lend(of), &mut peer.port);
+                }
+                return;
+            }
+            if is_known {
+                break;
+            }
         }
-        if is_fin {
-            link.fin(stream, &mut self.hub, &mut peer.port);
-        }
+        peer.inputs.insert(stream, (rest.to_vec(), is_fin));
     }
 
     pub fn was_reset(&mut self, number: u64, stream: u64) {
         let Some(peer) = self.peers.get_mut(&number) else { return };
         peer.inputs.remove(&stream);
         if let Some(link) = &mut peer.link {
-            link.reset(stream, &mut self.hub, &mut peer.port);
+            let of = link.pull.of_stream(stream);
+            link.reset(stream, &mut self.hub.lend(of), &mut peer.port);
         }
     }
 
@@ -475,14 +494,14 @@ impl Node {
             return self.finish(number, id, true);
         }
         if let Some(link) = &mut peer.link {
-            link.reset(stream, &mut self.hub, &mut peer.port);
+            link.reset(stream, &mut self.hub.lend(None), &mut peer.port);
         }
     }
 
     pub fn datagram(&mut self, number: u64, bytes: &[u8]) {
         let Some(peer) = self.peers.get_mut(&number) else { return };
         if let Some(link) = &mut peer.link {
-            link.datagram(bytes, &mut self.hub, &mut peer.port);
+            link.datagram(bytes, &mut self.hub.lend_all(), &mut peer.port);
         }
     }
 
@@ -500,7 +519,8 @@ impl Node {
         for peer in self.peers.values_mut() {
             let Some(link) = &mut peer.link else { continue };
             for id in link.pull.waiting() {
-                link.pull.give_up(id, &mut self.hub, &mut link.session, &mut peer.port);
+                let of = link.pull.about(id);
+                link.pull.give_up(id, &mut self.hub.lend(of), &mut link.session, &mut peer.port);
             }
         }
     }
@@ -512,6 +532,9 @@ impl Node {
             return;
         }
         peer.is_closed = true;
+        if let Some(link) = &mut peer.link {
+            link.pull.closed(&mut self.hub.lend_all());
+        }
         let id = peer.id;
         let sources = std::mem::take(&mut peer.sources);
         let fetches = std::mem::take(&mut peer.fetches);
@@ -649,13 +672,24 @@ impl Node {
 
     fn wants(&mut self, number: u64) -> bool {
         let mut is_busy = false;
+        let mut lent = None;
         for _ in 0..1000 {
             let Some(peer) = self.peers.get_mut(&number) else { return is_busy };
             let Some(link) = &mut peer.link else { return is_busy };
-            if let Some(want) = link.next(&mut self.hub, &mut peer.port) {
-                self.want(number, want);
-                is_busy = true;
-                continue;
+            let next = link.next(&mut self.hub.lend(lent), &mut peer.port);
+            lent = None;
+            match next {
+                Some(Want::Lend(of)) => {
+                    lent = Some(of);
+                    is_busy = true;
+                    continue;
+                }
+                Some(want) => {
+                    self.want(number, want);
+                    is_busy = true;
+                    continue;
+                }
+                None => {}
             }
             let Some(stream) = link.resumed() else { return is_busy };
             self.digest(number, stream, true);
@@ -671,18 +705,27 @@ impl Node {
         }
     }
 
+    fn judge(&mut self, number: u64, judged: u64, token: &Token) {
+        let is_good = token.value.as_slice() == GOOD;
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        if is_good {
+            self.hub.routes.set_scope(peer.scope, Prefixes::all());
+        }
+        if let Some(link) = &mut peer.link {
+            link.judged(judged, is_good);
+        }
+    }
+
     fn want(&mut self, number: u64, want: Want) {
         match want {
-            Want::Judge { number: judged, token } => {
-                let is_good = token.value.as_slice() == GOOD;
-                let Some(peer) = self.peers.get_mut(&number) else { return };
-                if is_good {
-                    self.hub.routes.set_scope(peer.scope, Prefixes::all());
+            Want::Opened { token } => {
+                if let Some((judged, token)) = token {
+                    self.judge(number, judged, &token);
                 }
-                if let Some(link) = &mut peer.link {
-                    link.judged(judged, is_good);
-                }
+                let Some(Peer { link: Some(link), .. }) = self.peers.get_mut(&number) else { return };
+                link.admitted();
             }
+            Want::Judge { number: judged, token } => self.judge(number, judged, &token),
             Want::Track { id, broadcast, permit, name, about, params } => {
                 self.permits.push(((number, id), permit));
                 let Some(entry) = self.hub.enter(broadcast, &name) else {
@@ -711,6 +754,7 @@ impl Node {
             }
             Want::Updated { id, update, params } => self.updated(number, id, update, params),
             Want::Gone { id } => self.end(number, id),
+            Want::Lend(_) => {}
             Want::Leaving { uri: _, timeout: _ } => {
                 if let Some(peer) = self.peers.get(&number) {
                     self.hub.routes.goaway(peer.id);
@@ -823,7 +867,8 @@ impl Node {
                 let track = link.track(&name.0, &name.2, &self.hub.routes);
                 let is_asked = match track {
                     Some(track) => {
-                        link.pull.subscribe(number, track, start, ask, &mut self.hub, &mut link.session, &mut peer.port)
+                        let hub = &mut self.hub.lend(Some(Of::Source(number)));
+                        link.pull.subscribe(number, track, start, ask, hub, &mut link.session, &mut peer.port)
                     }
                     None => false,
                 };
@@ -843,7 +888,8 @@ impl Node {
             Errand::Unsubscribe { number } => {
                 'peers: for peer in self.peers.values_mut() {
                     if let Some(link) = &mut peer.link {
-                        link.pull.unsubscribe(number, &mut self.hub, &mut link.session, &mut peer.port);
+                        let hub = &mut self.hub.lend(Some(Of::Source(number)));
+                        link.pull.unsubscribe(number, hub, &mut link.session, &mut peer.port);
                     } else if peer.sources.contains(&number) {
                         peer.sources.retain(|it| *it != number);
                         peer.say(Say::Unsubscribe { number });
@@ -886,7 +932,7 @@ impl Node {
                         span,
                         is_probe,
                         priority,
-                        &mut self.hub,
+                        &mut self.hub.lend(Some(Of::Fetch(number))),
                         &mut link.session,
                         &mut peer.port,
                     ),
@@ -903,7 +949,8 @@ impl Node {
             Errand::CancelFetch { number } => {
                 'peers: for peer in self.peers.values_mut() {
                     if let Some(link) = &mut peer.link {
-                        link.pull.cancel_fetch(number, &mut self.hub, &mut link.session, &mut peer.port);
+                        let hub = &mut self.hub.lend(Some(Of::Fetch(number)));
+                        link.pull.cancel_fetch(number, hub, &mut link.session, &mut peer.port);
                     } else if peer.fetches.contains(&number) {
                         peer.fetches.retain(|it| *it != number);
                         peer.say(Say::CancelFetch { number });
@@ -921,7 +968,8 @@ impl Node {
                 };
                 let is_asked = match link.track(&name.0, &name.2, &self.hub.routes) {
                     Some(track) => {
-                        link.pull.datagrams(number, track, 0, &mut self.hub, &mut link.session, &mut peer.port)
+                        let hub = &mut self.hub.lend(Some(Of::Source(number)));
+                        link.pull.datagrams(number, track, 0, hub, &mut link.session, &mut peer.port)
                     }
                     None => false,
                 };
@@ -994,10 +1042,11 @@ impl Node {
             Say::Unsubscribe { number: id } | Say::CancelFetch { number: id } | Say::Unlisten { number: id } => {
                 self.end(number, id);
             }
-            Say::Opened { number, facts, live_key, has_ended } => {
-                let info = Info { compression: Compression::None, ext: self.hub.ext(&facts) };
+            Say::Opened { number, facts, is_deflated, live_key, has_ended } => {
+                let compression = if is_deflated { Compression::Deflate } else { Compression::None };
+                let info = Info { compression, ext: self.hub.ext(&facts) };
                 let opening =
-                    Opening { info, live_key, has_ended, timescale: facts.timescale, max_age: facts.max_age };
+                    Opening { info, live_key, largest: None, has_ended, timescale: facts.timescale, max_age: facts.max_age };
                 self.hub.opened(number, &facts, opening);
             }
             Say::Failed { number: source } => {
@@ -1109,14 +1158,14 @@ impl Node {
         let Some(link) = &mut peer.link else { return false };
         let Some(track) = link.track(&path, "", &self.hub.routes) else { return false };
         self.hub.lists.insert(list, Listed { tracks: BTreeMap::new(), has_failed: false });
-        link.pull.list(list, track.namespace, &mut self.hub, &mut link.session, &mut peer.port)
+        link.pull.list(list, track.namespace, &mut self.hub.lend_all(), &mut link.session, &mut peer.port)
     }
 
     pub fn unlist(&mut self, number: u64, list: u64) {
         self.hub.lists.remove(&list);
         let Some(peer) = self.peers.get_mut(&number) else { return };
         if let Some(link) = &mut peer.link {
-            link.pull.unlist(list, &mut self.hub, &mut link.session, &mut peer.port);
+            link.pull.unlist(list, &mut self.hub.lend_all(), &mut link.session, &mut peer.port);
         }
     }
 

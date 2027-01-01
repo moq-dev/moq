@@ -23,7 +23,7 @@ use moq_wire_ietf_wire::{Fault, Version, error::done, error::session, error::str
 use track_bridge::{Ask, Dropped, Finish, Opening, Start};
 
 use crate::assembly::Assembly;
-use crate::engine::Engine;
+use crate::engine::{Engine, Of};
 use crate::facts::Facts;
 use crate::lanes::Lane;
 use crate::tracks::{Hold, Search};
@@ -224,6 +224,15 @@ impl Pull {
         Params { token: self.token.clone(), priority: Some(priority(ours)), ..Params::default() }
     }
 
+    /// What a request of ours is for. `None` if it is for no track that the engine has.
+    pub fn about(&self, id: u64) -> Option<Of> {
+        let id = self.joins.get(&id).copied().unwrap_or(id);
+        if let Some(sub) = self.subs.get(&id) {
+            return sub.source.or(sub.datagrams).map(Of::Source);
+        }
+        Some(Of::Fetch(self.fetches.get(&id)?.number))
+    }
+
     // ---- Subscriptions
 
     /// The subscription for a track, if there is one.
@@ -330,6 +339,16 @@ impl Pull {
             sub.wanted = ask.priority;
         }
         self.renew(id, session, out);
+    }
+
+    /// Whoever wants the datagrams wants them with another priority. A request for the groups, too, has theirs.
+    pub fn update_datagrams<T: Transport>(&mut self, source: u64, ours: i8, session: &mut Session, out: &mut T) {
+        let Some(id) = self.by_source(source, true) else { return };
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        if sub.source.is_none() {
+            sub.wanted = ours;
+            self.renew(id, session, out);
+        }
     }
 
     /// Has the peer know of the priority that is wanted now. The peer has at most one wish of a request to answer, and the next one
@@ -775,7 +794,14 @@ impl Pull {
             };
             let info = Info { compression: Compression::None, ext: ext(&facts, engine) };
             let opening =
-                Opening { info, live_key, has_ended: false, timescale: facts.timescale, max_age: facts.max_age };
+                Opening {
+                    info,
+                    live_key,
+                    largest: largest.map(|largest| largest.group),
+                    has_ended: false,
+                    timescale: facts.timescale,
+                    max_age: facts.max_age,
+                };
             engine.opened(source, &facts, opening);
             if let Some(Location { group, .. }) = largest {
                 if sub.from().0 <= group {
@@ -970,7 +996,8 @@ impl Pull {
         self.conclude(id, true, engine, session, out);
     }
 
-    /// The session closed, so nothing comes any more.
+    /// The session closed, so nothing comes any more. The engine has to have all of its tracks at hand. One that has them one by one
+    /// [unsubscribes](Pull::unsubscribe) from each instead, and [cancels](Pull::cancel_fetch) each fetch.
     pub fn closed<E: Engine>(&mut self, engine: &mut E) {
         for (_, lane) in std::mem::take(&mut self.lanes) {
             lane.release(engine.slab());
@@ -1014,44 +1041,50 @@ impl Pull {
 
     // ---- Datagrams
 
-    /// A datagram came. One for a track that nobody has is lost, as any may be.
-    pub fn datagram<E: Engine, T: Transport>(&mut self, bytes: &[u8], engine: &mut E, session: &mut Session, out: &mut T) {
+    /// A datagram came. One for a track that nobody has is lost, as any may be. If nothing of its subscription can be trusted, this
+    /// gives the id of that, which then has to end once the engine [has](Engine::has) it.
+    pub fn datagram<E: Engine, T: Transport>(&mut self, bytes: &[u8], engine: &mut E, session: &mut Session, out: &mut T) -> Option<u64> {
         if is_padding(bytes, self.version) {
-            return;
+            return None;
         }
         let datagram = match Datagram::read(bytes, self.version) {
             Ok(datagram) => datagram,
-            Err(_) => return session.close(session::PROTOCOL_VIOLATION, out),
+            Err(_) => {
+                session.close(session::PROTOCOL_VIOLATION, out);
+                return None;
+            }
         };
-        let Some(id) = self.aliases.get(&datagram.alias).copied() else { return };
-        let Some(sub) = self.subs.get(&id) else { return };
+        let id = self.aliases.get(&datagram.alias).copied()?;
+        let sub = self.subs.get(&id)?;
         // Each datagram is a group of one here.
-        let (Some(source), 0, Some(payload)) = (sub.datagrams, datagram.object, datagram.payload) else { return };
+        let (Some(source), 0, Some(payload)) = (sub.datagrams, datagram.object, datagram.payload) else { return None };
         let object = match props::Object::read(datagram.properties, self.version) {
             Ok(object) => object,
-            Err(Broken::Track) => return self.malformed(id, engine, session, out),
-            Err(_) => return,
+            Err(Broken::Track) => return Some(id),
+            Err(_) => return None,
         };
         if object.is_fin {
-            return;
+            return None;
         }
         // Two at the same time can't have the same number.
-        let Some(ts) = datagram.group.checked_sub(object.tie) else { return };
+        let ts = datagram.group.checked_sub(object.tie)?;
         let slab = engine.slab();
         let mut kept = Kept { ts, payload: None, ext: None };
         if !payload.is_empty() {
             kept.payload = slab.append_whole(payload);
             if kept.payload.is_none() {
-                return;
+                return None;
             }
         }
         if let Some(rest) = object.rest {
             kept.ext = slab.append_whole(&rest);
             if kept.ext.is_none() {
-                return kept.release(slab);
+                kept.release(slab);
+                return None;
             }
         }
         engine.datagram(source, kept);
+        None
     }
 
     /// Nothing of the track can be trusted.
