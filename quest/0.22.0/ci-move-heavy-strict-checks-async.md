@@ -38,7 +38,7 @@ Because removing or narrowing any blocking check from `just ci` / the `main` mer
    - Keep `dead_code` (`fallow`) in `just gate` (`release` branch queue + `weekly-release.yml`) and daily `nightly.yml`, removing it from per-PR diff-scoped `just ci`.
    - In `sh/dispatch.d/js.sh:check_biome`, stop forcing whole-repo `just biome` under `CI_STRICT` when `full=` did not match; lint changed files in `just ci` and rely on `full=` edits plus `just gate` / Nightly for whole-repo scans.
 5. **`AGENTS.md` interop guidance (if approved):**
-   - Update `AGENTS.md`'s Cross-Package Sync line from `just test interop --all` to `just test interop --changed origin/main` (paired with [scope local interop to active bindings](/quest/0.22.0/ci-interop-active-default-and-scope.md)), leaving the full 9-client matrix including frozen Go/Kotlin/Swift to Nightly `interop.yml`.
+   - Update `AGENTS.md`'s Cross-Package Sync line from `just test interop --all` to `just test interop --changed origin/main` (paired with `test/interop/scope.py`'s active-binding selection), leaving the full 9-client matrix including frozen Go/Kotlin/Swift to Nightly `interop.yml`.
 6. **Tests & docs:**
    - Update `sh/dispatch-query.test.py`, `sh/quest-tasks.test.py`, `sh/rs/select.test.py`, `CONTRIBUTING.md`, `quest.toml`, `/quest/0.24/nightly-batch.md`, and `/quest/0.24/release-checks.md` to match the approved policy, and run `just gh check`, `just gh test`, and `just ci`.
 
@@ -69,7 +69,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [Scope just rattle-rust to changed crates, fix Rattle mbx cache misses, and stamp rust-miri](/quest/0.22.0/ci-rattle-scope-and-mbx-cache.md) - zero-weakening Rattle CPU fixes
-- [Scope local just test interop to active bindings and diff-affected clients](/quest/0.22.0/ci-interop-active-default-and-scope.md) - implements the active-binding `--changed` selection
 - [Every release candidate runs moq's release checks on Quest's stable queue](/quest/0.24/release-checks.md) - future `stable` `release-gate` tier (currently classifies Miri/Kani as signal-only)
 - [Nightly batches scoped to what changed](/quest/0.24/nightly-batch.md) - daily/weekly tier definitions (2026-12-24 trim)
 - [moq-dev/moq#15027](https://github.com/moq-dev/moq/pull/15027) - added diff-scoped Verus, Kani, and Agda to `just ci`

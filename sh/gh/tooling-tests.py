@@ -29,7 +29,7 @@ TREES = ("sh", "infra/maven")
 # Directories searched without their subdirectories, which are packages.
 FLAT = ("bench", "infra/go")
 # Tests of the scripts beside a suite that `just test` runs.
-SINGLE = ("test/smoke/runner.test.py", "test/interop/staging.test.py")
+SINGLE = ("test/smoke/runner.test.py", "test/interop/staging.test.py", "test/interop/scope.test.py")
 # The quest.toml task of a test, by path prefix; any other test's is `tooling`.
 GROUPS = {
     # These read sources and manifests across the tree, so any file is an input.
