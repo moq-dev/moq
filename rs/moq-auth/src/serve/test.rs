@@ -675,8 +675,12 @@ async fn an_expired_certificate_is_rejected_before_remote_limit_accounting() {
 	})
 	.unwrap();
 	let expired = with_peer(request("/"), Some(kio::clock::wall() - Duration::from_secs(1)));
-	let error = server.answer(&expired).await.unwrap_err();
-	assert!(matches!(error, Denial::InvalidToken(_)), "{error:?}");
+	let response = handle(State(server.clone()), Json(expired)).await;
+	assert_eq!(response.status(), StatusCode::FORBIDDEN);
+	let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+	let refusal: crate::Refusal = serde_json::from_slice(&body).unwrap();
+	assert_eq!(refusal.reason, crate::refusal::Reason::Expired);
+	assert_eq!(refusal.root, None);
 	let valid = with_peer(request("/"), Some(kio::clock::wall() + Duration::from_secs(60)));
 	assert!(server.answer(&valid).await.unwrap().is_some());
 }
@@ -1746,6 +1750,7 @@ async fn an_unworkable_policy_is_refused_at_startup() {
 			},
 			|err| matches!(err, Error::InvalidTier(_)),
 		),
+		(bounds(secs(60), secs(0)), |err| matches!(err, Error::ExpiresOutOfRange)),
 		(bounds(None, Some(Duration::MAX)), |err| {
 			matches!(err, Error::ExpiresOutOfRange)
 		}),

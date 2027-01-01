@@ -154,31 +154,28 @@ fn header_value(headers: &reqwest::header::HeaderMap, name: header::HeaderName) 
 		.map(str::to_owned)
 }
 
-fn cache_no_store(headers: &reqwest::header::HeaderMap) -> bool {
+fn cache_directives(headers: &header::HeaderMap) -> impl Iterator<Item = &str> {
 	headers
-		.get(header::CACHE_CONTROL)
-		.and_then(|value| value.to_str().ok())
-		.is_some_and(|value| {
-			value
-				.split(',')
-				.any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
-		})
+		.get_all(header::CACHE_CONTROL)
+		.iter()
+		.filter_map(|value| value.to_str().ok())
+		.flat_map(|value| value.split(','))
+		.map(str::trim)
 }
 
-fn cache_max_age(headers: &reqwest::header::HeaderMap) -> Duration {
-	let Some(value) = headers.get(header::CACHE_CONTROL).and_then(|value| value.to_str().ok()) else {
-		return Duration::ZERO;
-	};
-	if value.split(',').any(|directive| {
-		let directive = directive.trim();
-		directive.eq_ignore_ascii_case("no-cache") || directive.eq_ignore_ascii_case("no-store")
-	}) {
+fn cache_no_store(headers: &header::HeaderMap) -> bool {
+	cache_directives(headers).any(|directive| directive.eq_ignore_ascii_case("no-store"))
+}
+
+fn cache_max_age(headers: &header::HeaderMap) -> Duration {
+	if cache_directives(headers)
+		.any(|directive| directive.eq_ignore_ascii_case("no-cache") || directive.eq_ignore_ascii_case("no-store"))
+	{
 		return Duration::ZERO;
 	}
-	value
-		.split(',')
+	cache_directives(headers)
 		.filter_map(|directive| {
-			let (name, value) = directive.trim().split_once('=')?;
+			let (name, value) = directive.split_once('=')?;
 			name.trim().eq_ignore_ascii_case("max-age").then_some(value)
 		})
 		.find_map(|age| age.trim().parse::<u64>().ok().map(Duration::from_secs))
@@ -310,6 +307,26 @@ mod tests {
 			"{}",
 			requests[1]
 		);
+	}
+
+	#[test]
+	fn a_later_no_store_overrides_freshness() {
+		let mut headers = header::HeaderMap::new();
+		headers.append(header::CACHE_CONTROL, "max-age=60".parse().unwrap());
+		headers.append(header::CACHE_CONTROL, "private, NO-STORE".parse().unwrap());
+		assert!(cache_no_store(&headers));
+		assert_eq!(cache_max_age(&headers), Duration::ZERO);
+	}
+
+	#[test]
+	fn cache_control_combines_all_fields() {
+		let mut headers = header::HeaderMap::new();
+		headers.append(header::CACHE_CONTROL, "public".parse().unwrap());
+		headers.append(header::CACHE_CONTROL, "max-age=60".parse().unwrap());
+		assert_eq!(cache_max_age(&headers), Duration::from_secs(60));
+		headers.append(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+		assert_eq!(cache_max_age(&headers), Duration::ZERO);
+		assert!(!cache_no_store(&headers));
 	}
 
 	#[tokio::test]

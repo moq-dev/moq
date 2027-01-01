@@ -651,11 +651,12 @@ impl Config {
 			return Ok(());
 		}
 		anyhow::ensure!(cfg!(target_os = "linux"), "handoff.socket is Linux-only");
-		// Without a tokio QUIC listener to dial from, static and API peers share one dial
-		// socket of their own, which on a fixed port is bound at startup and not handed on:
-		// a successor could not bind it beside the relay it replaces.
+		// Unpinned static or API peers can bind a shared socket that a
+		// successor cannot take over. Pinned peers dial from ephemeral ports.
 		anyhow::ensure!(
-			self.dials_from_listener() || !self.cluster.dials_statics() || self.connect.resolve().bind.port() == 0,
+			self.dials_from_listener()
+				|| (!self.cluster.shares_socket() && self.cluster.api.url.is_none())
+				|| self.connect.resolve().bind.port() == 0,
 			"handoff.socket cannot hand on the cluster's dial socket: give --connect-bind port 0"
 		);
 		// Its socket is bound outside the handed-on groups, so a successor could not

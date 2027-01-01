@@ -287,39 +287,54 @@ impl Cluster {
 			false => None,
 		};
 
-		// Build every static pinned policy at startup so invalid trust combinations fail before
-		// the reconnect loop can hide them behind redial warnings.
+		// Check each peer’s trust and transport policy without binding a dial socket.
+		// A pinned peer gets its own ephemeral socket only when it dials.
+		let own = node.as_deref().map(PeerKey::canonicalize);
 		for peer in &self.shared.config.connect {
 			let target = DialTarget::from_peer(peer).context("invalid --cluster-connect peer URL")?;
-			if !target.fingerprints.is_empty() {
-				let client = self.peer_config(true, Some(&target))?.init()?;
-				client.close().await;
+			if own.as_ref() == Some(&target.key) {
+				continue;
+			}
+			let pinned = !target.fingerprints.is_empty();
+			let config = self.peer_config(pinned, Some(&target))?;
+			config
+				.dialable(&target.url)
+				.with_context(|| format!("--cluster-connect peer {} can't be dialed", target.key))?;
+			if pinned {
+				config.resolve_tls()?.build()?;
 			}
 		}
 
-		// Built here, so a bad template fails startup rather than every dial, and
-		// last, so a start that fails earlier never binds a fixed `[connect]` port.
-		// Static and API peers share a client. An idle mesh needs no socket.
-		let shared_client = if statics || lan {
+		// Bind a fixed port last. The API can first need this client after startup.
+		let shared_client = if self.shared.config.shares_socket() {
 			let client = self
-				.peer_config(!statics, None)?
+				.peer_config(false, None)?
 				.init()
 				.context("cluster peers configured but the dial template is unusable")?;
-			// A static peer no transport carries would only be redialed forever; refuse it here.
-			// Named by key, never by URL, so an inline `?jwt=` stays out of the error.
-			let own = node.as_deref().map(PeerKey::canonicalize);
-			let undialable = self.shared.config.connect.iter().find_map(|peer| {
-				let target = DialTarget::from_peer(peer).ok()?;
-				let err = client.dialable(&target.url).err()?;
-				(own.as_ref() != Some(&target.key)).then_some((target.key, err))
-			});
-			if let Some((key, err)) = undialable {
-				// Closed, not dropped, so a corrected start can bind a fixed `[connect]` port again.
-				client.close().await;
-				return Err(anyhow::Error::new(err).context(format!("--cluster-connect peer {key} can't be dialed")));
-			}
-			statics.then(|| Box::new(client))
+			Some(Box::new(client))
 		} else {
+			if statics || lan {
+				let config = self.peer_config(true, None)?;
+				// With no concrete peer yet, check that a supplied QUIC dialer
+				// can use this template (including bind and provider conflicts).
+				if config.dialer.is_some() {
+					// Only the scheme matters here, including on scoped IPv6 listeners.
+					config.dialable(&"moqt://localhost".parse()?)?;
+				}
+				config.quic.validate()?;
+				config.connect.websocket.validate()?;
+				anyhow::ensure!(
+					!config.healthy.is_some_and(|value| value.is_zero()),
+					moq_tokio::Error::BackoffHealthy
+				);
+				anyhow::ensure!(
+					!config.connect.resolve().timeout.is_some_and(|value| value.is_zero()),
+					moq_tokio::Error::ZeroBound("connect.timeout")
+				);
+				if api.is_some() || lan {
+					config.resolve_tls()?.build()?;
+				}
+			}
 			None
 		};
 

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::lease::{Consumer, Reason};
 use crate::{Bytes, Error, Grant, Rate, Refusal, Request, Role};
-use moq_net::{Path, Prefix, Prefixes};
+use moq_net::{Path, Prefixes};
 
 /// Turns a request into a live lease. Boxed because the auth client is generic over its
 /// transport and an [`Admitter`] is not.
@@ -552,19 +552,15 @@ fn rebase_fixed(mut grant: Grant, path: &str) -> Result<Grant, Denied> {
 	grant.publish.exclude_hidden = exclude_hidden;
 	let mut mounts = std::collections::BTreeMap::new();
 	for (at, target) in &grant.mounts {
-		let at_prefix: Prefix = at
-			.parse()
-			.map_err(|_| Denied::bad_request("invalid fixed grant mount"))?;
-		if let Some(prefix) = at_prefix.rebase(path.as_str()) {
-			let at = Path::new(at).map_err(|_| Denied::bad_request("invalid fixed grant mount"))?;
-			let target = Path::new(target).map_err(|_| Denied::bad_request("invalid fixed grant mount target"))?;
-			let target = match path.strip_prefix(&at) {
-				None => target,
-				Some(below) => target
-					.join(&below)
-					.map_err(|_| Denied::bad_request("fixed grant mount target exceeds path limit"))?,
-			};
-			mounts.insert(prefix.as_str().to_string(), target.as_str().to_string());
+		let at = Path::new(at).map_err(|_| Denied::bad_request("invalid fixed grant mount"))?;
+		if let Some(relative) = at.strip_prefix(&path) {
+			mounts.insert(relative.as_str().to_owned(), target.clone());
+		} else if let Some(below) = path.strip_prefix(&at) {
+			let target = Path::new(target)
+				.map_err(|_| Denied::bad_request("invalid fixed grant mount target"))?
+				.join(&below)
+				.map_err(|_| Denied::bad_request("fixed grant mount target exceeds path limit"))?;
+			mounts.insert(String::new(), target.as_str().to_owned());
 		}
 	}
 	grant.mounts = mounts;

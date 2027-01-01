@@ -1129,10 +1129,9 @@ async fn retiring(net: &mut Net, a: &Relay, b: &Relay, pins: &[[u8; 32]], peer: 
 	assert_eq!(b.sessions.list(&Filter::default()).len(), 1, "the leg left too soon");
 }
 
-/// A retiring session dialed without pins may be handed over to any trusted leaf, so one the peer
-/// does not allow is aborted as soon as it serves, with no change of the peer to prompt it.
+/// A retiring unpinned leg must stop redialing even before its successor syncs.
 #[test]
-fn a_retiring_link_aborts_a_handover_to_a_revoked_leaf() {
+fn a_retiring_link_never_dials_a_revoked_leaf() {
 	run(|| async {
 		let mut net = Net::new();
 		let (a, b) = renewing(&mut net).await;
@@ -1145,7 +1144,12 @@ fn a_retiring_link_aborts_a_handover_to_a_revoked_leaf() {
 		b.leaves.renew(true);
 		b.authority.reconnect("relay");
 		settle().await;
-		assert_eq!(b.authority.admitted("relay"), 1, "nothing was handed over");
+		assert_eq!(
+			b.authority.admitted("relay"),
+			0,
+			"the old token reached the revoked leaf"
+		);
+		assert_eq!(b.leaves.renewed(), 0);
 		let listed = b.sessions.list(&Filter::default());
 		assert!(listed.is_empty(), "the revoked leaf still serves: {listed:?}");
 	});
@@ -1180,6 +1184,82 @@ fn a_retiring_link_presents_nothing_to_a_revoked_leaf() {
 			assert_eq!(admitted, 0, "a revoked leaf was presented the token, before: {before}");
 		}
 	});
+}
+
+#[test]
+fn pinning_stops_unpinned_reconnects_before_the_replacement_serves() {
+	run(|| async {
+		let mut net = Net::new();
+		let (a, b) = renewing(&mut net).await;
+		let target = tokio::sync::watch::Sender::new(DialTarget::from_peer(&b.peer("relay")).unwrap());
+		a.dial(&target);
+		settle().await;
+		assert_eq!(b.authority.admitted("relay"), 1);
+
+		// Both leaves are trusted, but only the one already serving is pinned.
+		b.leaves.renew(true);
+		let [current, _] = b.leaves.pins();
+		target.send_modify(|target| target.fingerprints = [current].into());
+		settle().await;
+		assert!(b.leaves.renewed() > 0);
+		assert_eq!(b.sessions.list(&Filter::default()).len(), 1);
+		b.authority.reconnect("relay");
+		settle().await;
+		assert_eq!(
+			b.authority.admitted("relay"),
+			0,
+			"a redial presented its token to the unpinned leaf"
+		);
+	});
+}
+
+#[test]
+fn pinning_preserves_tunnels_through_goaway() {
+	run(|| pin_with_tunnel(true));
+}
+
+#[test]
+fn pinning_preserves_tunnels_through_delayed_takeover() {
+	run(|| pin_with_tunnel(false));
+}
+
+async fn pin_with_tunnel(goaway: bool) {
+	let mut net = Net::new();
+	let (a, b) = renewing(&mut net).await;
+	let peer = |token| b.peer(token).with_dial(Prefixes::all()).with_accept(Prefixes::all());
+	let _initial = a.cluster.connect(peer("relay")).unwrap();
+	a.authority.grant("alice", grant(&[""], &[]));
+	b.authority.grant("server", grant(&[], &[""]));
+	let server = net.client(&b, "server").await;
+	let accepts = server.accept("svc");
+	let alice = net.client(&a, "alice").await;
+	settle().await;
+	let mut tunnel = Tunnel::open(&alice, "svc", &accepts).await;
+
+	b.leaves.renew(true);
+	let pinned = |token| peer(token).with_fingerprints([b.leaves.fingerprints[0].clone()]);
+	let _pinned = a.cluster.connect(pinned("relay")).unwrap();
+	settle().await;
+	assert!(b.leaves.renewed() > 0);
+	let _rotated;
+	if goaway {
+		b.authority.reconnect("relay");
+		settle().await;
+		assert_eq!(b.authority.admitted("relay"), 0);
+	} else {
+		kio::clock::sleep(DRAIN).await;
+		b.leaves.renew(false);
+		_rotated = a.cluster.connect(pinned("rotated")).unwrap();
+		settle().await;
+		assert_eq!(b.authority.admitted("rotated"), 1);
+	}
+	tunnel.crosses().await.unwrap();
+	if goaway {
+		assert_eq!(a.cluster.peers().snapshot().peers[0].connections.len(), 1);
+		drop(tunnel);
+		settle().await;
+		assert!(a.cluster.peers().snapshot().peers[0].connections.is_empty());
+	}
 }
 
 /// A session dialed without pins serves on until its pinned replacement does, but a token rotated

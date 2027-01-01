@@ -76,14 +76,18 @@ async fn shutdown_preserves_registration_errors() {
 	check();
 }
 
-#[tokio::test]
-async fn shutdown_precedes_dialability_on_a_closed_listener() {
+async fn dial_listener() -> moq_tokio::Listener {
 	kio::clock::host_time();
 	moq_tokio::crypto::install_default();
 	let mut listen = moq_tokio::listen::Config::default();
 	listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	listen.tls.generate = vec!["localhost".into()];
-	let server = listen.init(Default::default()).unwrap().listen().await.unwrap();
+	listen.init(Default::default()).unwrap().listen().await.unwrap()
+}
+
+#[tokio::test]
+async fn shutdown_precedes_dialability_on_a_closed_listener() {
+	let server = dial_listener().await;
 	let (stop, shutdown) = crate::shutdown::Observer::new(Duration::ZERO);
 	let (cluster, _driver) = Cluster::new(Options {
 		shutdown: Some(shutdown),
@@ -174,6 +178,79 @@ async fn peer_handles_restore_policy_and_respect_other_sources() {
 		Err(ConnectError::Closed)
 	));
 	assert!(mesh.poll_handles(&waiter).is_ready());
+}
+
+#[tokio::test]
+async fn an_api_only_mesh_rejects_a_bind_conflicting_with_its_listener() {
+	let server = dial_listener().await;
+	let mut config = Config::default();
+	config.api.url = Some("file:///peers.json".into());
+	let mut connect = moq_tokio::connect::Config::default();
+	connect.bind = Some("127.0.0.1:0".parse().unwrap());
+	let cluster = new_cluster(config)
+		.unwrap()
+		.with_connect(connect.into())
+		.with_dialer(server.dialer().unwrap());
+	assert!(cluster.start().await.is_err());
+}
+
+#[tokio::test]
+async fn pinned_statics_validate_without_binding_sockets() {
+	moq_tokio::crypto::install_default();
+	let config = Config {
+		connect: vec![Peer::new("https://peer.example").with_fingerprints(["ab".repeat(32)])],
+		..Default::default()
+	};
+	// TEST-NET-1 is not assigned locally, even an ephemeral bind would fail.
+	let mut connect = moq_tokio::connect::Config::default();
+	connect.bind = Some("192.0.2.1:0".parse().unwrap());
+	let cluster = Cluster::spawn(Options::new(config))
+		.unwrap()
+		.with_connect(connect.into());
+	let started = cluster.start().await.unwrap();
+	assert!(started.work.unwrap().shared_client.is_none());
+}
+
+#[tokio::test]
+async fn an_api_only_mesh_builds_the_shared_client_on_first_unpinned_dial() {
+	moq_tokio::crypto::install_default();
+	let mut config = Config::default();
+	config.api.url = Some("file:///peers.json".into());
+	let cluster = new_cluster(config).unwrap().with_connect(Default::default());
+	let started = cluster.clone().start().await.unwrap();
+	assert!(started.work.unwrap().shared_client.is_none());
+	let dial = |peer| {
+		let target = DialTarget::from_peer(&peer).unwrap();
+		cluster
+			.dialer(&target, &cluster.dialed(), moq_net::NodeId::random())
+			.unwrap()
+			.unwrap()
+	};
+	let peer = Peer::new("https://peer.example");
+	let pinned = dial(peer.clone().with_fingerprints(["ab".repeat(32)]));
+	assert!(pinned.leaf_pins.is_some());
+	assert!(pinned._held.is_some());
+	let unpinned = dial(peer);
+	assert!(unpinned._held.is_none());
+	cluster.close().await;
+}
+
+#[tokio::test]
+async fn only_remote_static_pins_must_be_compatible_with_the_dial_template() {
+	moq_tokio::crypto::install_default();
+	for own in [true, false] {
+		let config = Config {
+			node: own.then(|| "https://peer.example".into()),
+			connect: vec![Peer::new("https://peer.example").with_fingerprints(["ab".repeat(32)])],
+			..Default::default()
+		};
+		let mut connect = moq_tokio::connect::Config::default();
+		connect.tls.insecure = Some(true);
+		let cluster = Cluster::spawn(Options::new(config))
+			.unwrap()
+			.with_connect(connect.into());
+		assert_eq!(cluster.start().await.is_ok(), own);
+	}
 }
 
 /// An ordinary CLI client or handoff predecessor can already own the fixed port.

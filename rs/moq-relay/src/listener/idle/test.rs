@@ -15,6 +15,75 @@ async fn pair(timeout: Option<Duration>) -> (Io<tokio::io::DuplexStream>, tokio:
 	(io, client, service.state)
 }
 
+#[tokio::test(start_paused = true)]
+async fn response_finishing_between_idle_check_and_wait_wakes_the_drain() {
+	let (_io, _client, state) = pair(None).await;
+	let mut active = Some(Active::new(state.clone(), Version::HTTP_11));
+	let mut drain = std::pin::pin!(state.wait_until(|| {
+		let idle = state.lock().active == 0;
+		drop(active.take());
+		idle
+	}));
+	assert!(futures_util::poll!(&mut drain).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_request_idle_is_closable_but_a_partial_head_is_not() {
+	let (mut io, mut client, state) = pair(None).await;
+	let mut idle = std::pin::pin!(io.closable());
+	assert!(futures_util::poll!(&mut idle).is_ready());
+	client.write_all(b"G").await.unwrap();
+	io.read_u8().await.unwrap();
+	let mut idle = std::pin::pin!(io.closable());
+	assert!(futures_util::poll!(&mut idle).is_pending());
+	let active = Active::new(state, Version::HTTP_11);
+	assert!(futures_util::poll!(&mut idle).is_pending());
+	drop(active);
+	assert!(futures_util::poll!(&mut idle).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn post_body_and_pipelined_head_have_separate_shutdown_boundaries() {
+	for (body, split) in [(b"x".as_slice(), false), (b"x", true), (b"xG", false)] {
+		let (io, mut client, state) = pair(None).await;
+		let mut idle = std::pin::pin!(io.closable());
+		let (release, wait) = tokio::sync::oneshot::channel();
+		let wait = Arc::new(Mutex::new(Some(wait)));
+		let router = Router::new().route(
+			"/",
+			post(move |body: Bytes| {
+				let wait = wait.lock().unwrap().take().unwrap();
+				async move {
+					assert_eq!(body, "x");
+					wait.await.unwrap();
+					StatusCode::NO_CONTENT
+				}
+			}),
+		);
+		let service = Requests { inner: router, state };
+		let builder = builder(None);
+		let mut connection = std::pin::pin!(builder.serve_connection(
+			hyper_util::rt::TokioIo::new(io),
+			hyper_util::service::TowerToHyperService::new(service),
+		));
+		client
+			.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n")
+			.await
+			.unwrap();
+		assert!(futures_util::poll!(&mut connection).is_pending());
+		client.write_all(body).await.unwrap();
+		assert!(futures_util::poll!(&mut connection).is_pending());
+		assert!(futures_util::poll!(&mut idle).is_pending());
+		if split {
+			client.write_all(b"G").await.unwrap();
+			assert!(futures_util::poll!(&mut connection).is_pending());
+		}
+		release.send(()).unwrap();
+		assert!(futures_util::poll!(&mut connection).is_pending());
+		assert_eq!(futures_util::poll!(&mut idle).is_pending(), split || body == b"xG");
+	}
+}
+
 /// An inner acceptor whose handshake never completes, like a TLS peer that
 /// connects and never sends a ClientHello.
 #[derive(Clone)]

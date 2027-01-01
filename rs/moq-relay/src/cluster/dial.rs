@@ -808,8 +808,8 @@ impl Cluster {
 		}
 		.map_err(ConnectError::failed)?;
 		let own = self.shared.config.node.as_deref().map(PeerKey::canonicalize).as_ref() == Some(&target.key);
-		// Static/API peers reserve their socket at startup.
-		let bind = !own && !self.shared.config.dials_statics() && config.connect.resolve().bind.port() != 0;
+		// Only unpinned statics reserve their socket at startup.
+		let bind = !own && !self.shared.config.shares_socket() && config.connect.resolve().bind.port() != 0;
 		if bind && self.shared.handoff {
 			return Err(ConnectError::Failed(
 				"handoff.socket cannot hand on the cluster's dial socket: give --connect-bind port 0".into(),

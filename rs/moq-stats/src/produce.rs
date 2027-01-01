@@ -1562,10 +1562,9 @@ impl NodePublisher {
 				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 				continue;
 			};
-			let held = &mut paths;
 
 			// A duplicate is dropped into a retry, which finds the live track.
-			held.entry(key).or_insert(request);
+			paths.entry(key).or_insert(request);
 		}
 
 		for (path, request) in paths {
@@ -1584,7 +1583,7 @@ impl NodePublisher {
 			return;
 		}
 		if self.prefixes.len() >= self.max_buckets {
-			tracing::warn!(max_buckets = self.max_buckets, prefix = %path, "stats prefix track limit reached");
+			tracing::debug!(max_buckets = self.max_buckets, prefix = %path, "stats prefix track limit reached");
 			if let Some(request) = request {
 				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 			}

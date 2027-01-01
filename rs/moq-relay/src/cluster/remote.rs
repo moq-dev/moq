@@ -27,10 +27,20 @@ pub(super) struct Leg {
 	pub(super) connecting: moq_tokio::Connecting,
 	pub(super) watch: moq_tokio::connection::Watch,
 	pub(super) observation: moq_tokio::connection::Observation,
+	/// The allowed sessions retained after pinning stopped an unpinned dial.
+	pub(super) stopped: Option<Box<Stopped>>,
 	/// The tokens it was dialed with, or the newest it was granted since.
 	pub(super) granted: Vec<moq_net::auth::Token>,
 	/// What dialed it, which outlives the session.
 	pub(super) dialer: Dialer,
+}
+
+pub(super) struct Stopped {
+	/// Holds the grants and snapshots for enforcing subsequent pin changes.
+	hold: moq_tokio::connection::Drain,
+	/// A peer GOAWAY can start the drain before replacement. Keep its future
+	/// through failed dials, so a retry neither cuts tunnels nor resets grace.
+	finishing: Option<futures_util::future::BoxFuture<'static, moq_tokio::Result<()>>>,
 }
 
 /// The peer's answer to tokens presented in band.
@@ -38,8 +48,33 @@ type Answer = futures_util::future::BoxFuture<'static, moq_net::Result<()>>;
 type PeerClient = (moq_tokio::Client, Option<Held>, Option<moq_tokio::tls::LeafPins>);
 
 impl Leg {
+	/// A peer GOAWAY starts a graceful drain even when no replacement can
+	/// connect. Keep reporting the leg only until its session actually ends.
+	async fn serving_changed(&mut self, timeout: Duration) -> moq_tokio::Result<()> {
+		let Some(stopped) = &mut self.stopped else {
+			return self.changed().await;
+		};
+		if let Some(live) = stopped.hold.live_snapshot()
+			&& kio::wait(|waiter| live.draining.poll(waiter)).await.is_ok()
+		{
+			let finishing = stopped
+				.finishing
+				.get_or_insert_with(|| self.connecting.start_drain(timeout).finish().boxed());
+			let _ = finishing.await;
+		}
+		Err(moq_tokio::Error::Stopped)
+	}
+
 	/// Resolve once the observation changes, with an error once the connection ends.
 	pub(super) async fn changed(&mut self) -> moq_tokio::Result<()> {
+		if let Some(stopped) = &self.stopped {
+			// The reconnect task no longer publishes observations. GOAWAY or close
+			// hands the peer to its replacement, never back to this verifier.
+			if let Some(live) = stopped.hold.live_snapshot() {
+				let _ = kio::wait(|waiter| live.draining.poll(waiter)).await;
+			}
+			return Err(moq_tokio::Error::Stopped);
+		}
 		self.observation = self.watch.changed().await?;
 		Ok(())
 	}
@@ -104,10 +139,10 @@ impl Leg {
 	///
 	/// The verifier comes first: a dial that passed it before then has a session to abort here, or
 	/// one still to be observed.
-	fn enforce(&mut self, pins: &BTreeSet<[u8; 32]>) {
+	fn enforce(&mut self, pins: &BTreeSet<[u8; 32]>, timeout: Duration) {
 		if !pins.is_empty() {
 			self.set_pins(pins);
-			self.abort_revoked(pins);
+			self.abort_revoked(pins, timeout);
 		}
 	}
 
@@ -118,30 +153,25 @@ impl Leg {
 		}
 	}
 
-	fn abort_revoked(&self, pins: &BTreeSet<[u8; 32]>) {
-		if self.dialer.leaf_pins.is_none() && !self.dialer.target.lan {
-			// An unpinned reconnect loop cannot update its verifier. Keep an
-			// allowed live session until its pinned replacement serves, but stop
-			// the loop when it has no allowed live session to preserve.
-			let live = self.connecting.live();
-			if let Some(snapshot) = self.connecting.predecessor()
-				&& revoked(&snapshot, pins)
-			{
-				snapshot.abort(moq_net::SessionError::Internal.into());
-			}
-			if live.as_ref().is_none_or(|snapshot| revoked(snapshot, pins)) {
-				self.connecting.abort(moq_net::SessionError::Internal.into());
-			}
+	fn abort_revoked(&mut self, pins: &BTreeSet<[u8; 32]>, timeout: Duration) {
+		if !self.honours(pins) {
+			// Stop before inspecting either snapshot. A disconnect or GOAWAY can
+			// race the pin change even while the current leaf is still allowed.
+			let stopped = self.stopped.get_or_insert_with(|| {
+				Box::new(Stopped {
+					hold: self.connecting.start_drain(timeout),
+					finishing: None,
+				})
+			});
+			let drain = &stopped.hold;
+			abort_snapshots(drain.live_snapshot(), drain.predecessor_snapshot(), pins);
 			return;
 		}
-		for snapshot in [self.connecting.live(), self.connecting.predecessor()]
-			.into_iter()
-			.flatten()
-		{
-			if revoked(&snapshot, pins) {
-				snapshot.abort(moq_net::SessionError::Internal.into());
-			}
-		}
+		abort_snapshots(
+			self.connecting.live().as_ref(),
+			self.connecting.predecessor().as_ref(),
+			pins,
+		);
 	}
 
 	/// Drain a replaced session with an empty-URI GOAWAY, then clear it from `/nodes`.
@@ -168,7 +198,7 @@ impl Leg {
 			loop {
 				// Read anew each turn: the live leg may share the verifier, which an older set would widen.
 				let pins = peer.borrow_and_update().fingerprints.clone();
-				self.enforce(&pins);
+				self.enforce(&pins, deadline.saturating_duration_since(kio::clock::now()));
 				if !self.serving() {
 					break;
 				}
@@ -190,10 +220,18 @@ impl Leg {
 			}
 		}
 		let timeout = deadline.saturating_duration_since(kio::clock::now());
+		// The pin change may precede takeover by an arbitrarily long time.
+		// Capture the same stopped sessions with the actual retirement deadline
+		// before releasing the hold that kept their grants alive.
 		let drain = self.connecting.start_drain(timeout);
 		let pins = peer.borrow_and_update().fingerprints.clone();
 		let snapshots = (drain.live_snapshot().cloned(), drain.predecessor_snapshot().cloned());
-		abort_snapshots(&snapshots, &pins);
+		let finishing = self
+			.stopped
+			.take()
+			.and_then(|stopped| stopped.finishing)
+			.unwrap_or_else(|| drain.finish().boxed());
+		abort_snapshots(snapshots.0.as_ref(), snapshots.1.as_ref(), &pins);
 		let mut peer = peer;
 		let abort_updates = async move {
 			loop {
@@ -201,10 +239,10 @@ impl Leg {
 					std::future::pending::<()>().await;
 				}
 				let pins = peer.borrow_and_update().fingerprints.clone();
-				abort_snapshots(&snapshots, &pins);
+				abort_snapshots(snapshots.0.as_ref(), snapshots.1.as_ref(), &pins);
 			}
 		};
-		let result = match futures_util::future::select(drain.finish().boxed(), abort_updates.boxed()).await {
+		let result = match futures_util::future::select(finishing, abort_updates.boxed()).await {
 			futures_util::future::Either::Left((result, _)) => result,
 			futures_util::future::Either::Right(((), _)) => unreachable!("pin update watcher never returns"),
 		};
@@ -229,13 +267,14 @@ fn revoked(snapshot: &moq_tokio::connection::Live, pins: &BTreeSet<[u8; 32]>) ->
 }
 
 fn abort_snapshots(
-	snapshots: &(Option<moq_tokio::connection::Live>, Option<moq_tokio::connection::Live>),
+	live: Option<&moq_tokio::connection::Live>,
+	predecessor: Option<&moq_tokio::connection::Live>,
 	pins: &BTreeSet<[u8; 32]>,
 ) {
 	if pins.is_empty() {
 		return;
 	}
-	for snapshot in [&snapshots.0, &snapshots.1].into_iter().flatten() {
+	for snapshot in [live, predecessor].into_iter().flatten() {
 		if revoked(snapshot, pins) {
 			snapshot.abort(moq_net::SessionError::Internal.into());
 		}
@@ -468,19 +507,24 @@ impl Cluster {
 		let mut shutdown = self.shared.shutdown.clone();
 		loop {
 			if !target.fingerprints.is_empty() {
-				live.abort_revoked(&target.fingerprints);
-				if let Renewal::Replacing(next) = &renewal {
-					next.abort_revoked(&target.fingerprints);
+				let timeout = shutdown.clients().drain_timeout;
+				live.abort_revoked(&target.fingerprints, timeout);
+				if let Renewal::Replacing(next) = &mut renewal {
+					next.abort_revoked(&target.fingerprints, timeout);
 				}
 			}
 			dial.serving(live.id, &live.observation);
 			*connected |= live.observation.connects > 0;
 			// Whether the live session needs a replacement, dialed at the end of this turn.
+			let timeout = shutdown.clients().drain_timeout;
 			let replace = tokio::select! {
 				biased;
 				() = shutdown.started() => break,
-				changed = live.changed() => {
+				changed = live.serving_changed(timeout) => {
 					if let Err(err) = changed {
+						if live.stopped.is_some() {
+							dial.serving_drained(live.id);
+						}
 						// The live session gave up: a replacement already dialed carries on.
 						let Renewal::Replacing(next) = std::mem::replace(&mut renewal, Renewal::Settled) else {
 							return Err(err.into());
@@ -530,7 +574,7 @@ impl Cluster {
 						true
 					}
 					// The peer may take by now what it refused, and tunnels would rather stay.
-					Renewed::Retry => match tunnels && live.dialer.target.same_dial(&target) {
+					Renewed::Retry => match tunnels && live.stopped.is_none() && live.dialer.target.same_dial(&target) {
 						true => match live.present(&presented, tunnels) {
 							Some(answer) => {
 								renewal = Renewal::Answering(answer);
@@ -569,9 +613,10 @@ impl Cluster {
 							force_replace = true;
 						}
 						if !next_target.fingerprints.is_empty() {
-							live.abort_revoked(&next_target.fingerprints);
-							if let Renewal::Replacing(next) = &renewal {
-								next.abort_revoked(&next_target.fingerprints);
+							let timeout = shutdown.clients().drain_timeout;
+							live.abort_revoked(&next_target.fingerprints, timeout);
+							if let Renewal::Replacing(next) = &mut renewal {
+								next.abort_revoked(&next_target.fingerprints, timeout);
 							}
 						}
 					}
@@ -587,10 +632,10 @@ impl Cluster {
 					// Every later dial presents them, and the live session tries them in band.
 					// Not one whose dials may reach a leaf the peer does not allow: only its pinned
 					// replacement presents them.
-					let answer = (rotated && !force_replace && live.honours(&target.fingerprints))
+					let answer = (rotated && !force_replace && live.stopped.is_none() && live.honours(&target.fingerprints))
 						.then(|| live.present(&presented, tunnels))
 						.flatten();
-					let stays = !force_replace && live.dialer.target.same_dial(&target);
+					let stays = !force_replace && live.stopped.is_none() && live.dialer.target.same_dial(&target);
 					match (answer, &renewal) {
 						// Back to what the live session is and has.
 						_ if tunnels && stays && live.granted == presented => {
@@ -713,8 +758,13 @@ impl Cluster {
 	/// cluster closes, or when the client can never reach it.
 	fn peer_client(&self, addrs: &moq_tokio::Addrs, target: &DialTarget) -> anyhow::Result<Option<PeerClient>> {
 		// LAN peers need their own fingerprint, even on a shared listener.
-		let shared_client = match &*self.shared.dialers.lock() {
-			DialersPhase::Open(state) if !target.lan && target.fingerprints.is_empty() => state.shared_client.clone(),
+		let shared_client = match &mut *self.shared.dialers.lock() {
+			DialersPhase::Open(state) if !target.lan && target.fingerprints.is_empty() => {
+				if state.shared_client.is_none() && self.shared.config.api.url.is_some() {
+					state.shared_client = Some(self.peer_config(false, None)?.init()?);
+				}
+				state.shared_client.clone()
+			}
 			DialersPhase::Open(_) => None,
 			DialersPhase::Closing(_) => return Ok(None),
 		};

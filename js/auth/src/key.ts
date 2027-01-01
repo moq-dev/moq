@@ -403,7 +403,6 @@ export class SigningKey {
 		return this.#jwk.kid;
 	}
 	/** The scope, when configured. */
-	// fallow-ignore-next-line unused-class-member
 	get scope(): Jwk["scope"] {
 		return structuredClone(this.#jwk.scope);
 	}
@@ -422,7 +421,11 @@ export class SigningKey {
 			throw new Error("cannot remove an existing key scope");
 		const jwk = structuredClone(this.#jwk);
 		jwk.scope = scope === undefined ? undefined : ScopeSchema.parse(scope);
-		if (jwk.scope) Path.signable(jwk.scope.root);
+		if (jwk.scope) {
+			Path.signable(jwk.scope.root);
+			if (this.#jwk.scope && !Scope.allows(this.#jwk.scope, jwk.scope))
+				throw new Error("Cannot widen an existing key scope");
+		}
 		return new SigningKey(jwk, this.#cryptoKey);
 	}
 	/** Sign claims with this key. */

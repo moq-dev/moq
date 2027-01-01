@@ -208,6 +208,17 @@ async fn fixed_root_is_preserved_and_requires_root_capability() {
 	assert_eq!(guard.path().as_str(), "canonical");
 }
 
+#[test]
+fn fixed_mount_treats_stars_as_literal_path_segments() {
+	let mut source = grant(&[], &[""]);
+	source.mounts.insert("svc/*".into(), "origin".into());
+	for (path, at, target) in [("svc", "*", "origin"), ("svc/*/cam", "", "origin/cam")] {
+		let rebased = rebase_fixed(source.clone(), path).unwrap();
+		assert_eq!(rebased.mounts.get(at).map(String::as_str), Some(target));
+	}
+	assert!(rebase_fixed(source, "svc/other").unwrap().mounts.is_empty());
+}
+
 #[tokio::test]
 async fn fixed_mount_rebases_its_target_when_dialed_below_the_mount() {
 	let mut source = grant(&[], &[""]);

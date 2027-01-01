@@ -97,6 +97,30 @@ fn malformed_material_fails_at_import() {
 }
 
 #[test]
+fn derived_signers_cannot_widen_scope() {
+	let parent = signer()
+		.with_scope(crate::Scope::new("room", prefixes(&["live"]), prefixes(&[])))
+		.unwrap();
+	let child = parent
+		.clone()
+		.with_scope(crate::Scope::new("room/live", prefixes(&["cam"]), prefixes(&[])))
+		.unwrap();
+	assert!(child.clone().with_scope(child.scope().unwrap().clone()).is_ok());
+	for wider in [
+		parent.scope().unwrap().clone(),
+		crate::Scope::new("room", prefixes(&["lively"]), prefixes(&[])),
+		crate::Scope::new("room/live/cam", prefixes(&[]), prefixes(&[""])),
+		child.scope().unwrap().clone().with_push(prefixes(&[""])),
+		child.scope().unwrap().clone().with_listen(prefixes(&[""])),
+	] {
+		assert!(matches!(
+			child.clone().with_scope(wider),
+			Err(crate::Error::ScopeExceeded)
+		));
+	}
+}
+
+#[test]
 fn scope_is_enforced_when_signing_and_verifying() {
 	let unrestricted = signer();
 	let scoped = unrestricted
