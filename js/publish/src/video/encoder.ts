@@ -283,6 +283,11 @@ export class Encoder {
 	// leaves it disabled, which is accurate: no frames are coming.
 	#paused = false;
 
+	// The capture clock can restart when a camera is reopened or replaced. Keep the last published
+	// timestamp per track so each new encode run maps its source epoch strictly after the content the
+	// track already holds.
+	#timeline?: { track: Moq.Track.Producer; last?: number };
+
 	constructor(name: string, props?: EncoderProps) {
 		this.name = name;
 		this.in = {
@@ -479,6 +484,8 @@ export class Encoder {
 		if (!capture) return;
 
 		const producer = new Container.Legacy.Producer(track, new Container.Legacy.Format("video"));
+		const timeline = this.#timeline?.track === track ? this.#timeline : { track };
+		this.#timeline = timeline;
 		// Set once the track is about to end, settled once the teardown below wrote what the codec held.
 		let closing: PromiseWithResolvers<void> | undefined;
 		const slot = slots.peek();
@@ -497,6 +504,7 @@ export class Encoder {
 		let lastEncoded: number | undefined;
 		// The catalog declares no reordering, so each chunk must present after the one before it.
 		let lastOutput: number | undefined;
+		let seenFanout: unknown;
 		// The largest group demand asked for that a keyframe already answers, including one still in
 		// the encoder. A join over the refresh ratio asks for one past the largest, which the next frame
 		// opens; any other join is served by a group already written, encoded with or without demand.
@@ -514,6 +522,7 @@ export class Encoder {
 			return answered !== undefined && answered > largest ? answered : largest;
 		};
 		let tearingDown = false;
+		let outputEnabled = true;
 
 		// Keep the budget through a disable, which clears the live config before the black keyframe.
 		let quantizer: { scale: Scale; control: Quantizer } | undefined;
@@ -572,6 +581,10 @@ export class Encoder {
 		effect.spawn(async () => {
 			const encoder = new VideoEncoder({
 				output: (frame: EncodedVideoChunk) => {
+					// A browser may deliver an output after flush or close. Once this encode run is
+					// retired, its output belongs to the old capture state and must never reach a
+					// producer used by a replacement run.
+					if (!outputEnabled) return;
 					// Neither published nor counted, even once the replacement group has started.
 					if (discardBefore !== undefined && frame.timestamp <= discardBefore) return;
 					if (lastOutput !== undefined && frame.timestamp <= lastOutput) {
@@ -693,23 +706,66 @@ export class Encoder {
 			effect.run((effect) => {
 				const fanout = effect.get(capture.out.frames);
 				if (!fanout) return;
+				if (seenFanout !== undefined && seenFanout !== fanout) {
+					// A capture replacement is a source discontinuity on this reused track. The
+					// first picture must open a fresh group after the timestamp mapper floors it.
+					producer.discontinuity();
+					this.#cut = true;
+					lastKeyframe = undefined;
+				}
+				seenFanout = fanout;
+				let offset: number | undefined;
+				const normalize = (input: VideoFrame): VideoFrame => {
+					if (offset === undefined) {
+						const largest = track.largest()?.group;
+						const scale = track.timescale;
+						const floor =
+							largest === undefined || scale === undefined || scale === null
+								? undefined
+								: (Number(largest) * 1_000_000) / scale;
+						const last = Math.max(
+							timeline.last ?? Number.NEGATIVE_INFINITY,
+							floor ?? Number.NEGATIVE_INFINITY,
+						);
+						offset = Number.isFinite(last) && input.timestamp <= last ? last + 1 - input.timestamp : 0;
+					}
+					const timestamp = input.timestamp + offset;
+					timeline.last = Math.max(timeline.last ?? timestamp, timestamp);
+					if (timestamp === input.timestamp) return input;
+					try {
+						const frame = new VideoFrame(input, { timestamp });
+						input.close();
+						return frame;
+					} catch (error) {
+						input.close();
+						throw error;
+					}
+				};
 
 				// Our own stream off the shared capture, so the preview or another rendition reading
 				// slowly can't take frames from this one. Teardown ends a pending read by cancelling it;
 				// racing the read against teardown would drop a frame that had already resolved, unclosed.
 				const reader = fanout.subscribe(effect).getReader();
+				let accepting = true;
 				effect.cleanup(() => {
+					accepting = false;
+					// A capture replacement invalidates output queued before the last submitted
+					// picture. The replacement mapper starts after that boundary, so it remains
+					// publishable while an old codec callback cannot splice into the new group.
+					if (capture.out.frames.peek() !== fanout) discardBefore = lastEncoded;
 					reader.cancel().catch(() => {});
 				});
 
 				effect.spawn(async () => {
 					for (;;) {
-						const { value: frame } = await reader.read();
-						if (!frame) break;
+						const { value } = await reader.read();
+						if (!value) break;
+						let frame = value;
 
 						// Ours now: every path below has to close it.
 						try {
-							if (effect.abort.aborted) break;
+							if (!accepting || effect.abort.aborted) break;
+							frame = normalize(frame);
 							if (retiring) continue;
 							const live = this.#live.peek();
 							const bitrate = live?.rate ?? budget;
@@ -855,12 +911,14 @@ export class Encoder {
 							);
 							whole = (await race([flushed, track.closed])) === true;
 						}
+						outputEnabled = false;
 						if (encoder.state !== "closed") encoder.close();
 						// A failed codec leaves the group open, which closing the track resets.
 						if (whole) producer.cut();
 						closing.resolve();
 					})(closing);
 				} else {
+					outputEnabled = false;
 					if (encoder.state !== "closed") encoder.close();
 					// The broadcast owns this static track across gaps (a disable, or with `onDemand: "all"` a
 					// demand gap). Close the current group, marking the break so a later subscriber resumes on

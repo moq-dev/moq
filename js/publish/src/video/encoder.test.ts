@@ -815,8 +815,8 @@ async function readCatalog(broadcast: Broadcast): Promise<Catalog.Root | undefin
 }
 
 // Step through 40 back-to-back probes, which outlasts any chain of re-probes a test triggers.
-async function settle(): Promise<void> {
-	for (let i = 0; i < 40; i++) await clock.advance(PROBE);
+async function settle(times = 40): Promise<void> {
+	for (let i = 0; i < times; i++) await clock.advance(PROBE);
 }
 
 // The codec probe only speaks for the codec and coded-size ceiling it ran against. Those live in
@@ -1929,7 +1929,7 @@ class RecordingVideoEncoder {
 
 	// Records the test's frames only, not the probe's, and outputs each a task later as WebCodecs does.
 	encode(frame: VideoFrame, options?: VideoEncoderEncodeOptions): void {
-		if (!(frame instanceof Frame)) return;
+		if (!(frame instanceof Frame) && !(frame instanceof FakeVideoFrame && frame.timestamp > 0)) return;
 		const key = !!options?.keyFrame;
 		if (key) RecordingVideoEncoder.keys.push(frame.timestamp / 1000);
 		const type = key ? "key" : "delta";
@@ -1994,6 +1994,185 @@ async function installRecording() {
 		},
 	};
 }
+
+function manualRecordingFanout() {
+	let controller!: ReadableStreamDefaultController<VideoFrame>;
+	const fanout = new Distributor(
+		new ReadableStream<VideoFrame>({
+			start: (c) => {
+				controller = c;
+			},
+		}),
+		{ clone: (frame) => frame.clone(), release: (frame) => frame.close() },
+	);
+	return {
+		fanout,
+		push(timestamp: number) {
+			controller.enqueue(new Frame(timestamp) as unknown as VideoFrame);
+		},
+	};
+}
+
+test("camera reopen and device switch keep HD and SD groups monotonic", async () => {
+	using _recording = await installRecording();
+	const first = manualRecordingFanout();
+	const frames = new Signal<Distributor<VideoFrame> | undefined>(first.fanout);
+	const capture = {
+		in: { source: new Signal({ getSettings: () => ({ frameRate: 30 }), getConstraints: () => ({}) }) },
+		out: { display: new Signal({ width: 1280, height: 720 }), frames },
+	};
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("camera-switch.hang"),
+		thumbnail: false,
+	});
+	const hd = new Encoder("hd", { broadcast, capture: capture as never, config: { frameRate: 1_000_000 } });
+	const sd = new Encoder("sd", {
+		broadcast,
+		capture: capture as never,
+		config: { maxScale: 0.25, frameRate: 1_000_000 },
+	});
+	let current = first;
+	let hdViewer: Moq.Track.Subscriber | undefined;
+	let sdViewer: Moq.Track.Subscriber | undefined;
+	try {
+		await settle();
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("expected a network broadcast");
+		hdViewer = net.track("hd").subscribe({ ranges: [{}] });
+		sdViewer = net.track("sd").subscribe({ ranges: [{}] });
+
+		first.push(10_000_000);
+		await clock.advance(PROBE);
+		const firstHd = await hdViewer.recvGroup();
+		const firstSd = await sdViewer.recvGroup();
+		if (!firstHd || !firstSd) throw new Error("expected the opening groups");
+		const firstHdFrame = await firstHd.readFrame();
+		const firstSdFrame = await firstSd.readFrame();
+		expect(firstHdFrame && Moq.Varint.decode(firstHdFrame.payload)[0]).toBe(10_000_000);
+		expect(firstSdFrame && Moq.Varint.decode(firstSdFrame.payload)[0]).toBe(10_000_000);
+
+		// Reopen the same camera, then switch devices. Each replacement starts its own source clock
+		// below the old one, which used to wedge both renditions on their reused track identities.
+		for (const timestamp of [1_000, 2_000]) {
+			const next = manualRecordingFanout();
+			if (timestamp === 1_000) {
+				frames.set(undefined);
+				current.fanout.close();
+				await settle(100);
+			} else {
+				current.fanout.close();
+			}
+			frames.set(next.fanout);
+			await settle(100);
+			await clock.advance(PROBE);
+			next.push(timestamp);
+			await clock.advance(PROBE);
+			current = next;
+			const hdGroup = await hdViewer.recvGroup();
+			const sdGroup = await sdViewer.recvGroup();
+			if (!hdGroup || !sdGroup) throw new Error("expected a replacement group");
+			const hdFrame = await hdGroup.readFrame();
+			const sdFrame = await sdGroup.readFrame();
+			expect(hdFrame && Moq.Varint.decode(hdFrame.payload)[0]).toBeGreaterThan(10_000_000);
+			expect(sdFrame && Moq.Varint.decode(sdFrame.payload)[0]).toBeGreaterThan(10_000_000);
+		}
+
+		// Both encoders accepted every replacement frame and advanced their own mapped epoch.
+		const keys = RecordingVideoEncoder.keys;
+		expect(keys).toHaveLength(6);
+		expect(keys[0]).toBe(keys[1]);
+		expect(keys[2]).toBe(keys[3]);
+		expect(keys[4]).toBe(keys[5]);
+		expect(keys[2]).toBeGreaterThan(keys[0]);
+		expect(keys[4]).toBeGreaterThan(keys[2]);
+		expect(firstHd.start).toBe(10_000_000n);
+		expect(firstSd.start).toBe(10_000_000n);
+		expect(hd.out.error.peek()).toBeUndefined();
+		expect(sd.out.error.peek()).toBeUndefined();
+	} finally {
+		hdViewer?.close();
+		sdViewer?.close();
+		hd.close();
+		sd.close();
+		current.fanout.close();
+		broadcast.close();
+	}
+});
+
+test("a restarted keyframe in one millisecond advances the track tick", async () => {
+	using _recording = await installRecording();
+	const first = manualRecordingFanout();
+	const frames = new Signal(first.fanout);
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MILLI });
+	const rendition = {
+		slot: new Signal(undefined),
+		config: new Signal(undefined),
+		stats: new Signal(undefined),
+		failure: new Signal(undefined),
+		track: new Signal<Moq.Track.Producer | undefined>(track),
+		join: new Signal(undefined),
+		close: () => {
+			track.finish();
+			track.close();
+		},
+	};
+	const capture = {
+		in: { source: new Signal({ getSettings: () => ({ frameRate: 30 }), getConstraints: () => ({}) }) },
+		out: { display: new Signal({ width: 640, height: 480 }), frames },
+	};
+	const encoder = new Encoder("video", {
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
+		capture: capture as never,
+		config: { frameRate: 1_000_000 },
+	});
+	const viewer = track.subscribe({ ranges: [{}] });
+	let current = first;
+	try {
+		await settle();
+		first.push(10_000_000);
+		await clock.advance(PROBE);
+		const opening = await viewer.recvGroup();
+		if (!opening) throw new Error("expected the opening group");
+		const openingFrame = await opening.readFrame();
+		expect(openingFrame && Moq.Varint.decode(openingFrame.payload)[0]).toBe(10_000_000);
+
+		const next = manualRecordingFanout();
+		frames.set(next.fanout);
+		current.fanout.close();
+		await settle(100);
+		await clock.advance(PROBE);
+		next.push(9_999_999);
+		await clock.advance(PROBE);
+		current = next;
+
+		let replacementStart = 0n;
+		let replacementTimestamp = 0;
+		for (;;) {
+			const replacement = await viewer.recvGroup();
+			if (!replacement) throw new Error("expected a replacement group");
+			const replacementFrame = await replacement.readFrame();
+			if (!replacementFrame) continue;
+			const [timestamp, payload] = Moq.Varint.decode(replacementFrame.payload);
+			if (payload.byteLength === 0) continue;
+			replacementStart = replacement.start;
+			replacementTimestamp = timestamp;
+			break;
+		}
+		expect(replacementStart).toBeGreaterThan(opening.start);
+		expect(replacementTimestamp).toBeGreaterThan(10_000_000);
+		expect(encoder.out.error.peek()).toBeUndefined();
+	} finally {
+		viewer.close();
+		encoder.close();
+		current.fanout.close();
+		rendition.close();
+	}
+});
 
 /** A rendition with a subscriber. */
 function watched(name: string) {
