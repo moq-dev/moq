@@ -49,8 +49,8 @@ NOT_API = re.compile(r"^(benches|tests|examples)/|\.md$")
 # Feature unification only; every crate depends on it, so seeding it would select all.
 HACK = "workspace-hack"
 FFI_CRATES = {"libmoq", "moq-ffi"}
-# What uniffi-bindgen-cpp renders moq-ffi's surface with (sh/api-diff/ffi.sh).
-FFI_CONFIG = "cpp/moq/uniffi.toml"
+# What sh/api-diff/ffi.sh builds moq-ffi with, and uniffi-bindgen-cpp renders its surface with.
+FFI_CONFIG = {"sh/build-ffi.sh", "cpp/moq/uniffi.toml"}
 # What either header is generated from, within its crate; packaging and C fixtures are not.
 FFI_INPUT = re.compile(r"^(src/|(build|header)\.rs$|Cargo\.toml$)")
 # js/common renders every report, so it can move any baseline.
@@ -87,7 +87,7 @@ def select(paths, crates, edges, js_packages, lock_seeds, flake_moved):
                 return everything
             locked |= set(found)
             continue
-        if path == FFI_CONFIG:
+        if path in FFI_CONFIG:
             ffi = True
             continue
         if JS_RENDERER.search(path):

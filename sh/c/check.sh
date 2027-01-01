@@ -77,7 +77,7 @@ else
     # Cargo under `mbx exec` compiles Rust uncached, so build moq-ffi's shared default
     # (.cargo/config.toml) first, where mbx caches it, and CMake's cargo finds it fresh.
     if [[ -z "$ffi_dir" && "${cmake_command[0]}" == mbx ]]; then
-        (cd .. && cargo build-ffi)
+        bash ../sh/build-ffi.sh
     fi
     "${cmake_command[@]}" -S moq -B "$build/package" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_LIBDIR="$libdir" -DMOQ_FFI_DIR="$ffi_dir"
     "${cmake_command[@]}" --build "$build/package" --config Release
@@ -112,7 +112,7 @@ if [[ -z "$archive" && -z "$ffi_dir" && "$(uname -s)" != MINGW* && "$(uname -s)"
 set -euo pipefail
 case "$1" in
     metadata) printf '{"target_directory":"%s"}\n' "$CARGO_TARGET_DIR" ;;
-    build-ffi)
+    build)
         lib="$STUB_LIB_DIR/libmoq_ffi"
         mkdir -p "$STUB_LIB_DIR"
         echo static >"$lib.a"

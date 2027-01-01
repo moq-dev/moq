@@ -13,7 +13,9 @@ moq = "run --bin moq --"
 # it. Append a profile, `--target`, or `--lib`, never features. A cdylib's file
 # name carries no feature hash, so a build with other features replaces
 # `libmoq_ffi.so` under everyone reading it; such a build takes a target
-# directory of its own (`target/ffi-testing`, for py's `testing` build).
+# directory of its own (`target/ffi-testing`, for py's `testing` build). Host
+# builds in scripts go through sh/build-ffi.sh, which mbx caches, so keep it a
+# one-line string.
 # Aliases resolve from the working directory, so run it inside the checkout.
 build-ffi = "build --locked --package moq-ffi --features openh264"
 

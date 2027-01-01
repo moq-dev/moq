@@ -1102,6 +1102,7 @@ esac
             ("rs/moq-net/src/session.rs", "cross depth rust"),
             ("rs/uniffi-bindgen/Cargo.toml", "cross depth flake locks py rust tooling"),
             ("rust-toolchain.toml", "cross depth flake rust snippets"),
+            ("sh/build-ffi.sh", "c cpp go kt swift tooling"),
             ("sh/rs/select.sh", "cross depth rust tooling"),
             ("snek.toml", "miri rattle"),
             ("swift/Sources/Moq/Moq.swift", "swift"),

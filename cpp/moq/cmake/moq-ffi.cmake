@@ -37,8 +37,14 @@ if(CMAKE_SCRIPT_MODE_FILE)
     )
     string(JSON _target_dir GET "${_metadata}" target_directory)
     file(TO_CMAKE_PATH "${_target_dir}" _target_dir)
-    # The shared default build (.cargo/config.toml), which the prebuilt input matches.
-    set(_args build-ffi --message-format=json-render-diagnostics)
+    # The shared default build, which the prebuilt input matches: .cargo/config.toml's alias
+    # spelled out, since mbx caches no alias there (sh/build-ffi.sh).
+    file(STRINGS "${WORKSPACE}/.cargo/config.toml" _alias REGEX "^build-ffi = ")
+    if(NOT _alias MATCHES "^build-ffi = \"(build [^\"]+)\"$")
+        message(FATAL_ERROR "no build-ffi alias string in ${WORKSPACE}/.cargo/config.toml")
+    endif()
+    string(REPLACE " " ";" _args "${CMAKE_MATCH_1}")
+    list(APPEND _args --message-format=json-render-diagnostics)
     if(RELEASE)
         list(APPEND _args --release)
     endif()
