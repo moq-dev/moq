@@ -145,6 +145,11 @@ class CountTest(unittest.TestCase):
                 # The first expression on the next line, whatever leads up to it.
                 body(edge + "Poll::Ready(" + branch + ")"): 0,
                 body(edge + "g().map_err(|e| " + branch + ")?;"): 0,
+                # Past any attributes on it.
+                edge + '#[inline]\n#[cfg(any(a, b))] #[expect(x::y, reason = "why]")]\n' + body(branch): 0,
+                body(edge + "#[allow(unused)]\n" + branch): 0,
+                body(edge + "#[allow(unused)]\nlet bad = e == FooError::Bar;"): 0,
+                edge + "#[inline]\n" + body(branch) + body(branch): 1,
                 # A marker covers nothing past its scope.
                 edge + body(branch) + body(branch): 1,
                 body(edge + branch + branch): 1,
@@ -194,6 +199,10 @@ class CountTest(unittest.TestCase):
             + " } }": "unused",
             # A marker on test code reaches no code after it.
             "#[cfg(test)]\nmod test {\n// scan:allow(error-branch, edge): why\nfn a() {}\n}\n" + used: "unused",
+            "// scan:allow(error-branch, edge): why\n#[inline]\n#[cfg(test)]\nfn a() {}\n" + used: "unused",
+            # An attribute doesn't widen what a marker may cover.
+            "// scan:allow(error-branch, edge): why\n#[a]\nimpl FooError { " + used + " }": "must sit right before",
+            "// scan:allow(error-branch, edge): why\n#[inline]\nasync " + used: "more than map",
         }.items():
             with self.subTest(text), self.assertRaisesRegex(scan.MarkerError, "line \\d+: .*" + error):
                 errors(text)
@@ -281,15 +290,38 @@ class CountTest(unittest.TestCase):
                 body("limits::Client::default();"): 0,
                 body("// scan:allow(reqwest-client): caller deadline\nlet c = reqwest::Client::builder().build();"): 0,
                 body("// scan:allow(reqwest-client): caller deadline\nreqwest::get(a); reqwest::get(b);"): 1,
+                body("// scan:allow(reqwest-client): caller deadline\nlet c =\n\treqwest::Client::new();"): 0,
+                body(
+                    "// scan:allow(reqwest-client): caller deadline\n#[allow(x)]\nlet c = f(\na,\nreqwest::get(b));"
+                ): 0,
+                body("reqwest::Client::builder().layer::<A<B>>(l).timeout(T).build();"): 0,
+                body("reqwest::Client::builder().layer::<fn(A) -> B>(l).timeout::<D>(T).build();"): 0,
+                body("reqwest::Client::builder().layer::<A>(l).build();"): 1,
+                "use reqwest::ClientBuilder as Http; " + body("Http::new().build();"): 1,
+                "use reqwest::ClientBuilder as Http; " + body("Http::default().timeout(T).build();"): 0,
+                "use reqwest::{self as http, get}; " + body("http::Client::new(); http::get(a); get(b);"): 3,
+                "use reqwest::get as fetch; " + body("fetch::<&str>(a); self.fetch(a); cache::fetch(a);"): 1,
+                "use reqwest::*; " + body("Client::new(); ClientBuilder::new().build(); get(a);"): 3,
+                "use reqwest::Client; " + body("moq_rtsp::Client::new();"): 0,
+                "use cache::get; " + body("get(a);"): 0,
                 body('let s = "// scan:allow(reqwest-client): reason";\nreqwest::get(url);'): 1,
             },
         )
 
     def test_reqwest_marker_must_cover_one_untimed_call(self):
-        for statement in ("other(); reqwest::get(url);", "reqwest::Client::builder().timeout(T);", "other();"):
+        for statement in (
+            "other(); reqwest::get(url);",
+            "reqwest::Client::builder().timeout(T);",
+            "other();",
+            # Past the statement, in a block it opens, in another field, and after test code.
+            "other();\nreqwest::get(url);",
+            "let c = async {\nreqwest::get(url)\n};",
+            "a: b,\nc: reqwest::get(url),",
+            "#[allow(x)]\n#[cfg(test)]\nlet a = b;\nreqwest::get(url);",
+        ):
             raw = body("// scan:allow(reqwest-client): caller deadline\n" + statement)
-            with self.assertRaisesRegex(scan.MarkerError, "unused"):
-                scan.reqwest_clients(code(raw), raw)
+            with self.subTest(statement), self.assertRaisesRegex(scan.MarkerError, "line 1: .*unused"):
+                scan.reqwest_clients(strip_inline_tests(code(raw)), raw)
         raw = body("// scan:allow(reqwest-client):  \nreqwest::get(url);")
         with self.assertRaisesRegex(scan.MarkerError, "reason"):
             scan.reqwest_clients(code(raw), raw)
@@ -306,19 +338,14 @@ class CountTest(unittest.TestCase):
                 body("kio::wait(|_| poll()); pin!(future);"): 0,
                 body("pin!(future); kio::wait(|_| poll());"): 0,
                 body("kio::wait(|_| poll());"): 0,
-            },
-        )
-
-    def test_undocumented_unsafe(self):
-        self.check(
-            lambda raw: scan.undocumented_unsafe(code(raw), raw),
-            {
-                body("unsafe { f() }"): 1,
-                body("unsafe impl Send for T {}"): 1,
-                body('let s = "SAFETY: misleading";\nunsafe { f() }'): 1,
-                body("// SAFETY: checked\n// above\nlet x = unsafe { f() }; unsafe { g() }"): 1,
-                body("// SAFETY: f's precondition is checked\nunsafe { f() }"): 0,
-                body("unsafe fn f() {}"): 0,
+                "use kio::wait; " + body("wait(|_| { pin!(f); });"): 1,
+                "use kio::{Waiter, wait, wait_until}; " + body("wait(|_| pin!(f)); wait_until::<A>(|_| pin!(f));"): 2,
+                "use kio::wait as park; " + body("park(|_| pin!(f)); wait(|_| pin!(f));"): 1,
+                "use kio::*; " + body("wait(|_| pin!(f));"): 1,
+                "use kio as k; " + body("k::wait(|_| pin!(f));"): 1,
+                "use kio::wait; " + body("child.wait(pin!(f)); other::wait(pin!(f));"): 0,
+                "use other::wait; " + body("wait(pin!(f));"): 0,
+                body("wait(pin!(f));"): 0,
             },
         )
 
@@ -334,7 +361,6 @@ HITS = {
     "host-time": "kio::clock::host_time();",
     "reqwest-client": "reqwest::Client::new();",
     "pin-in-kio-wait": "kio::wait(|_| { pin!(future); });",
-    "undocumented-unsafe": "unsafe { f() }",
 }
 
 
@@ -377,12 +403,7 @@ class ScanTest(unittest.TestCase):
         for name, hit in HITS.items():
             with self.subTest(name):
                 listed_file = "rs/lib/src/lib.rs"
-                if name == "undocumented-unsafe":
-                    self.library("lib", "pub fn f() {}\n")
-                    self.library("moq-video", body(hit))
-                    listed_file = "rs/moq-video/src/lib.rs"
-                else:
-                    self.library("lib", body(hit))
+                self.library("lib", body(hit))
                 noun = scan.RATCHETS[name].noun
                 why = "debt: why" if name == "error-branch" else "why"
                 for listed, error in {
@@ -438,19 +459,16 @@ class ScanTest(unittest.TestCase):
         self.write("rs/tool/src/fixtures.rs", hits)
         self.write("rs/lib/src/bin/sub.rs", hits)
         self.write("rs/lib/src/lib.rs", "#[cfg(test)] " + hits)
-        self.write("rs/kio/src/clock/test.rs", hits)
+        self.write("rs/lib/tests/integration.rs", hits)
+        self.write("rs/kio/Cargo.toml", "")
+        self.write("rs/kio/src/clock/host.rs", body(HITS["host-time"]))
         self.write("rs/tool/target/debug/out.rs", hits)
         self.write("rs/moq-video/examples/probe.rs", hits)
         counts = scan.counts(self.root)
         binaries = {"rs/tool/src/main.rs": 1, "rs/lib/src/bin/sub.rs": 1}
-        for name in ("error-branch", "version-branch", "reqwest-client"):
+        for name in ("error-branch", "version-branch", "reqwest-client", "host-time"):
             self.assertEqual(counts[name], binaries)
         self.assertFalse(counts["pin-in-kio-wait"])
-        self.assertEqual(counts["undocumented-unsafe"], {"rs/moq-video/examples/probe.rs": 1})
-        self.assertEqual(
-            counts["host-time"],
-            {**binaries, "rs/tool/src/fixtures.rs": 1, "rs/lib/src/lib.rs": 1, "rs/moq-video/examples/probe.rs": 1},
-        )
 
 
 if __name__ == "__main__":

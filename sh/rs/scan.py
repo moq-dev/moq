@@ -19,15 +19,14 @@ them; the rest are here:
 - `tokio-sync`: a `tokio::sync` path or import, or a `select!`.
 - `size-of`: a comparison of `size_of::<T>()` with a nonzero number. Zero, another type's size,
   and arithmetic on a count (`len * size_of::<T>()`) are fine.
-- `host-time`: kio clock escapes outside the clock implementation, tests included.
+- `host-time`: kio clock escapes outside the clock implementation. Tests on real sockets need them.
 - `reqwest-client`: requests or client constructions without a response timeout.
 - `pin-in-kio-wait`: a pin! inside a wait callback, recreated on each poll.
-- `undocumented-unsafe`: missing SAFETY comments in the crates with legacy Clippy exemptions.
 
-Branch and reqwest checks include binaries. Spawn, interval, tokio-sync and pin checks apply
-only to libraries. Size, host-time and unsafe checks include tests. The checks read text,
-not types: a pattern on a variant imported by its bare
-name goes unseen, as does a version or size passed through a variable.
+Branch, host-time and reqwest checks include binaries. Spawn, interval, tokio-sync and pin checks
+apply only to libraries. Only the size check includes tests. The checks read text, not types: a
+pattern on a variant imported by its bare name goes unseen, as does a version or size passed
+through a variable.
 
 Run from `just rs check`; `--write` rewrites the counts, keeping each listed file's reason.
 """
@@ -147,7 +146,7 @@ RATCHETS = {
         Path("sh/rs/host-time.allow"),
         header(
             "host-time",
-            "Calls to kio::clock::host_time() outside kio's clock implementation.",
+            "Calls to kio::clock::host_time() in non-test code outside kio's clock implementation.",
         ),
         "host-time calls",
         "use kio::clock::now() or a simulated clock unless the host boundary is essential",
@@ -170,15 +169,6 @@ RATCHETS = {
         ),
         "pin! calls inside kio waits",
         "poll the future outside the wait closure",
-    ),
-    "undocumented-unsafe": Ratchet(
-        Path("sh/rs/undocumented-unsafe.allow"),
-        header(
-            "undocumented-unsafe",
-            "Undocumented unsafe blocks in the legacy backlog crates.",
-        ),
-        "undocumented unsafe blocks",
-        "add a `// SAFETY:` explanation for the invariant",
     ),
 }
 
@@ -277,15 +267,56 @@ VERSION_TYPES = {"Version", "Draft"}
 VERSION_CRATES = {"moq_net", "qmux"}
 
 HOST_TIME = re.compile(r"\bclock\s*::\s*host_time\s*\(")
-REQWEST_METHOD = re.compile(r"\s*\.\s*(\w+)\s*\(")
+# A call's generic arguments, whose own `->` closes nothing.
+TURBOFISH = r"(?:::\s*<[^{}]*?(?<!-)>\s*)?"
+# A name used on its own: not the end of a path, a method, or a definition.
+BARE = r"(?<![\w.:])(?<!fn )"
+REQWEST_METHOD = re.compile(rf"\s*\.\s*(\w+)\s*{TURBOFISH}\(")
 REQWEST_ALLOW = re.compile(r"//\s*scan:allow\(reqwest-client\):\s*(\S.*)")
 PIN = re.compile(r"\bpin\s*!\s*[(\[{]")
-KIO_WAIT = re.compile(r"\bkio\s*::\s*wait(?:_until)?\s*\(")
-UNSAFE_BLOCK = re.compile(r"\bunsafe\s*(?:\{|\bimpl\b)")
+KIO_WAITS = ("wait", "wait_until")
+ATTRIBUTE = re.compile(r"#\s*\[")
+SPACE = re.compile(r"\s*")
+
+
+class MarkerError(ValueError):
+    """A `scan:allow` marker that is malformed, too broad, or unused."""
+
+
+def marker_target(text: str, whole: str, at: int) -> int:
+    """Where the code a marker ending at `at` covers starts, past any attributes on it. `whole` is
+    `text` with its test-only items, which a marker never covers or reaches past."""
+    at = SPACE.match(whole, at).end()
+    while attribute := ATTRIBUTE.match(whole, at):
+        at = SPACE.match(whole, until(whole, attribute.end(), BRACKET) + 1).end()
+    if text[at : at + 1] != whole[at : at + 1]:
+        raise MarkerError("is unused: test code needs none")
+    return at
+
+
+def imported(text: str, crate: str, names: tuple[str, ...]) -> dict[str, list[str]]:
+    """What `text` calls `crate` itself (under "") and each of its `names`, globs and renames included."""
+    found: dict[str, list[str]] = {name: [] for name in ("", *names)}
+    for tree in USE.findall(text):
+        for path, name in imports(tree):
+            if path == (crate,):
+                found[""].append(name)
+            elif path == (crate, "*"):
+                for each in names:
+                    found[each].append(each)
+            elif path[:1] == (crate,) and len(path) == 2 and path[1] in names:
+                found[path[1]].append(name)
+    return found
+
+
+def spelled(crate: str, name: str, names: dict[str, list[str]]) -> str:
+    """A pattern for every way a file with `imported` `names` can write `crate::name`."""
+    crates = "".join(rf"|{BARE}{alias}" for alias in names[""])
+    return rf"(?:(?:\b{crate}{crates})\s*::\s*{name}\b" + "".join(rf"|{BARE}{alias}\b" for alias in names[name]) + ")"
 
 
 def host_time(text: str) -> int:
-    # Tests also inherit `clock` from their parent via `use super::*`.
+    # `clock` may be imported, or inherited via `use super::*`.
     count = len(HOST_TIME.findall(text))
     for tree in USE.findall(text):
         for path, name in imports(tree):
@@ -307,20 +338,17 @@ def timed_builder(text: str, start: int) -> bool:
 
 
 def reqwest_clients(text: str, raw: str) -> int:
-    """Count untimed calls. A marker covers one constructor on the next code line."""
-    clients = [r"reqwest\s*::\s*Client"]
-    for tree in USE.findall(text):
-        for path, name in imports(tree):
-            if path == ("reqwest", "Client"):
-                clients.append(name)
+    """Count untimed calls. A marker covers one constructor in the statement after it."""
+    names = imported(text, "reqwest", ("Client", "ClientBuilder", "get"))
+    client, builder, get = (spelled("reqwest", name, names) for name in ("Client", "ClientBuilder", "get"))
     constructor = re.compile(
-        rf"\b(?:{'|'.join(clients)})\s*::\s*(new|builder|default)\s*\("
-        r"|\b(ClientBuilder)\s*::\s*(?:new|default)\s*\(|\breqwest\s*::\s*get\s*\("
+        rf"{client}\s*::\s*(?:new|default|(?P<builder>builder))\s*\("
+        rf"|(?P<type>{builder}|\bClientBuilder)\s*::\s*(?:new|default)\s*\(|{get}\s*{TURBOFISH}\("
     )
     hits = {
         found.start()
         for found in constructor.finditer(text)
-        if not ((found[1] == "builder" or found[2]) and timed_builder(text, found.end()))
+        if not ((found["builder"] or found["type"]) and timed_builder(text, found.end()))
     }
     if "scan:allow(reqwest-client" in raw:
         whole = code(raw)
@@ -330,36 +358,34 @@ def reqwest_clients(text: str, raw: str) -> int:
             line = raw.count("\n", 0, comment.start()) + 1
             if not REQWEST_ALLOW.fullmatch(comment.group()):
                 raise MarkerError(f"line {line}: scan:allow(reqwest-client) needs a reason")
-            at = re.compile(r"\s*").match(whole, comment.end()).end()
+            try:
+                at = marker_target(text, whole, comment.end())
+            except MarkerError as err:
+                raise MarkerError(f"line {line}: scan:allow(reqwest-client) {err}") from None
             found = constructor.search(text, at, until(text, at, SEMICOLON))
-            if not found or found.start() not in hits or "\n" in text[at : found.start()]:
+            if not found or found.start() not in hits or not same_statement(text, at, found.start()):
                 raise MarkerError(f"line {line}: scan:allow(reqwest-client) is unused")
             hits.remove(found.start())
     return len(hits)
 
 
+def same_statement(text: str, start: int, end: int) -> bool:
+    """Whether `end` is on the line at `start`, or on a later one without entering a block or
+    passing to the next field, arm, or argument."""
+    between = text[start:end]
+    return "\n" not in between or ("{" not in between and until(text, start, COMMA) >= end)
+
+
 def pin_in_kio_wait(text: str) -> int:
+    names = imported(text, "kio", KIO_WAITS)
+    wait = re.compile(rf"(?:{'|'.join(spelled('kio', name, names) for name in KIO_WAITS)})\s*{TURBOFISH}\(")
     count = 0
     end = 0
-    for found in KIO_WAIT.finditer(text):
+    for found in wait.finditer(text):
         if found.start() >= end:
             end = until(text, found.end(), BRACKET)
             count += len(PIN.findall(text, found.end(), end))
     return count
-
-
-def undocumented_unsafe(text: str, raw: str) -> int:
-    """A SAFETY comment can span several consecutive lines above a block or impl."""
-    documented = set()
-    if "SAFETY:" in raw:
-        for comment in LITERAL.finditer(raw):
-            if comment.group().startswith(("//", "/*")) and "SAFETY:" in comment.group():
-                at = re.compile(r"\s*").match(text, comment.end()).end()
-                end = text.find("\n", at)
-                block = UNSAFE_BLOCK.search(text, at, end if end >= 0 else len(text))
-                if block:
-                    documented.add(block.start())
-    return sum(block.start() not in documented for block in UNSAFE_BLOCK.finditer(text))
 
 
 def version_branches(text: str, raw: str, branches: Branches) -> int:
@@ -413,10 +439,6 @@ BLOCK = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|mod|trait
 SEMICOLON = re.compile(r"[;(\[{}\])]")
 
 
-class MarkerError(ValueError):
-    """A `scan:allow` marker that is malformed, too broad, or unused."""
-
-
 def marked_scope(text: str, at: int) -> tuple[int, int]:
     """The one pure mapping function at `at`, or the first expression on its line, which a marker
     before it covers."""
@@ -440,7 +462,8 @@ def marked_scope(text: str, at: int) -> tuple[int, int]:
     if found[2] == "if":
         # The condition alone: its body is other code. The pattern may hold braces of its own.
         return at, until(text, until(text, found.end(), ASSIGN), BODY)
-    if text[:at].rstrip()[-1:] in ("", ";", "{", "}"):
+    # An attribute, which ends in `]`, can only precede a statement.
+    if text[:at].rstrip()[-1:] in ("", ";", "{", "}", "]"):
         return at, until(text, at, SEMICOLON)
     # A `let` within a condition has no `;` of its own.
     return at, until(text, at, ASSIGN)
@@ -464,10 +487,7 @@ def marked(raw: str, text: str, hits: list[tuple[int, int]]) -> list[tuple[int, 
                 raise MarkerError(f"kind `{found[1]}` is not one of {', '.join(MARKER_KINDS)}; debt stays in the list")
             if not found[2].strip():
                 raise MarkerError("needs a reason")
-            at = re.compile(r"\s*").match(whole, comment.end()).end()
-            if text[at : at + 1] != whole[at : at + 1]:
-                raise MarkerError("is unused: test code needs none")
-            start, end = marked_scope(text, at)
+            start, end = marked_scope(text, marker_target(text, whole, comment.end()))
             if not any(start <= hit < end for hit, _ in hits):
                 raise MarkerError("is unused: nothing it covers branches on an error variant")
             scopes.append((start, end))
@@ -566,6 +586,8 @@ def counts(root: Path) -> dict[str, dict[str, int]]:
             add("tokio-sync", rel, tokio_sync(text))
             if "pin" in text:
                 add("pin-in-kio-wait", rel, pin_in_kio_wait(text))
+        if "host_time" in text and rel.parts[:4] != ("rs", "kio", "src", "clock"):
+            add("host-time", rel, host_time(text))
         branches = Branches(text)
         try:
             add("error-branch", rel, error_branches(text, branches, raw))
@@ -584,14 +606,6 @@ def counts(root: Path) -> dict[str, dict[str, int]]:
         raw = path.read_text(errors="replace")
         if "size_of" in raw:
             add("size-of", rel, size_budgets(code(raw)))
-        if "host_time" in raw and rel.parts[:4] != ("rs", "kio", "src", "clock"):
-            add("host-time", rel, host_time(code(raw)))
-        if rel.parts[:2] in {
-            ("rs", "moq-video"),
-            ("rs", "moq-audio"),
-            ("rs", "kuic-sock"),
-        }:
-            add("undocumented-unsafe", rel, undocumented_unsafe(code(raw), raw))
     return found
 
 

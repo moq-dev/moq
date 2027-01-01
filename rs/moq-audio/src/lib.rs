@@ -1,6 +1,10 @@
-#![expect(
-	clippy::undocumented_unsafe_blocks,
-	reason = "legacy backlog ratcheted by sh/rs/undocumented-unsafe.allow"
+// Only these builds have a backlog, so an unconditional expectation fails elsewhere.
+#![cfg_attr(
+	any(target_os = "windows", all(target_os = "macos", feature = "capture")),
+	expect(
+		clippy::undocumented_unsafe_blocks,
+		reason = "legacy backlog in the Media Foundation, WASAPI, and ScreenCaptureKit backends"
+	)
 )]
 
 //! Native audio capture, encoding, and decoding for Media over QUIC.

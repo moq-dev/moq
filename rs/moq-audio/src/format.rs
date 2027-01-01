@@ -65,6 +65,7 @@ impl Format {
 
 		// Fast path: already in the codec's working format and aligned.
 		if self == Self::F32 {
+			// SAFETY: every bit pattern is a valid `f32`, and `align_to` puts only aligned, in-bounds values in `body`.
 			let (head, body, tail) = unsafe { data.align_to::<f32>() };
 			if head.is_empty() && tail.is_empty() {
 				return Ok(Cow::Borrowed(body));

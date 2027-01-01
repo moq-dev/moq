@@ -15,6 +15,8 @@ thread_local! {
 	static ACTIVITY: Cell<Option<Stats>> = const { Cell::new(None) };
 }
 
+// SAFETY: every call forwards to `System` unchanged. The counters are a const-initialized `Cell`, which neither
+// allocates nor unwinds.
 unsafe impl GlobalAlloc for TrackingAllocator {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		ACTIVITY.with(|activity| {
@@ -24,6 +26,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
 				activity.set(Some(stats));
 			}
 		});
+		// SAFETY: the caller upholds `alloc`'s contract for `layout`.
 		unsafe { System.alloc(layout) }
 	}
 
@@ -34,6 +37,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
 				activity.set(Some(stats));
 			}
 		});
+		// SAFETY: `ptr` came from `System.alloc` with this `layout`, per `dealloc`'s contract.
 		unsafe { System.dealloc(ptr, layout) };
 	}
 }
