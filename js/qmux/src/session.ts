@@ -1679,13 +1679,13 @@ export class Session {
 	}
 
 	/** Reset a stream's send half, unless it already ended: fail its writable and its
-	 *  queued frame, and send RESET_STREAM with every byte that took credit.
+	 *  queued frame, and send RESET_STREAM covering the frames the scheduler took.
 	 *
 	 *  The first `reliable` bytes, already on the socket, still reach the peer's reader: a
 	 *  RESET_STREAM_AT says so to a peer that accepts one, and any other gets a plain
 	 *  RESET_STREAM behind them. */
 	#resetSend(id: Stream.Id, stream: StreamState, reason: Error, code: VarInt, reliable = 0n) {
-		const finalSize = stream.send?.reset(reason);
+		const finalSize = stream.send?.reset(reason, this.#connCredit);
 		if (finalSize === undefined) return;
 		const streamId = id.value.value;
 		try {
@@ -1746,13 +1746,13 @@ export class Session {
 
 	/** Encode and enqueue a stream-data/fin frame, resolving once it hits the wire.
 	 *  Refuses once `signal` aborts: its listener drops only what is already queued. */
-	async #enqueueStreamFrame(streamId: bigint, frame: Frame.Data, signal?: AbortSignal) {
+	async #enqueueStreamFrame(streamId: bigint, frame: Frame.Data, signal?: AbortSignal, taken?: () => void) {
 		signal?.throwIfAborted();
 		const scheduler = this.#scheduler;
 		if (!scheduler) throw this.#closed ?? new Error("session not open");
 		const bytes = Frame.encode(frame, this.#version);
 		this.#validateRecordSize(bytes);
-		await scheduler.enqueueStream(streamId, bytes);
+		await scheduler.enqueueStream(streamId, bytes, taken);
 	}
 
 	async #sendStreamData(
@@ -1781,6 +1781,7 @@ export class Session {
 				streamId,
 				{ type: "stream", id, offset: start, data: chunk, fin: false },
 				signal,
+				() => send.commit(),
 			);
 
 			offset += sendable;

@@ -146,6 +146,7 @@ export class BacklogSink implements SendSink {
 interface Waiter {
 	seq: number;
 	bytes: Uint8Array;
+	taken?: () => void;
 	resolve: () => void;
 	reject: (err: Error) => void;
 }
@@ -276,8 +277,9 @@ export class SendScheduler {
 	}
 
 	/** Queue a stream-data frame. Resolves once the sink accepts the bytes;
-	 *  rejects if the session closes or the stream is dropped first. */
-	enqueueStream(streamId: bigint, bytes: Uint8Array): Promise<void> {
+	 *  rejects if the session closes or the stream is dropped first. `taken` runs as the
+	 *  frame goes into the socket write, after which {@link dropStream} can't drop it. */
+	enqueueStream(streamId: bigint, bytes: Uint8Array, taken?: () => void): Promise<void> {
 		if (this.#closed) return Promise.reject(this.#closed);
 		// Enforce the one-frame-per-stream invariant: a producer must await each
 		// enqueue before the next. A duplicate would orphan the previous promise.
@@ -285,7 +287,7 @@ export class SendScheduler {
 			return Promise.reject(new Error(`stream ${streamId} already has a queued frame`));
 		}
 		return new Promise<void>((resolve, reject) => {
-			this.#ready.set(streamId, { seq: this.#seq++, bytes, resolve, reject });
+			this.#ready.set(streamId, { seq: this.#seq++, bytes, taken, resolve, reject });
 			this.#signal();
 		});
 	}
@@ -420,6 +422,7 @@ export class SendScheduler {
 				const id = this.#pickStream();
 				const waiter = this.#ready.get(id) as Waiter;
 				this.#ready.delete(id);
+				waiter.taken?.();
 				try {
 					await this.#sink.write(waiter.bytes);
 				} catch (err) {

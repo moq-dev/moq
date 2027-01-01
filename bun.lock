@@ -311,7 +311,7 @@
     },
     "js/qmux": {
       "name": "@moq/qmux",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "dependencies": {
         "@moq/clock": "workspace:^",
       },
