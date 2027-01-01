@@ -20,6 +20,8 @@ Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit): ✅ reaffirm
 
 Updated 2027-01-01 (maintainer, `/quest-plan` vision backlog audit): ✅ drop superseded `qmux-kuic-core.md` and decouple this spike from QMux refactoring because [rattle-qmux](/quest/0.23.x/rattle-qmux/README.md) replaces `rs/kuic/src/connection/mux/*` and `js/qmux` with a single-source Rattle QMux core; this spike focuses cleanly on the unified QUIC endpoint driver + HTTP/3 WebTransport core in `rs/kuic`.
 
+Note 2027-01-01 (maintainer, `/quest-plan` full off-Rust Rattle/snek roadmap): **transitional `0.23.x` architecture only - `kuic` is NOT staying in Rust.** In `0.24`, `rs/kuic` and its sibling transport crates extract into `moq-dev/kuic` (renamed `moq-dev/web-transport`, `moq-dev/moq#15199`) and rewrite in native Rattle (graduating `kixel-ai/snek`'s `kongest` and `kuic_*` shadow ports plus HTTP/3 WebTransport per [moq-dev/web-transport#755](https://github.com/moq-dev/web-transport/issues/755)–[#757](https://github.com/moq-dev/web-transport/issues/757)). Keep this `0.23.x` sans-IO seam clean so `moq-dev/kuic`'s Rattle `kuic` + `web-transport-proto` rewrite drops directly beneath it.
+
 ### Spike scope & evaluation
 
 1. **Unified core in `rs/kuic`**:

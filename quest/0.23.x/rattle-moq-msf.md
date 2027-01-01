@@ -4,7 +4,7 @@
 
 Graduate `rattle/moq_msf` from `kixel-ai/snek` into `moq-dev/moq/rattle/moq_msf` (reconciled with `#13671` and `#13979`), back `rs/moq-msf`'s init-data, limit, and enum validation rules and `rs/moq-mux/src/catalog/msf/`'s track-selection and placement logic with one proven native Rattle core emitted by `rs/moq-msf` via a std-only zero-`build-dep` `build.rs` (`snek rs emit` + publish-time `snek rs materialize` / `snek rs verify-package`), and migrate unique `parity/msf` regression vectors into permanent Rust tests with no breaking public API changes (`version.json` `phase = "additive"`).
 
-Non-goals: cutting `js/msf` over (separate follow-up once the `mir2llvm -> wasm32` JS pipeline lands), moving JSON, base64, codec, or CMAF-`moov` parsing out of Rust, or changing `rs/moq-msf`'s wire format or breaking published public APIs.
+Non-goals: cutting `js/msf` over or moving JSON, base64, codec, and CMAF-`moov` glue out of Rust in this `0.23.x` additive step (tracked next in [hang-streaming-and-msf-json.md](/quest/0.24/rattle-mux/hang-streaming-and-msf-json.md)); changing `rs/moq-msf`'s wire format or breaking published public APIs.
 
 ## Plan
 
