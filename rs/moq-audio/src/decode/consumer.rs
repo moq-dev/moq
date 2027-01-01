@@ -117,6 +117,11 @@ pub struct Stats {
 	pub decoded: u64,
 	/// Packets the decoder refused.
 	pub errors: u64,
+	/// Lost packets the codec's packet-loss concealment synthesized audio for, each assumed as
+	/// long as the last packet decoded. None of them counts as [`decoded`](Self::decoded), and
+	/// loss left unconcealed is a [`Read::Gap`] instead. A refused packet leaves a hole like a
+	/// lost one, so concealing it counts here as well as in [`errors`](Self::errors).
+	pub concealed: u64,
 	/// The newest packet's media timestamp and the wall time it was read, once one was.
 	pub arrival: Option<hang::echo::Arrival>,
 }
@@ -1050,6 +1055,7 @@ impl Consumer {
 			if self.decode(&[], held)?.is_err() {
 				break;
 			}
+			self.stats.concealed += 1;
 			concealed += 1;
 		}
 		if concealed == 0 {

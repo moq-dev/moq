@@ -1252,8 +1252,8 @@ enum Event {
 }
 
 /// Publishes 20 packets of a 20 ms Opus sine, each its own group, losing the `lost`
-/// packets, and reads the track from its first packet.
-async fn opus_loss(config: EncodeConfig, lost: std::ops::Range<u64>, loss: Loss) -> Vec<Event> {
+/// packets, and reads the track from its first packet, with the stats once it ends.
+async fn opus_loss(config: EncodeConfig, lost: std::ops::Range<u64>, loss: Loss) -> (Vec<Event>, Stats) {
 	let mut encoder = Encoder::new(&config).unwrap();
 	let catalog = encoder.catalog();
 	let (broadcast, track) = published();
@@ -1316,7 +1316,7 @@ async fn opus_loss(config: EncodeConfig, lost: std::ops::Range<u64>, loss: Loss)
 			Read::End { end } => Event::End(end.as_micros().unwrap()),
 		});
 	}
-	events
+	(events, consumer.stats())
 }
 
 fn gaps(events: &[Event]) -> Vec<(u128, u128)> {
@@ -1390,7 +1390,7 @@ async fn opus_conceals_only_the_start_of_an_undeclared_loss() {
 		),
 	] {
 		let context = format!("{micros} us {lost:?} {loss:?}");
-		let events = opus_loss(packet(micros), lost, loss).await;
+		let (events, _) = opus_loss(packet(micros), lost, loss).await;
 		assert_eq!(gaps(&events), Vec::from_iter(gap), "{context}");
 		assert_eq!(gap.is_none(), contiguous(&events), "{context}: {events:?}");
 		let (heard, quietest) = heard(&events, 93_000..133_000);
@@ -1409,7 +1409,7 @@ async fn only_fade_concealment_into_a_remaining_gap() {
 			frame_duration: Duration::from_millis(ms),
 			..EncodeConfig::new(48_000, Layout::Mono)
 		};
-		let events = opus_loss(config, lost, Loss::Stamps).await;
+		let (events, _) = opus_loss(config, lost, Loss::Stamps).await;
 		let Event::Frame(_, _, _, last) = events[5 + (100 / ms) as usize - 1] else {
 			panic!("{events:?}");
 		};
@@ -1428,7 +1428,7 @@ async fn opus_conceals_a_short_silk_and_hybrid_loss() {
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(bitrate)),
 			..EncodeConfig::new(48_000, Layout::Mono)
 		};
-		let events = opus_loss(config, 5..7, Loss::Groups).await;
+		let (events, _) = opus_loss(config, 5..7, Loss::Groups).await;
 		assert_eq!(gaps(&events), [], "{bitrate}");
 		assert!(contiguous(&events), "{bitrate}: {events:?}");
 		let (total, quietest) = heard(&events, 100_000..140_000);
@@ -1443,6 +1443,196 @@ async fn opus_conceals_a_short_silk_and_hybrid_loss() {
 			})
 			.fold(0f32, f32::max);
 		assert!(loudest < 0.5, "{bitrate}: concealed at {loudest}");
+	}
+}
+
+/// Every lost packet concealed counts once, up to [`CONCEAL_MAX`] of them, and never as decoded.
+#[tokio::test(start_paused = true)]
+async fn stats_count_concealed_packets() {
+	// (packet ms, lost packets, concealed, whether a gap remains)
+	for (ms, lost, concealed, gap) in [
+		(20, 5..5, 0, false),
+		(20, 5..6, 1, false),
+		(20, 5..8, 3, false),
+		(20, 5..10, 5, false),
+		(20, 5..11, 5, true),
+		(20, 5..15, 5, true),
+		(10, 5..7, 2, false),
+		(10, 5..17, 10, true),
+		(60, 5..7, 1, true),
+	] {
+		let config = EncodeConfig {
+			frame_duration: Duration::from_millis(ms),
+			..EncodeConfig::new(48_000, Layout::Mono)
+		};
+		let context = format!("{ms} ms {lost:?}");
+		let received = 20 - (lost.end - lost.start);
+		let (events, stats) = opus_loss(config, lost, Loss::Groups).await;
+		assert_eq!(stats.concealed, concealed, "{context}");
+		assert_eq!((stats.frames, stats.decoded), (received, received), "{context}");
+		assert_eq!(stats.errors, 0, "{context}");
+		assert_eq!(!gaps(&events).is_empty(), gap, "{context}: {events:?}");
+	}
+}
+
+/// Publishes `sent` as (ms, payload) packets, reads them all, and returns the gaps and stats.
+async fn read_sent(
+	catalog: &hang::catalog::AudioConfig,
+	decoder: Option<Decoder>,
+	sent: Vec<(u64, Bytes)>,
+) -> (usize, Stats) {
+	let (broadcast, track) = published();
+	let mut producer = packets(track);
+	for (ms, payload) in sent {
+		producer.write(framed(ms * 1_000, payload).with_keyframe(true)).unwrap();
+		producer.cut(None).unwrap();
+	}
+	let _finished = producer.finish().unwrap();
+	let options = Options {
+		delay: up_to(Duration::from_secs(10)),
+		..Options::new()
+	};
+	let mut consumer = consume(&broadcast, catalog, options).await;
+	if let Some(decoder) = decoder {
+		consumer.decoder = decoder;
+	}
+	let mut gaps = 0;
+	while let Some(read) = consumer.read().await.unwrap() {
+		gaps += usize::from(matches!(read, Read::Gap { .. }));
+	}
+	(gaps, consumer.stats())
+}
+
+/// One Opus packet of `ms` milliseconds.
+fn opus_packet(ms: u64) -> Bytes {
+	let config = EncodeConfig {
+		frame_duration: Duration::from_millis(ms),
+		..EncodeConfig::new(48_000, Layout::Mono)
+	};
+	let mut encoder = Encoder::new(&config).unwrap();
+	let pcm = vec![0.25f32; encoder.frame_size()];
+	crate::single(encoder.encode_all(&pcm).unwrap()).payload
+}
+
+fn opus_catalog() -> hang::catalog::AudioConfig {
+	Encoder::new(&EncodeConfig::new(48_000, Layout::Mono))
+		.unwrap()
+		.catalog()
+}
+
+/// A stream that changes packet duration conceals each hole in packets as long as the last decoded.
+#[tokio::test(start_paused = true)]
+async fn stats_count_concealed_packets_at_the_last_duration() {
+	let (long, short) = (opus_packet(20), opus_packet(10));
+	let sent = vec![
+		(0, long.clone()),
+		// 40 ms lost after a 20 ms packet: two.
+		(60, short.clone()),
+		// 40 ms lost after a 10 ms packet: four.
+		(110, long),
+		(130, short),
+	];
+	let (gaps, stats) = read_sent(&opus_catalog(), None, sent).await;
+	assert_eq!((gaps, stats.decoded, stats.concealed), (0, 4, 2 + 4));
+}
+
+/// A corrupt packet counts as refused, and the hole it leaves as concealed like any lost packet's.
+#[tokio::test(start_paused = true)]
+async fn stats_count_a_refused_packet_concealed() {
+	let packet = opus_packet(20);
+	// A TOC byte declaring a frame count that never follows.
+	let corrupt = Bytes::from_static(&[0xff]);
+	let sent = vec![
+		// Nothing decoded yet, so there is nothing to conceal from.
+		(0, corrupt.clone()),
+		(20, packet.clone()),
+		(40, corrupt),
+		(60, packet.clone()),
+		// 80 ms is lost.
+		(100, packet),
+	];
+	let (gaps, stats) = read_sent(&opus_catalog(), None, sent).await;
+	assert_eq!((stats.frames, stats.decoded, stats.errors), (5, 3, 2));
+	assert_eq!((gaps, stats.concealed), (0, 2));
+}
+
+/// A codec that cannot conceal leaves every loss a gap.
+#[tokio::test(start_paused = true)]
+async fn stats_count_nothing_concealed_without_plc() {
+	let packet = Bytes::from(vec![0; 960 * size_of::<f32>()]);
+	let sent = vec![(0, packet.clone()), (40, packet.clone()), (60, packet)];
+	let (gaps, stats) = read_sent(&pcm(), None, sent).await;
+	assert_eq!((gaps, stats.decoded, stats.concealed), (1, 3, 0));
+}
+
+/// Conceals with 20 ms of silence, except for the `refuse`th lost packet.
+struct Refusing {
+	refuse: usize,
+	lost: usize,
+	ready: VecDeque<crate::decode::Decoded>,
+}
+
+impl crate::decode::backend::Backend for Refusing {
+	fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error> {
+		if packet.is_empty() {
+			self.lost += 1;
+			if self.lost - 1 == self.refuse {
+				return Ok(Err(Rejected::decode("refused to conceal")));
+			}
+		}
+		self.ready.push_back(crate::decode::Decoded {
+			samples: vec![0.0; 960],
+			activity: Activity::Active,
+		});
+		Ok(Ok(()))
+	}
+
+	fn receive(&mut self) -> Result<Option<crate::decode::Decoded>, Error> {
+		Ok(self.ready.pop_front())
+	}
+
+	fn flush(&mut self) -> Result<(), Error> {
+		Ok(())
+	}
+
+	fn reset(&mut self) -> Result<(), Error> {
+		self.ready.clear();
+		Ok(())
+	}
+
+	fn sample_rate(&self) -> u32 {
+		48_000
+	}
+
+	fn layout(&self) -> Layout {
+		Layout::Mono
+	}
+
+	fn conceals(&self) -> bool {
+		true
+	}
+
+	fn name(&self) -> &str {
+		"refusing"
+	}
+}
+
+/// A lost packet the codec refuses to conceal does not count, nor any after it in the same
+/// loss, and the next loss counts again.
+#[tokio::test(start_paused = true)]
+async fn stats_skip_refused_concealment() {
+	for refuse in 0..3 {
+		let decoder = Decoder::from_backend(Box::new(Refusing {
+			refuse,
+			lost: 0,
+			ready: VecDeque::new(),
+		}));
+		let packet = Bytes::from_static(&[1]);
+		// Three packets lost, then one.
+		let sent = vec![(0, packet.clone()), (80, packet.clone()), (120, packet)];
+		let (gaps, stats) = read_sent(&pcm(), Some(decoder), sent).await;
+		assert_eq!(stats.concealed, refuse as u64 + 1, "refusing {refuse}");
+		assert_eq!((gaps, stats.decoded, stats.errors), (1, 3, 0), "refusing {refuse}");
 	}
 }
 
