@@ -8,9 +8,11 @@
 //! the workflow.
 
 use bytes::Bytes;
+use futures_util::{FutureExt, stream};
 
+use crate::Error;
 use crate::layout::{
-	At, End, Entry, Frame, Name, Object, SkipRecord, Start, Table, parse_skip, parse_track, skip_name,
+	At, End, Entry, Frame, Name, Object, SkipRecord, Start, Summary, Table, parse_skip, parse_track, skip_name,
 };
 use crate::path::encode_track;
 
@@ -41,8 +43,10 @@ const KINDS: [Kind; 5] = [Kind::Untimed, Kind::Timed, Kind::End, Kind::Key, Kind
 ///
 /// - An object that decodes encodes to one that decodes back the same, and its key, resume
 ///   position, and weight are defined.
+/// - An object's summary, read in chunks, agrees with its table.
 /// - An `end` that decodes encodes to one that decodes back the same.
-/// - A skip-only record that decodes encodes to one that decodes back the same.
+/// - A skip-only record that decodes encodes to one that decodes back the same, and the highest
+///   sequence read from it without decoding its runs is theirs.
 /// - A key segment that parses is the one its parse names: no two segments parse the same.
 pub fn archive(data: &[u8]) -> bool {
 	let Some((&selector, data)) = data.split_first() else {
@@ -57,7 +61,34 @@ pub fn archive(data: &[u8]) -> bool {
 	}
 }
 
+/// A summary of an object read in small chunks is what its whole table says, and only a skip run
+/// over an entry tells the two apart.
+fn summary(data: &[u8], timed: bool) {
+	let size = data.len() as u64;
+	let chunks = data
+		.chunks(1 + data.len() % 13)
+		.map(|chunk| Ok(Bytes::copy_from_slice(chunk)));
+	let summary = Summary::read(stream::iter(chunks), size, timed)
+		.now_or_never()
+		.expect("every chunk is ready");
+	let table = Table::decode(data, size, timed).map(|table| {
+		let table = table.expect("a whole object holds its table");
+		Summary {
+			start: table.start().expect("a decoded table has an entry"),
+			last: table.entries.last().expect("a decoded table has an entry").sequence,
+			next: table.next().expect("a decoded table has a next position"),
+		}
+	});
+	// scan:allow(error-branch, test): the one refusal a summary may miss is a skip over an entry
+	match (summary, table) {
+		(Ok(summary), Ok(table)) => assert_eq!(summary, table, "{data:?}"),
+		(Err(_), Err(_)) | (Ok(_), Err(Error::Sequence)) => {}
+		(summary, table) => panic!("{summary:?} is not {table:?}: {data:?}"),
+	}
+}
+
 fn object(data: &[u8], timed: bool) -> bool {
+	summary(data, timed);
 	let Ok(object) = Object::decode(data, timed) else {
 		return false;
 	};
@@ -133,7 +164,13 @@ fn key(data: &[u8]) -> bool {
 }
 
 fn skip(data: &[u8]) -> bool {
-	let Ok(record) = SkipRecord::decode(data) else {
+	let record = SkipRecord::decode(data);
+	let high = record
+		.as_ref()
+		.ok()
+		.and_then(|record| Some(record.skips.last()?.end - 1));
+	assert_eq!(SkipRecord::decode_high(data).ok(), high, "{data:?}");
+	let Ok(record) = record else {
 		return false;
 	};
 	let encoded = record
@@ -263,6 +300,42 @@ mod tests {
 			let (_, target) = TARGETS.iter().find(|(name, _)| *name == seed.target).unwrap();
 			assert!(target(&seed.data), "{} seed {index} refused", seed.target);
 		}
+	}
+
+	/// Every invariant holds near each seed too, where most inputs are almost valid.
+	#[test]
+	fn mutated_seeds() {
+		let mut state = 0x9e37_79b9_7f4a_7c15u64;
+		let mut random = |below: usize| {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			(state % below as u64) as usize
+		};
+		let (mut accepted, mut refused) = (0, 0);
+		for seed in seeds() {
+			for _ in 0..5_000 {
+				let mut data = seed.data.clone();
+				for _ in 0..1 + random(3) {
+					// Past the selector, mostly to another small value, as most fields hold.
+					let at = 1 + random(data.len() - 1);
+					let byte = [random(12), random(256)][random(2)] as u8;
+					match random(4) {
+						0 => data.insert(at, byte),
+						1 if data.len() > 2 => drop(data.remove(at)),
+						_ => data[at] = byte,
+					}
+				}
+				match archive(&data) {
+					true => accepted += 1,
+					false => refused += 1,
+				}
+			}
+		}
+		assert!(
+			accepted > 1000 && refused > 1000,
+			"{accepted} accepted, {refused} refused"
+		);
 	}
 
 	/// The inputs under `fuzz/refused/` are out of the format's range (IDs past `ID_MAX`), so

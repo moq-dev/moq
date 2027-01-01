@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::path::{check_id, decode_track, encode_track, push};
 use crate::{Error, ID_MAX, ID_WIDTH, Result};
 
+mod summary;
+
+pub(crate) use summary::Summary;
+
 /// The oldest binary object version readers decode.
 pub(crate) const MIN_VERSION: u64 = 2;
 /// The newest binary object version readers decode.
@@ -582,13 +586,45 @@ impl SkipRecord {
 	}
 
 	fn parse(reader: &mut Reader) -> std::result::Result<Self, Stop> {
-		let version = reader.read()?;
-		if !(3..=MAX_VERSION).contains(&version) {
-			return Err(Error::Version(version).into());
-		}
+		Self::parse_version(reader)?;
 		Ok(Self {
 			skips: reader.read_skips()?,
 		})
+	}
+
+	fn parse_version(reader: &mut Reader) -> std::result::Result<(), Stop> {
+		let version = reader.read()?;
+		match (3..=MAX_VERSION).contains(&version) {
+			true => Ok(()),
+			false => Err(Error::Version(version).into()),
+		}
+	}
+
+	/// The highest sequence skipped by a record that [`decode`](Self::decode)s, which this checks as
+	/// strictly without allocating for its runs.
+	pub(crate) fn decode_high(bytes: &[u8]) -> Result<u64> {
+		let mut reader = Reader {
+			prefix: bytes,
+			at: 0,
+			size: bytes.len() as u64,
+		};
+		let runs = Self::parse_high(&mut reader).map_err(|stop| match stop {
+			Stop::Short => Error::Table,
+			Stop::Invalid(err) => err,
+		})?;
+		if !reader.rest().is_empty() {
+			return Err(Error::Table);
+		}
+		Ok(runs.end.ok_or(Error::Empty)? - 1)
+	}
+
+	fn parse_high(reader: &mut Reader) -> std::result::Result<SkipRuns, Stop> {
+		Self::parse_version(reader)?;
+		let mut runs = SkipRuns::default();
+		for _ in 0..reader.read_count(2)? {
+			runs.next(reader.read()?, reader.read()?)?;
+		}
+		Ok(runs)
 	}
 
 	fn validate(&self) -> Result<()> {
@@ -727,6 +763,27 @@ fn encode_skips(table: &mut BytesMut, skips: &[ops::Range<u64>]) -> Result<()> {
 	Ok(())
 }
 
+/// Decodes the runs of a skip table one at a time, holding only where the last one ended.
+#[derive(Default)]
+struct SkipRuns {
+	end: Option<u64>,
+}
+
+impl SkipRuns {
+	/// The next run from its two fields: the gap past the smallest start that leaves it apart from
+	/// the run before, and how many sequences follow its first.
+	fn next(&mut self, gap: u64, more: u64) -> Result<ops::Range<u64>> {
+		let floor = match self.end {
+			None => 0,
+			Some(end) => end + 1,
+		};
+		let start = check_id(floor.checked_add(gap).ok_or(Error::Overflow)?)?;
+		let last = check_id(start.checked_add(more).ok_or(Error::Overflow)?)?;
+		self.end = Some(last + 1);
+		Ok(start..last + 1)
+	}
+}
+
 fn validate_skips(skips: &[ops::Range<u64>]) -> Result<()> {
 	let mut prev_end: Option<u64> = None;
 	for run in skips {
@@ -815,20 +872,9 @@ impl Reader<'_> {
 		// Each skip run encodes a start delta and a count varint.
 		let count = self.read_count(2)?;
 		let mut skips: Vec<ops::Range<u64>> = Vec::with_capacity(self.fits(count, 2));
+		let mut runs = SkipRuns::default();
 		for _ in 0..count {
-			let delta = self.read()?;
-			let start = match skips.last() {
-				None => delta,
-				Some(prev) => prev
-					.end
-					.checked_add(1)
-					.and_then(|next| next.checked_add(delta))
-					.ok_or(Error::Overflow)?,
-			};
-			check_id(start)?;
-			let last = start.checked_add(self.read()?).ok_or(Error::Overflow)?;
-			check_id(last)?;
-			skips.push(start..last + 1);
+			skips.push(runs.next(self.read()?, self.read()?)?);
 		}
 		Ok(skips)
 	}
@@ -1208,17 +1254,27 @@ mod tests {
 		let bytes = record.encode(3).unwrap();
 		assert_eq!(bytes[0], 3);
 		assert_eq!(SkipRecord::decode(&bytes).unwrap(), record);
+		assert_eq!(SkipRecord::decode_high(&bytes).unwrap(), ID_MAX);
 		assert!(matches!(record.encode(2), Err(Error::Version(2))));
 
 		// Trailing bytes, empty record, and unsupported versions are refused.
 		let mut trailing = bytes.to_vec();
 		trailing.push(0);
 		assert!(matches!(SkipRecord::decode(&trailing[..]), Err(Error::Table)));
+		assert!(matches!(SkipRecord::decode_high(&trailing[..]), Err(Error::Table)));
+		for short in 0..bytes.len() {
+			assert!(matches!(SkipRecord::decode_high(&bytes[..short]), Err(Error::Table)));
+		}
 		assert!(matches!(SkipRecord::default().encode(3), Err(Error::Empty)));
 		assert!(matches!(SkipRecord::decode(&[3, 0][..]), Err(Error::Empty)));
+		assert!(matches!(SkipRecord::decode_high(&[3, 0][..]), Err(Error::Empty)));
 		for version in [1, 2, 4] {
 			assert!(matches!(
 				SkipRecord::decode(&[version, 1, 0, 0][..]),
+				Err(Error::Version(v)) if v == version as u64
+			));
+			assert!(matches!(
+				SkipRecord::decode_high(&[version, 1, 0, 0][..]),
 				Err(Error::Version(v)) if v == version as u64
 			));
 		}

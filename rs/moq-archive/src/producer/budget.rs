@@ -23,7 +23,7 @@
 //! # What is charged
 //!
 //! A frame is charged before its payload is read, and stays charged until the PUT of the object
-//! holding it settles. An object read back from the store, to refresh or resume it, is charged
+//! holding it settles. So are the table slots allocated for it and for frames yet to come. An object read back from the store, to refresh or resume it, is charged
 //! before its GET until it is stored again or dropped. Groups the source skipped are charged
 //! while they wait to be stored.
 //!

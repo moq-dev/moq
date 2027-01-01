@@ -110,7 +110,10 @@ pub struct Config {
 	/// recording continues. The producer keeps no object in memory for this: each rewrite reads
 	/// them back from the store, one at a time, so its credentials need read access and each track
 	/// costs one GET per newest object and interval. An object over today's 32 MiB ceiling, which
-	/// only earlier releases stored, is copied in parts by a multipart upload instead. Under a
+	/// only earlier releases stored, is copied in parts by a multipart upload instead. Stopping the
+	/// producer midway leaves that upload incomplete, its parts stored and billed but never listed,
+	/// so give a bucket holding such objects a lifecycle rule that aborts incomplete multipart
+	/// uploads (`AbortIncompleteMultipartUpload` on S3 and R2), which expiring objects does not. Under a
 	/// [`budget`](Self::budget) a rewrite first waits for room, behind a frame of its track that
 	/// already does.
 	pub info_refresh: Option<Duration>,

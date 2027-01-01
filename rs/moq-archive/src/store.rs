@@ -52,9 +52,9 @@ impl From<Stop> for Error {
 
 pub(crate) type WriteResult<T> = std::result::Result<T, Stop>;
 
-/// What [`Store::rewrite`] copies at a time of an object over the ceiling. S3 takes no smaller part
-/// than 5 MiB, and at most 10,000 of them.
-const PART: u64 = 8 * 1024 * 1024;
+/// What [`Store::rewrite`] copies, and a resume reads, at a time of an object over the ceiling. S3
+/// takes no smaller part than 5 MiB, and at most 10,000 of them.
+pub(crate) const PART: u64 = 8 * 1024 * 1024;
 
 /// A broadcast's archive: an [`ObjectStore`] and the key prefix it is stored under.
 #[derive(Clone, Debug)]
@@ -172,6 +172,12 @@ impl<T: ObjectStore> Store<T> {
 	/// Write the object at `path`, which was stored with `size` bytes, again as it is. One over the
 	/// ceiling, which only an earlier release stored, is copied in parts, and is replaced only once
 	/// all of them are written.
+	///
+	/// A copy that fails aborts its upload, but one dropped midway, or cut off by a crash, cannot:
+	/// its parts stay in the bucket, unlisted and billed, until the store's own cleanup rule for
+	/// incomplete uploads removes them (S3 and R2 call it `AbortIncompleteMultipartUpload`).
+	/// Nothing is spawned to abort it on drop, since that would outlive the recording and still
+	/// miss a crash.
 	pub(crate) async fn rewrite(&self, path: &Path, size: u64) -> WriteResult<()> {
 		if size <= layout::OBJECT_CEILING as u64 {
 			let bytes = self.read(path, size).await?;
