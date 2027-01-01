@@ -28,6 +28,12 @@ const CEILING: Rate = Rate::from_mbps(20);
 const PROBE: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(10);
 
+/// The share of a probing connection left for the encoder.
+fn budget(estimate: Rate) -> Rate {
+	let bps = estimate.as_bps();
+	Rate::from_bps(bps - bps.div_ceil(5))
+}
+
 /// An uplink serving `bytes_per_second` behind a full second of queue, so the sender fills it
 /// long before anything drops: bufferbloat.
 fn bloated(bytes_per_second: u64) -> Path {
@@ -160,7 +166,7 @@ async fn failover(version: Version) {
 		);
 		assert_eq!(
 			rate.peek(),
-			Some(low),
+			Some(budget(low)),
 			"{version}: the lowest reading connection sets the rate"
 		);
 
@@ -168,16 +174,16 @@ async fn failover(version: Version) {
 		// holds the encoder back, though it is still up. The primary's estimate keeps moving a
 		// little, so the rate is compared with its current one, not the reading above.
 		drop(viewers.remove(0));
-		let raised = settle(&mut rate, |rate| Some(rate) > primary_estimate.peek()).await;
+		let raised = settle(&mut rate, |rate| Some(rate) > primary_estimate.peek().map(budget)).await;
 		assert_eq!(
 			Some(raised),
-			backup_estimate.peek(),
+			backup_estimate.peek().map(budget),
 			"{version}: only the backup reads it"
 		);
 
 		// A viewer returns, and the primary sets the rate again.
 		viewers.insert(0, subscribe(&relays[0].1).await);
-		settle(&mut rate, |rate| Some(rate) <= primary_estimate.peek()).await;
+		settle(&mut rate, |rate| Some(rate) <= primary_estimate.peek().map(budget)).await;
 
 		// Then the primary is lost for good: its path fills and never drains, so its session
 		// times out and its relay's subscription ends with it. The encoder is handed the
@@ -186,10 +192,10 @@ async fn failover(version: Version) {
 			network.path(from, to, |path| *path = collapsed());
 		}
 		primary.closed().await;
-		let recovered = settle(&mut rate, |rate| rate > low).await;
+		let recovered = settle(&mut rate, |rate| rate > budget(low)).await;
 		assert_eq!(
 			Some(recovered),
-			backup_estimate.peek(),
+			backup_estimate.peek().map(budget),
 			"{version}: following the backup"
 		);
 	};

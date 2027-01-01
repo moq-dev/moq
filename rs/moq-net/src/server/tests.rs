@@ -374,7 +374,7 @@ async fn an_accepted_session_shares_the_servers_allocator() {
 		.reserve(&track.demand(), crate::bandwidth::Rate::from_bps(1_000_000));
 	assert_eq!(
 		target.poll_changed(&kio::Waiter::noop()),
-		std::task::Poll::Ready(crate::bandwidth::Rate::from_bps(1_000_000))
+		std::task::Poll::Ready(crate::bandwidth::Rate::from_bps(1_250_000))
 	);
 }
 

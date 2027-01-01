@@ -57,7 +57,7 @@ pub struct Policy {
 
 	/// Lower bound. Below some rate the media isn't worth sending, so the target
 	/// holds here and the transport's priority queue sheds the excess instead.
-	/// Defaults to a tenth of `max`.
+	/// Defaults to 5% of `max`, capped at 64 kbps.
 	pub min: bandwidth::Rate,
 
 	/// The next lower rendition's [`max`](Self::max), when this one is encoded beside
@@ -75,13 +75,12 @@ pub struct Policy {
 }
 
 impl Policy {
-	/// A policy targeting at most `max`, with a floor a tenth of it.
+	/// A policy targeting at most `max`, with a 5% floor capped at 64 kbps.
 	pub fn new(max: bandwidth::Rate) -> Self {
 		Self {
 			max,
-			// A tenth of the ceiling: low enough to ride out a bad uplink, high
-			// enough that what we do send is still worth decoding.
-			min: bandwidth::Rate::from_bps(max.as_bps() / 10),
+			// Keep small rungs proportional and let large ones ride out cellular dips.
+			min: bandwidth::Rate::from_bps((max.as_bps() / 20).min(64_000)),
 			lower: None,
 		}
 	}
@@ -559,7 +558,6 @@ mod tests {
 		Target::Enabled(rate)
 	}
 
-	/// 4 Mbps ceiling, so the max/10 floor lands on a round 400 kbps.
 	fn control() -> Control {
 		Control::new(Policy::new(bps(4_000_000)))
 	}
@@ -596,11 +594,12 @@ mod tests {
 	}
 
 	#[test]
-	fn target_never_falls_below_min() {
-		let mut control = control();
-		// A near-dead uplink floors at min (max/10) rather than chasing to zero.
-		assert_eq!(control.update(Some(bps(1)), kio::clock::now()), Some(on(bps(400_000))));
-		assert_eq!(control.target(), on(bps(400_000)));
+	fn a_single_720p_sender_can_follow_a_cellular_dip() {
+		let mut control = Control::new(Policy::new(bps(3_978_544)));
+		let now = kio::clock::now();
+		// A probed 300 kbps uplink grants 240 kbps before any other tracks.
+		assert_eq!(control.update(Some(bps(240_000)), now), Some(on(bps(240_000))));
+		assert_eq!(control.update(Some(bps(1)), now), Some(on(bps(64_000))));
 	}
 
 	#[test]
@@ -1137,7 +1136,7 @@ mod tests {
 	fn the_lowest_rung_never_disables() {
 		let mut lowest = Control::new(Policy::new(bps(350_000)));
 		lowest.set_probed(true);
-		assert_eq!(lowest.update(Some(bps(1)), kio::clock::now()), Some(on(bps(35_000))));
+		assert_eq!(lowest.update(Some(bps(1)), kio::clock::now()), Some(on(bps(17_500))));
 	}
 
 	/// Without a session probing for it, a stopped rendition could never see the estimate
@@ -1252,7 +1251,7 @@ mod tests {
 		policy.lower = Some(bps(1_000_000));
 		let mut rung = Control::new(policy);
 		rung.set_probed(true);
-		assert_eq!(rung.update(Some(bps(1)), kio::clock::now()), Some(on(bps(100_000))));
+		assert_eq!(rung.update(Some(bps(1)), kio::clock::now()), Some(on(bps(50_000))));
 	}
 
 	/// A disable or resume the sender failed to apply is taken back and retried, so the

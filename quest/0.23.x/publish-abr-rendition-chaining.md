@@ -24,7 +24,7 @@ What exists: `js/publish` already advertises `enabled: false` in the catalog (`j
 Mirror `rs/moq-mux/src/rate.rs` using `@moq/clock` (`Instant`, `Duration`) so all transitions are deterministic under `Manual` clock:
 
 - Constants: `HYSTERESIS = 20` (5% deadband), `RAMP = Duration.secs(4)` (25%/s recovery ramp), `RETRY = Duration.millis(200)`.
-- `Policy`: `{ max: number; min?: number; lower?: number }` (`min` defaults to `Math.floor(max / 10)`).
+- `Policy`: `{ max: number; min?: number; lower?: number }` (`min` defaults to `Math.min(Math.floor(max / 20), 64_000)`).
 - Band boundary: when `lower !== undefined && lower < max`, `boundary = Math.floor((max + 2 * lower) / 3)` (exact parity with `rs/moq-mux/src/rate.rs:94-99`); `lower >= max` leaves no band and never disables.
 - `Target`: `{ kind: "enabled"; bitrate: number } | { kind: "disabled" }`.
 - `Control`:
