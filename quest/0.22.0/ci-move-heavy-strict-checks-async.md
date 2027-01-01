@@ -68,7 +68,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Scope just rattle-rust to changed crates, fix Rattle mbx cache misses, and stamp rust-miri](/quest/0.22.0/ci-rattle-scope-and-mbx-cache.md) - zero-weakening Rattle CPU fixes
 - [Every release candidate runs moq's release checks on Quest's stable queue](/quest/0.24/release-checks.md) - future `stable` `release-gate` tier (currently classifies Miri/Kani as signal-only)
 - [Nightly batches scoped to what changed](/quest/0.24/nightly-batch.md) - daily/weekly tier definitions (2026-12-24 trim)
 - [moq-dev/moq#15027](https://github.com/moq-dev/moq/pull/15027) - added diff-scoped Verus, Kani, and Agda to `just ci`

@@ -1,13 +1,10 @@
 //! A peer that says whatever the test has it say, and inflates what its transport would.
 #![allow(dead_code)]
 
-#[path = "../../../lite07_cases/tests/relay/inflate.rs"]
-mod inflate;
-
 use std::collections::BTreeMap;
 
 use super::air::{Act, Air, Op, Reply};
-use inflate::Inflater;
+use rattle_test_support::Inflater;
 
 pub const REQUEST_UPDATE: u8 = 0x02;
 pub const SUBSCRIBE: u8 = 0x03;

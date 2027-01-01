@@ -13,8 +13,8 @@ name = "lite07_cases"
 doctest = false
 
 [dev-dependencies]
+rattle-test-support = { path = "../test-support" }
 bytes = "1"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 kio = { path = "../../rs/kio", features = ["sim"] }
 moq-net = { path = "../../rs/moq-net" }
 serde_json = "1"

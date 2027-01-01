@@ -332,7 +332,7 @@ fn lengths() {
 /// The numbers of the messages that both implementations share.
 #[test]
 fn registry() {
-	let known = include_str!("../../../vectors/protocol/ietf.json");
+	let known = rattle_test_support::fixture!("vectors/protocol/ietf.json");
 	let kinds = [
 		"SUBSCRIBE",
 		"SUBSCRIBE",

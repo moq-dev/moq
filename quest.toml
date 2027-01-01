@@ -482,6 +482,7 @@ paths = [
     "rattle/route_node/",
     "rattle/scope_view/",
     "rattle/slab_store/",
+    "rattle/test-support/",
     "rattle/track_bridge/",
     "rattle/track_reader/",
     "rattle/waiters/",
@@ -513,6 +514,7 @@ paths = [
     "rattle/route_node/",
     "rattle/scope_view/",
     "rattle/slab_store/",
+    "rattle/test-support/",
     "rattle/track_bridge/",
     "rattle/track_reader/",
     "rattle/waiters/",
@@ -597,11 +599,12 @@ paths = [
     "rattle/route_node/",
     "rattle/scope_view/",
     "rattle/slab_store/",
+    "rattle/test-support/",
     "rattle/track_bridge/",
     "rattle/track_reader/",
     "rattle/waiters/",
 ]
-inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh", "vectors/protocol/lite08.json"]
 run = "bash sh/local.sh just rattle-rust miri moq_host"
 
 # The formal proofs, one task per crate (sh/dispatch.d/proofs.sh): the crate, the workspace crates its

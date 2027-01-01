@@ -2,26 +2,54 @@
 # The Rattle crates, whose proofs `snek` checks.
 # Sourced by sh/dispatch.sh, which documents the registrations and runners.
 
-# An edit to the Rust that a crate's ported.txt pins selects it too, since sh/rattle.sh then fails.
-rattle_scope='^(snek\.toml$|rattle/'
+# A port pins the Rust it came from. Either side of a pin change checks the whole translation.
+rattle_full='^(snek\.toml$|sh/rattle(-rust)?\.sh$|rattle/[^/]+/ported\.txt$'
 for ported in rattle/*/ported.txt; do
     [[ -f "$ported" ]] || continue
-    while read -r _ path; do rattle_scope+="|${path//./\\.}\$"; done <"$ported"
+    while read -r _ path; do rattle_full+="|${path//./\\.}\$"; done <"$ported"
 done
-module rattle "$rattle_scope)" \
-    tools='snek jq cargo' flake=rattle2
+module rattle '^rattle/' full="$rattle_full)" \
+    tools='snek jq cargo python3' flake=rattle2 memo
 
-check_rattle() {
-    if cached; then
-        task --only rattle
-    else
-        run bash sh/local.sh just rattle
-        run bash sh/local.sh just rattle-rust
+# Both runners use the same snek.toml graph. A deleted crate's former users changed with it.
+rattle_crates() {
+    local crate manifest
+    while read -r crate; do
+        [[ ! -f "rattle/$crate/snek.toml" ]] || crates+=("$crate")
+    done < <(sed -nE 's#^rattle/([^/]+)/.*#\1#p' "$selecting" | sort -u)
+    # The harnesses also share Rust test code outside the Snek graph.
+    if grep -q '^rattle/test-support/' "$selecting"; then
+        for manifest in rattle/*/Cargo.toml; do
+            if [[ -f "${manifest%/*}/snek.toml" ]] && grep -q 'rattle-test-support' "$manifest"; then
+                crate=${manifest#rattle/}
+                crates+=("${crate%/*}")
+            fi
+        done
     fi
 }
 
-# The harnesses that a changed crate reaches, under Miri, or all of them once their runner or a pin changes: the flake pins
-# the nightly. Linux only. Locally each is a task of quest.toml's, since a cached pass must not cover one that did not run,
+check_rattle() {
+    local crates=()
+    # A mixed diff can change path dependencies or fixtures outside the Snek graph.
+    # Widen an already selected run, without selecting Rattle for every Rust edit.
+    if ! whole rattle && ! reads_moved_input rattle &&
+        ! grep -qE '^(rs/|vectors/|\.cargo/|\.config/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|flake\.(nix|lock)$)' "$selecting"; then
+        rattle_crates
+        if ((${#crates[@]} == 0)); then
+            run bash sh/local.sh just rattle
+            return
+        fi
+    fi
+    # The task records a pass for every harness. Scoped runs bypass that cache entirely.
+    if cached && ((${#crates[@]} == 0)); then
+        task --only rattle
+    else
+        run bash sh/local.sh just rattle
+        run bash sh/local.sh just rattle-rust "${crates[@]}"
+    fi
+}
+
+# Linux only. Locally each harness is a task of quest.toml's, since a cached pass must not cover one that did not run,
 # and `memo` holds while quest caches no Cargo task here (it refuses .cargo/config.toml's `include`).
 module rattle_miri '^(snek\.toml$|rattle/|sh/rattle-rust\.sh$|flake\.(nix|lock)$)' \
     tools='snek cargo nix python3' flake=rattle2 compiles=check strict memo
@@ -34,10 +62,7 @@ check_rattle_miri() {
     local crates=() crate harnesses only=()
     if [[ -z "$all" ]] && ! reads_moved_input rattle_miri &&
         ! grep -qE '^(snek\.toml|sh/rattle-rust\.sh|flake\.(nix|lock))$' "$selecting"; then
-        # A deleted crate has no harness left, and its former users changed with it.
-        while read -r crate; do
-            [[ ! -f "rattle/$crate/snek.toml" ]] || crates+=("$crate")
-        done < <(sed -nE 's#^rattle/([^/]+)/.*#\1#p' "$selecting" | sort -u)
+        rattle_crates
         if ((${#crates[@]} == 0)); then
             say "rattle_miri: no crate changed; skipping"
             return

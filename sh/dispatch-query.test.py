@@ -1049,7 +1049,6 @@ esac
             "locks": "rs standalone-locks --check",
             "py": "py check",
             "miri": "rattle-rust miri",
-            "rattle": "pinned quest test --only rattle ",
             "rust": "rs test-changed",
             "snippets": "python3 doc/lib/snippets/check.py rust",
             "swift": "swift check",
@@ -1130,11 +1129,13 @@ esac
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = (self.root / "calls").read_text().splitlines()
                 selected = {name for name, call in watched.items() if any(c.startswith(call) for c in calls)}
+                if "rattle" in calls:  # Exact match, since rattle-rust miri is a separate module.
+                    selected.add("rattle")
                 self.assertEqual(selected, set(expected.split()))
                 # The workflow lints gate every diff.
                 self.assertIn("gh check", calls)
 
-    def test_miri_runs_the_harnesses_a_diff_reaches(self):
+    def rattle_workspace(self):
         for crate, deps in (("low", []), ("mid", ["low"]), ("alone", []), ("parity", ["mid"]), ("live_cases", ["low"])):
             manifest = self.repo / f"rattle/{crate}/snek.toml"
             manifest.parent.mkdir(parents=True)
@@ -1145,7 +1146,84 @@ esac
             manifest.write_text("deps = []\n")
         (self.repo / "rattle/moq_host").mkdir(parents=True)
         (self.repo / "rattle/moq_host/snek.toml").write_text("deps = []\n")
-        self.commit_base("snek.toml", "rattle/README.md")
+        support = self.repo / "rattle/test-support/Cargo.toml"
+        support.parent.mkdir()
+        support.write_text('[package]\nname = "rattle-test-support"\n')
+        for crate in ("ietf_cases", "lite07_cases", "moq_host"):
+            (self.repo / f"rattle/{crate}/Cargo.toml").write_text(
+                '[dev-dependencies]\nrattle-test-support = { path = "../test-support" }\n'
+            )
+        (self.repo / "rattle/mid/ported.txt").write_text("0 rs/pinned.rs\n")
+        self.commit_base("snek.toml", "rattle/README.md", "rs/pinned.rs")
+
+    def test_rattle_rust_runs_both_profiles_and_only_reached_extras(self):
+        self.rattle_workspace()
+        self.stub_ci()
+        cargo = self.bin / "cargo"
+        cargo.write_text('#!/bin/sh\necho "$*" >>"$CALLS"\n')
+        for crates, harnesses in (
+            (["moq_host"], ["moq_host"]),
+            (["mid"], ["parity"]),
+            (["live_cases"], ["live_cases"]),
+            (["low", "mid"], ["parity", "live_cases"]),
+        ):
+            with self.subTest(crates=crates):
+                calls = self.root / "calls"
+                calls.write_text("")
+                subprocess.run(["bash", "sh/rattle-rust.sh", *crates], cwd=self.repo, env=self.env, check=True)
+                commands = calls.read_text().splitlines()
+                self.assertEqual(
+                    [
+                        (re.search(r"rattle/(\w+)/Cargo.toml", c)[1], "--release" in c)
+                        for c in commands
+                        if c.startswith("nextest run") and "--manifest-path" in c
+                    ],
+                    [(harness, release) for release in (False, True) for harness in harnesses],
+                )
+                self.assertEqual(any(c.startswith("bench ") for c in commands), "live_cases" in harnesses)
+                self.assertEqual(any("-p kixel-net -p moq-net" in c for c in commands), "parity" in harnesses)
+
+    def test_rattle_runs_the_harnesses_a_diff_reaches(self):
+        self.rattle_workspace()
+        self.env["CHECK_MODULES"] = "rattle"
+        for path, crates in (
+            ("rattle/README.md", None),
+            ("rattle/moq_host/tests/vectors.rs", "moq_host"),
+            ("rattle/low/src/lib.rt", "low"),
+            ("rattle/test-support/src/lib.rs", "ietf_cases lite07_cases moq_host"),
+            ("snek.toml", ""),
+            ("sh/rattle.sh", ""),
+            ("sh/rattle-rust.sh", ""),
+            ("rattle/mid/ported.txt", ""),
+            ("rs/pinned.rs", ""),
+            ("rs/moq-net/src/client.rs", ""),
+            ("vectors/protocol/ietf.json", ""),
+            ("--all", ""),
+        ):
+            with self.subTest(path=path):
+                # A full-scope input must win even alongside a leaf edit.
+                if crates == "":
+                    self.change("rattle/moq_host/tests/vectors.rs")
+                base = "--all" if path == "--all" else "origin/main"
+                if path.endswith("/ported.txt"):
+                    (self.repo / path).write_text("1 rs/pinned.rs\n")
+                elif path != "--all":
+                    self.change(path)
+                local = self.run_ci(base)
+                self.env["GITHUB_ACTIONS"] = "true"
+                queue = self.run_ci(base)
+                del self.env["GITHUB_ACTIONS"]
+                self.git("reset", "--hard", "-q")
+                self.git("clean", "-fdq")
+                expected = ["rattle"]
+                if crates is not None:
+                    expected.append(f"rattle-rust {crates}".rstrip())
+                for calls in (local, queue):
+                    self.assertEqual([c for c in calls if c.startswith("rattle")], expected)
+                self.assertEqual(any("--only rattle " in c for c in local), crates == "")
+
+    def test_miri_runs_the_harnesses_a_diff_reaches(self):
+        self.rattle_workspace()
         # moq_sh always has a call to record.
         self.change("infra/moq-sh/install.sh")
         self.env["CHECK_MODULES"] = "rattle_miri moq_sh"
@@ -1157,6 +1235,11 @@ esac
             ("rattle/mid/src/lib.rt", "mid", ["parity"]),
             ("rattle/lite08_cases/tests/flows.rs", "lite08_cases", ["lite08_cases"]),
             ("rattle/alone/src/lib.rt", "alone", []),
+            (
+                "rattle/test-support/src/lib.rs",
+                "ietf_cases lite07_cases moq_host",
+                ["ietf_cases", "lite07_cases", "moq_host"],
+            ),
             ("rattle/README.md", None, []),
             ("snek.toml", "", everything),
             ("sh/rattle-rust.sh", "", everything),

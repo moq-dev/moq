@@ -13,6 +13,7 @@ name = "ietf_cases"
 doctest = false
 
 [dev-dependencies]
+rattle-test-support = { path = "../test-support" }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 klaw = "0.8"
 

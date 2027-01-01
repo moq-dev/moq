@@ -817,6 +817,12 @@
           # bump it on purpose, like the stable toolchain above. Kept out of
           # the dev shell, which every CI job downloads.
           inherit rust-nightly;
+          rust-miri = rust-nightly.override {
+            extensions = [
+              "miri"
+              "rust-src"
+            ];
+          };
 
           # `nix develop .#tsan -c just rs tsan core`: `.#rs` with that nightly, plus the
           # source `-Zbuild-std` compiles, ahead of the stable toolchain. Nightly's

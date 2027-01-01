@@ -461,10 +461,17 @@ name = "rattle-lite07-cases"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "flate2",
  "kio",
  "moq-net",
+ "rattle-test-support",
  "serde_json",
+]
+
+[[package]]
+name = "rattle-test-support"
+version = "0.0.0"
+dependencies = [
+ "flate2",
 ]
 
 [[package]]
