@@ -28,7 +28,7 @@ a node that says it carries a broadcast). What stands and what goes:
   ([requests](https://github.com/moq-dev/moq/pull/8881)).
 - ✅ How a relay learns of a warm neighbour off its path is picked from
   measurements ([warmth](https://github.com/moq-dev/moq/pull/8903)), which
-  [the implementation](/quest/0.23.x/cache-routing/select.md) then builds.
+  [the implementation](/quest/0.24/cache-routing/select.md) then builds.
 - ✅ A warm cost is strictly positive and summed from the source along the
   path the data takes. This replaces item 14's rule below, under which a
   carrier offered its copy at no cost and a hash ranked carriers.
@@ -46,7 +46,11 @@ a node that says it carries a broadcast). What stands and what goes:
   `moq-lite-08-wip` strips relay routing. The port is
   measured and not yet built; the maintainer approved building it for its
   cost saving on 2026-12-08 (`/quest-run`), once the deployment prices
-  links by latency ([select](/quest/0.23.x/cache-routing/select.md)).
+  links by latency ([select](/quest/0.24/cache-routing/select.md)). Moved from
+  `0.23.x` to `0.24` on 2027-01-01 (maintainer, `/quest-plan` vision backlog
+  audit) while waiting on `kixel-ai/kixel.ai`'s latency-priced links so `0.23.x`
+  stays focused on unblocked Vision Bold Bets without parking warm pulls behind
+  `parked/`'s cycle-cut gate.
 - The non-goal of "one copy across a multi-hop sparse overlay rather than
   among direct neighbors" is dropped: a mesh is the product this serves.
 
@@ -79,7 +83,7 @@ This README's own work, once its child lands:
   leaving sends it back even if a different track stays live. Lose the
   shortcut and verify delivery over the remaining path. Count
   metered transfers before, during and after the move as described in
-  [warm selection](/quest/0.23.x/cache-routing/select.md).
+  [warm selection](/quest/0.24/cache-routing/select.md).
   Two LAN relays with their own uplinks and readers on both pull one copy
   over one uplink when the readers arrive in turn, and when they arrive at
   once, the higher-ranked relay moving onto the other's copy. The other

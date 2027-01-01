@@ -28,4 +28,4 @@ Public API: none (`qmux`'s public API already exposes no tungstenite types since
 
 ## Related
 
-- [Measure and cut relay per-connection idle RAM](/quest/0.24/perf/relay-idle-connection-ram.md) - complementary idle RAM reductions for `qmux::Stream`, `kuic::Conn`, and `session::Registry`
+- [Measure and cut relay per-connection idle RAM](/quest/0.23.x/relay-idle-connection-ram.md) - complementary idle RAM reductions for `qmux::Stream`, `kuic::Conn`, and `session::Registry`

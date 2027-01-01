@@ -22,5 +22,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove core implicit invariants and retire Rust TLA+ models](/quest/0.24/formal-invariants/README.md) - core protocol, transport, runtime, and relay `klaw` proofs
+- [Prove core implicit invariants and retire Rust TLA+ models](/quest/0.22.0/formal-invariants-cleanup.md) - core protocol, transport, runtime, and relay `klaw` proofs
 - [Prove moq-ffi cancellation and demand-release invariants with klaw and Kani](/quest/0.24/ffi-lifecycle-proofs.md) - sibling UniFFI `moq-ffi` `klaw` proof

@@ -4,7 +4,7 @@
 
 Profile `rs/moq-tokio`'s QUIC ingress connection mutex and event dispatch under GRO/batching and evaluate batched `read_datagrams` / batch dispatch optimizations, unconditionally preserving the per-connection ingress datagram bound so one stalled or flooded peer can never block control events or a shared socket.
 
-Non-goals: weakening or dropping the per-connection datagram safety bound; modifying `moq-uring` ([uring-zero-copy-tx.md](/quest/0.24/relay-fast-path/uring-zero-copy-tx.md)); or changing `moq-tokio` public APIs or QUIC wire behavior.
+Non-goals: weakening or dropping the per-connection datagram safety bound; modifying `moq-uring` ([uring-zero-copy-tx.md](/quest/0.23.x/relay-fast-path/uring-zero-copy-tx.md)); or changing `moq-tokio` public APIs or QUIC wire behavior.
 
 ## Plan
 
@@ -19,6 +19,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Relay data-plane 10x to 100x fast path](/quest/0.24/relay-fast-path/README.md) - parent performance epic
+- [Relay data-plane 10x to 100x fast path](/quest/0.23.x/relay-fast-path/README.md) - parent performance epic
 - [kuic has every quinn fix it needs](/quest/0.24/vendor-sync/quinn.md) - references quinn's batched `read_datagrams` (`2697de1e`)
-- [Zero-copy RX and worker-fused TX in moq-uring](/quest/0.24/relay-fast-path/uring-zero-copy-tx.md) - parallel `io_uring` driver optimization
+- [Zero-copy RX and worker-fused TX in moq-uring](/quest/0.23.x/relay-fast-path/uring-zero-copy-tx.md) - parallel `io_uring` driver optimization

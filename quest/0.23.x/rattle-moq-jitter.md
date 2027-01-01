@@ -4,7 +4,7 @@
 
 Graduate `rattle/moq_jitter` and `rattle/jitter_{clock,engine,steer,store}` (5 crates, zero external deps) from `kixel-ai/snek` into `moq-dev/moq/rattle/` (reconciling `#13364`, `#13972`, `#14631`, `#14691`, and `#14855`), back `rs/moq-mux/src/jitter.rs` with the proven native Rattle core via a std-only zero-`build-dep` `build.rs` (`snek rs emit` + publish-time `snek rs materialize` / `snek rs verify-package`), and migrate unique jitter regression vectors from `parity/mux` into permanent `rs/moq-mux` tests with no breaking public API changes (`version.json` `phase = "additive"`).
 
-Non-goals: graduating `rattle/moq_mux_core` (`fmp4`, `edit`, `annexb`, `av1`, `time`), dropped by 2026-12-29 maintainer decision because already-published upstream native-Rattle `kodecs-mp4 0.2.0` ([Adopt kodecs-mp4 in moq-mux](/quest/0.24/kodecs-mp4.md)) and `kodecs-h264 0.9.0` supersede `fmp4`/`edit`/`annexb` (`AGENTS.md`: prefer `kodecs-*`), avoiding duplicate Rattle codecs, cross-repo `[external.rbsp]` lockstep, and `snek-v0.2.0`'s rejection of `avx2 = "leaves"`; touching `js/hang` or browser/native AV playout sync (see [Spike: unified sans-IO playout, sync, and jitter core in Rattle](/quest/0.23.x/rattle-playout-spike.md)); changing `rs/moq-mux` public APIs or wire formats.
+Non-goals: graduating `rattle/moq_mux_core` (`fmp4`, `edit`, `annexb`, `av1`, `time`), dropped by 2026-12-29 maintainer decision because already-published upstream native-Rattle `kodecs-mp4 0.2.0` ([Adopt kodecs-mp4 in moq-mux](/quest/0.23.x/kodecs-mp4.md)) and `kodecs-h264 0.9.0` supersede `fmp4`/`edit`/`annexb` (`AGENTS.md`: prefer `kodecs-*`), avoiding duplicate Rattle codecs, cross-repo `[external.rbsp]` lockstep, and `snek-v0.2.0`'s rejection of `avx2 = "leaves"`; touching `js/hang` or browser/native AV playout sync (see [Spike: unified sans-IO playout, sync, and jitter core in Rattle](/quest/0.23.x/rattle-playout-spike.md)); changing `rs/moq-mux` public APIs or wire formats.
 
 ## Plan
 
@@ -44,7 +44,7 @@ Public API: none. Wire: none.
 ## Related
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - establishes the std-only `build.rs`, `release-rs.yml` materialization, and `snek rs verify-package` pipeline
-- [Adopt kodecs-mp4 in moq-mux](/quest/0.24/kodecs-mp4.md) - upstream `kodecs-mp4` adoption superseding dropped `rattle/moq_mux_core`
+- [Adopt kodecs-mp4 in moq-mux](/quest/0.23.x/kodecs-mp4.md) - upstream `kodecs-mp4` adoption superseding dropped `rattle/moq_mux_core`
 - [Spike: unified sans-IO playout, sync, and jitter core in Rattle](/quest/0.23.x/rattle-playout-spike.md) - separate browser/native AV playout and sync evaluation
 
 ## Hosts

@@ -50,7 +50,14 @@ Guidance:
   `roundtrip`, letting `rs/moq-audio/src/capture/pipewire.rs:812` delete its
   local `roundtrip`), so `moq-audio` drops its direct `pipewire` dependency
   and carries no load-time `libpipewire-0.3.so.0` dependency even when the
-  `pipewire` feature is enabled.
+  `pipewire` feature is enabled. While rewriting `capture/pipewire.rs`, also
+  incorporate the PipeWire system-capture exclusion constraints from reverted
+  `#14491` (folded here 2027-01-01 from `audio-pipewire-limiter-and-bus-stats`):
+  buffer `Node` and `Port` globals unconditionally and reconcile in `relink()`
+  (handling recycled `pw_map` global IDs regardless of `Client -> Node -> Port`
+  arrival order), defer client classification until our own recorder client ID
+  is bound instead of caching `Err("unknown PipeWire recorder PID")`, and share
+  one owner-classification parser between `Target::App` and recorder exclusion.
 - Host order: PipeWire (`kodecs-pipewire`), then ALSA (`kodecs-alsa`), so a
   modern Linux desktop keeps PipeWire's routing and device names, a
   headless or embedded host reaches kernel ALSA directly, and a
@@ -69,7 +76,7 @@ Guidance:
   lands in `0.23`). Keep `moq-audio`'s `pipewire` feature additive-safe
   while `phase = "additive"` (folding runtime-loaded PipeWire into
   `capture`/`playback` and keeping `pipewire` as an alias/no-op until
-  `0.23`, matching [moq-video's PipeWire on kodecs](/quest/0.24/video-pipewire-kodecs.md)),
+  `0.23`, matching [moq-video's PipeWire on kodecs](/quest/0.23.x/video-pipewire-kodecs.md)),
   alongside `moq-cli`'s matching flags.
 - Tests: exercise both hosts for real in `just rs audio-devices`
   (`rs/manual.just`: private headless PipeWire daemon via `test/lib/pipewire.py`,
@@ -88,4 +95,4 @@ until `0.23`. Wire: none.
 ## Related
 
 - [Ship capture and playback](/quest/parked/cli-packaging.md) - needs the microphone path to start without system libraries
-- [moq-video's PipeWire on kodecs](/quest/0.24/video-pipewire-kodecs.md) - the same crate for screen and camera capture
+- [moq-video's PipeWire on kodecs](/quest/0.23.x/video-pipewire-kodecs.md) - the same crate for screen and camera capture

@@ -4,7 +4,7 @@
 
 Eliminate per-packet RX buffer copies, per-RX/TX stats snapshots, per-`sendmsg` `SendHdr`/CMSG zeroing, and per-connection `Driver` wakeup hops in `rs/moq-uring`, and extend `kuic`'s `poll_transmit` with a caller-owned TX buffer / lease contract so `io_uring` workers drive QUIC RX/TX directly from provided-buffer and TX-pool rings without breaking `moq-tokio` on non-Linux hosts. Measure single-core bulk GSO video throughput before and after against the [original transport target](https://github.com/moq-dev/moq/blob/62271cd3a310e88d032630478bde33676d0a8c34/quest/0.24/relay-fast-path/quic-engine.md#L5) of 15 to 40+ Gbps per core.
 
-Non-goals: kernel bypass via `AF_XDP`; concrete 1-RTT cipher enum ([kuic-concrete-cipher.md](/quest/0.24/relay-fast-path/kuic-concrete-cipher.md)); slab-pooled `kuic` streams ([kuic-slab-streams.md](/quest/0.24/relay-fast-path/kuic-slab-streams.md)); or changing QUIC wire behavior or public `moq-tokio` API.
+Non-goals: kernel bypass via `AF_XDP`; concrete 1-RTT cipher enum ([kuic-concrete-cipher.md](/quest/0.23.x/relay-fast-path/kuic-concrete-cipher.md)); slab-pooled `kuic` streams ([kuic-slab-streams.md](/quest/0.23.x/relay-fast-path/kuic-slab-streams.md)); or changing QUIC wire behavior or public `moq-tokio` API.
 
 ## Plan
 
@@ -26,8 +26,8 @@ Public API: none (internal `kuic` / `moq-uring` driver boundary). Wire: none.
 
 ## Related
 
-- [Relay data-plane 10x to 100x fast path](/quest/0.24/relay-fast-path/README.md) - parent performance epic
+- [Relay data-plane 10x to 100x fast path](/quest/0.23.x/relay-fast-path/README.md) - parent performance epic
 - [Spike: unified sans-IO QUIC, HTTP/3 WebTransport, and QMux engine in kuic](/quest/0.23.x/quic-sansio-driver.md) - pairs with caller-owned TX buffers on the unified driver
 - [Batch cross-connection UDP sends via sendmmsg in kuic-sock and moq-tokio](/quest/0.23.x/tokio-sendmmsg-batch.md) - sibling batched TX work for `moq-tokio`
-- [Replace boxed 1-RTT packet and header keys with concrete rind cipher enum in kuic](/quest/0.24/relay-fast-path/kuic-concrete-cipher.md) - parallel `kuic` crypto optimization
-- [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.24/relay-fast-path/kuic-slab-streams.md) - parallel `kuic` stream/scheduler optimization
+- [Replace boxed 1-RTT packet and header keys with concrete rind cipher enum in kuic](/quest/0.23.x/relay-fast-path/kuic-concrete-cipher.md) - parallel `kuic` crypto optimization
+- [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.23.x/relay-fast-path/kuic-slab-streams.md) - parallel `kuic` stream/scheduler optimization

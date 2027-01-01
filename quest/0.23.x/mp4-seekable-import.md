@@ -59,5 +59,5 @@ Public API: additive (new seekable importer type exported from `moq_mux::contain
 
 ## Related
 
-- [Adopt kodecs-mp4 in moq-mux](/quest/0.24/kodecs-mp4.md) - upstream pure-ISOBMFF extraction deferred to `0.24`; any shared helper stays in `moq-mux`'s MoQ adapter layer
+- [Adopt kodecs-mp4 in moq-mux](/quest/0.23.x/kodecs-mp4.md) - upstream pure-ISOBMFF extraction deferred to `0.24`; any shared helper stays in `moq-mux`'s MoQ adapter layer
 - [Carry video rotation in fMP4 Muxer (HLS export) and mp4 Reader](/quest/0.24/hls-and-mp4-reader-rotation.md) - exposes per-track `mp4::Track::rotation` publicly in `0.24`

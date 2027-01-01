@@ -14,7 +14,7 @@ Close the verified 64-bit Rattle MIR proof gaps in `rattle/track_reader`, `rattl
 3. **`rattle/group_cache/specs/` (`Shard::live_back`):**
    - Specify and prove `Shard::live_back` (`rattle/group_cache/src/shard.rt:580-605`) against `History.antt` (returns a start key only when the cache proves every group in the requested lookback window or hits a proven boundary, otherwise misses).
 
-Non-goals: proving `mir2rs`, `rustc`, or host async I/O; proving `moq_lite08` session/stream invariants (tracked in [rattle-moq-lite08-proofs.md](/quest/0.23.x/rattle-moq-lite08-proofs.md)); proving `route_node` cross-crate `advertise == forward` (tracked in [route-node-proofs.md](/quest/0.24/route-node-proofs.md)).
+Non-goals: proving `mir2rs`, `rustc`, or host async I/O; proving `moq_lite08` session/stream invariants (tracked in [rattle-moq-lite08-proofs.md](/quest/0.23.x/rattle-moq-lite08-proofs.md)); proving `route_node` cross-crate `advertise == forward` (tracked in [route-node-proofs.md](/quest/0.23.x/route-node-proofs.md)).
 
 ## Plan
 

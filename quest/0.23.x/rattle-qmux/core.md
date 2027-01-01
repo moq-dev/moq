@@ -4,11 +4,11 @@
 
 Create a `#![never_panics] #![total]` `rattle/qmux` crate implementing the QMux (`qmux-00`/`01`/`02`, plus forward-ready `qmux-03` hooks) sans-IO wire codec, transport parameters, stream state & credit accounting, `RESET_STREAM` / `RESET_STREAM_AT`, `STOP_SENDING`, `QX_PING` liveness/idle timers, datagram size limits, and close/drain state machine, proved in 64-bit Rattle MIR and verified in differential parity tests against `rs/kuic/src/connection/mux`.
 
-Non-goals: cutting `rs/qmux` or `js/qmux` over yet (handled in [rs-cutover.md](/quest/0.24/rattle-qmux/rs-cutover.md) and [js-cutover.md](/quest/0.24/rattle-qmux/js-cutover.md)); breaking published `qmux-00`/`01`/`02` wire compatibility.
+Non-goals: cutting `rs/qmux` or `js/qmux` over yet (handled in [rs-cutover.md](/quest/0.23.x/rattle-qmux/rs-cutover.md) and [js-cutover.md](/quest/0.23.x/rattle-qmux/js-cutover.md)); breaking published `qmux-00`/`01`/`02` wire compatibility.
 
 ## Plan
 
-Decided 2026-12-31 (maintainer, `/quest-plan` bug-hunt audit & PR review): ✅ build and prove `rattle/qmux` first as an independently landable `[M]` quest ahead of both [rs-cutover.md](/quest/0.24/rattle-qmux/rs-cutover.md) and [js-cutover.md](/quest/0.24/rattle-qmux/js-cutover.md).
+Decided 2026-12-31 (maintainer, `/quest-plan` bug-hunt audit & PR review): ✅ build and prove `rattle/qmux` first as an independently landable `[M]` quest ahead of both [rs-cutover.md](/quest/0.23.x/rattle-qmux/rs-cutover.md) and [js-cutover.md](/quest/0.23.x/rattle-qmux/js-cutover.md).
 
 ### Steps
 
@@ -31,8 +31,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Unify QMux and kuic sans-IO connection state machines](/quest/0.23.x/qmux-kuic-core.md) - Rust `kuic::mux` reference behavior
-- [Prove QMux connection liveness, driver flush ordering, and Rust-to-JS wire conformance](/quest/0.24/qmux-consolidation/verify.md) - shared conformance vectors
+- [Prove QMux connection liveness, driver flush ordering, and Rust-to-JS wire conformance](/quest/0.23.x/rattle-qmux/verify.md) - shared conformance vectors
 
 ## Hosts
 

@@ -4,7 +4,7 @@
 
 Establish a repeatable idle-connection RSS/heap measurement for `moq-relay` across QUIC, TCP/TLS, and WebSocket (1k–10k idle viewers) and cut steady-state per-connection RAM by 5–10× by: (1) returning drained `qmux::Stream` read/write buffers to a worker-shared pool instead of holding up to 64 KiB/connection when idle, (2) splitting cold and handshake-only fields out of inline `kuic::Conn<One>`, and (3) compacting `moq-relay::session::Registry` to drop per-connection cloned `moq_auth::Request` allocations, per-session `Notify` arcs, and global-mutex linear scans.
 
-Non-goals: replacing `tungstenite` (owned by [Replace tungstenite with a sans-IO RFC 6455 framer in qmux](/quest/0.24/stream-transports/ws-sansio-framer.md)); slab-pooling active QUIC streams (owned by [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.24/relay-fast-path/kuic-slab-streams.md)); wire or public API changes.
+Non-goals: replacing `tungstenite` (owned by [Replace tungstenite with a sans-IO RFC 6455 framer in qmux](/quest/0.24/stream-transports/ws-sansio-framer.md)); slab-pooling active QUIC streams (owned by [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.23.x/relay-fast-path/kuic-slab-streams.md)); wire or public API changes.
 
 ## Plan
 
@@ -28,6 +28,8 @@ Public API: none. Wire: none.
 
 ## Related
 
+- [moq-dev/moq#10327](https://github.com/moq-dev/moq/issues/10327) - open post-redesign session-join CPU tracker; record join CPU alongside idle RAM when measuring 1k-10k viewers on the native Rattle engine
+
 - [Replace tungstenite with a sans-IO RFC 6455 framer in qmux](/quest/0.24/stream-transports/ws-sansio-framer.md) - eliminates tungstenite's 16 KiB + `WsTransport`'s 16 KiB per-connection WebSocket buffers
-- [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.24/relay-fast-path/kuic-slab-streams.md) - active-stream slab pooling in `kuic`
-- [Concrete 1-RTT AEAD cipher enum in kuic](/quest/0.24/relay-fast-path/kuic-concrete-cipher.md) - concrete AEAD cipher enum in `kuic`
+- [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.23.x/relay-fast-path/kuic-slab-streams.md) - active-stream slab pooling in `kuic`
+- [Concrete 1-RTT AEAD cipher enum in kuic](/quest/0.23.x/relay-fast-path/kuic-concrete-cipher.md) - concrete AEAD cipher enum in `kuic`

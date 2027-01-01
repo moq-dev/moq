@@ -14,7 +14,7 @@ Add crate-level 64-bit Rattle MIR specifications (`rattle/moq_lite08/specs/Lib.a
    - Prove `moq_host::Origin` track-number uniqueness (no live `titles` entry overwritten on `u32` wrap, and `numbers`/`titles` stay bijective across `open`/`pin`/`unpin`/`forget`/`retire`).
    - Prove `moq_host::Readers` free-list invariants (`free` indices are distinct and `< places.len()`, `places[i].is_none()` iff `i in free`, and `count()` equals the exact number of occupied slots), `object.rt::Live.early` and `Parts.polled`/`notes` queue bounds, and replace `for _ in 0..usize::MAX` loop bounds in `moq_host` (`origin.rt:163`, `track.rt:2855`, `cast.rt:1049`, `pulls.rt:102,405`) with proved termination measures.
 
-Non-goals: proving `mir2rs`, `snek js`, or `rustc`; proving `route_node` `advertise == forward` (tracked in [route-node-proofs.md](/quest/0.24/route-node-proofs.md)); deduplicating `moq_lite08::Serve` onto `TrackReader` (tracked in [moq-lite08-serve-via-track-reader.md](/quest/0.23.x/moq-lite08-serve-via-track-reader.md); land in either order, though deduplicating first reduces proof surface).
+Non-goals: proving `mir2rs`, `snek js`, or `rustc`; proving `route_node` `advertise == forward` (tracked in [route-node-proofs.md](/quest/0.23.x/route-node-proofs.md)); deduplicating `moq_lite08::Serve` onto `TrackReader` (tracked in [moq-lite08-serve-via-track-reader.md](/quest/0.23.x/moq-lite08-serve-via-track-reader.md); land in either order, though deduplicating first reduces proof surface).
 
 ## Plan
 

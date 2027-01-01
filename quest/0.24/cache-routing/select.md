@@ -22,7 +22,7 @@ upstream copies they hold and what each choice was for. The wire targets
 
 Rewritten 2026-11-15 (maintainer, /quest-plan on
 [cache-aware multicast](https://github.com/moq-dev/moq/blob/41cc107579/quest/m2/multicast/README.md)): the rule this was
-to build, item 14 of the [epic](/quest/0.23.x/cache-routing/README.md)'s earlier
+to build, item 14 of the [epic](/quest/0.24/cache-routing/README.md)'s earlier
 Plan, is replaced.
 
 Decided 2026-11-16 (maintainer, merge pick of
@@ -467,7 +467,7 @@ models verification on demand. Measure that combination before porting it.
   two receiving PoPs, direct fan-out and a chain through one receiver can
   both cost two sends. Assert the saving when siblings share one inbound
   transfer. Simulate cold skip, intermediate demand, its withdrawal and
-  loss of the shortcut. The [epic](/quest/0.23.x/cache-routing/README.md)
+  loss of the shortcut. The [epic](/quest/0.24/cache-routing/README.md)
   owns the real-session checks.
 
 ### What holds

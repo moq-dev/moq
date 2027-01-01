@@ -4,7 +4,7 @@
 
 Surface cumulative full-path `min_rtt` and `hops` symmetrically on `origin::RouteMeta` / `broadcast::Consumer` in `rs/moq-net` and `Origin.RouteMeta` / `Broadcast.Consumer` in `@moq/net` (combining the route's upstream `(min_rtt, hops)` with the local link's 60 s windowed `min_rtt` and `+1` hop, preserving `None`/`undefined` when any hop is unknown), and expose `pathMinRttMs`, `pathRttMs`, `hops`, `localMinRttMs`, `localBloatMs` (round-trip `Viewer <-> Edge` queue excess), and a dedicated 60 s sliding-baseline one-way `arrivalLagMs` (standing-queue-capable arrival excess from media timestamps) on `@moq/watch`'s `PlayerQuality.transport`, verified end-to-end across 0-, 1-, and 3-relay clusters and standing first-mile vs last-mile bufferbloat tests.
 
-Non-goals: `<moq-watch-ui>` and `<moq-publish-ui>` DOM rendering (owned by [ui-path-rtt-stats.md](/quest/0.23/path-rtt/ui-path-rtt-stats.md)), `moq-ffi` bindings, subtracting round-trip `localBloatMs` from one-way `arrivalLagMs`, or REMB / bitrate control (stays in [feedback-bitrate-adaptation.md](/quest/0.23.x/feedback-bitrate-adaptation.md)).
+Non-goals: `<moq-watch-ui>` and `<moq-publish-ui>` DOM rendering (owned by [ui-path-rtt-stats.md](/quest/0.23.x/ui-path-rtt-stats.md)), `moq-ffi` bindings, subtracting round-trip `localBloatMs` from one-way `arrivalLagMs`, or REMB / bitrate control (stays in [feedback-bitrate-adaptation.md](/quest/0.23.x/feedback-bitrate-adaptation.md)).
 
 ## Plan
 
@@ -55,7 +55,7 @@ Public API: additive `min_rtt` and `hops` on `moq_net::origin::RouteMeta` / `bro
 ## Related
 
 - [#15136](https://github.com/moq-dev/moq/issues/15136) - public Rust/JS API and `@moq/watch` quality layer
-- [Surface path RTT, hops, bloat attribution, and transport badge in watch and publish Stats UI](/quest/0.23/path-rtt/ui-path-rtt-stats.md) - renders these fields in `<moq-watch-ui>` and `<moq-publish-ui>`
+- [Surface path RTT, hops, bloat attribution, and transport badge in watch and publish Stats UI](/quest/0.23.x/ui-path-rtt-stats.md) - renders these fields in `<moq-watch-ui>` and `<moq-publish-ui>`
 
 ## Hosts
 

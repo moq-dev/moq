@@ -37,7 +37,7 @@ Public API: none (internal engine swap; strictly additive/compatible). Wire: non
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - establishes the `snek rs emit` / `verify-package` pattern
 - [Prove kixel-net CLAIM_REACH detour protocol in Rattle MIR and klaw::live](/quest/0.23.x/verify-kixel-reach.md) - simplifies once `ported.txt` dual sync is gone
-- [Prove route_node advertise == forward and waiter-wakeup completeness in Rattle MIR](/quest/0.24/route-node-proofs.md) - benefits from removing `rs/kixel-net` dual sync
+- [Prove route_node advertise == forward and waiter-wakeup completeness in Rattle MIR](/quest/0.23.x/route-node-proofs.md) - benefits from removing `rs/kixel-net` dual sync
 - [Port kixel-00-wip link control and Service::MoqPush to native Rattle](/quest/0.24/rattle-kixel-push/README.md) - builds on Rattle-native `kixel-net`
 
 ## Hosts

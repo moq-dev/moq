@@ -74,7 +74,7 @@ Public API stays unchanged. Only the unpublished lite-08 wire changes.
 ## Required
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - ships routing-stripped `moq-lite-08-wip` edge sessions in Rust
-- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - ships routing-stripped `moq-lite-08-wip` edge sessions in JS
+- [Cut @moq/net (js/net) over to Rattle wasm32 or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - ships routing-stripped `moq-lite-08-wip` edge sessions in JS
 
 ## Related
 

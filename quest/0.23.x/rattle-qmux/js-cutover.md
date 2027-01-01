@@ -4,11 +4,11 @@
 
 Replace the hand-written ~3,500-LOC TypeScript QMux protocol implementation (`js/qmux/src/*`) with a thin TypeScript WebSocket/WebTransport shell over `rattle/qmux` compiled to `wasm32` via `snek`, preserving `@moq/qmux`'s public API and passing the full `js/qmux` unit suite and cross-language interop suite (`just test interop --all`).
 
-Non-goals: changing QMux wire formats; cutting `rs/qmux` over (handled in [rs-cutover.md](/quest/0.24/rattle-qmux/rs-cutover.md)).
+Non-goals: changing QMux wire formats; cutting `rs/qmux` over (handled in [rs-cutover.md](/quest/0.23.x/rattle-qmux/rs-cutover.md)).
 
 ## Plan
 
-Decided 2026-12-31 (maintainer, `/quest-plan` bug-hunt audit): ✅ cut `js/qmux` over to `rattle/qmux` (`wasm32`) in `0.24` and delete the hand-written TS protocol mirror once [core.md](/quest/0.24/rattle-qmux/core.md) is proved.
+Decided 2026-12-31 (maintainer, `/quest-plan` bug-hunt audit): ✅ cut `js/qmux` over to `rattle/qmux` (`wasm32`) in `0.24` and delete the hand-written TS protocol mirror once [core.md](/quest/0.23.x/rattle-qmux/core.md) is proved.
 
 ### Steps
 
@@ -28,11 +28,11 @@ Public API: none (preserving `@moq/qmux` surface). Wire: none.
 
 ## Required
 
-- [Build and prove rattle/qmux sans-IO core in Rattle MIR](/quest/0.24/rattle-qmux/core.md) - provides the proved Rattle core this cutover consumes
+- [Build and prove rattle/qmux sans-IO core in Rattle MIR](/quest/0.23.x/rattle-qmux/core.md) - provides the proved Rattle core this cutover consumes
 
 ## Related
 
-- [Cut rs/qmux over to rattle/qmux and delete hand-written kuic::connection::mux](/quest/0.24/rattle-qmux/rs-cutover.md) - Rust counterpart completing single-source QMux
+- [Cut rs/qmux over to rattle/qmux and delete hand-written kuic::connection::mux](/quest/0.23.x/rattle-qmux/rs-cutover.md) - Rust counterpart completing single-source QMux
 - [Cut @moq/net (js/net) over to Rattle wasm32 or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - establishes the `snek` `wasm32` JS packaging pattern
 - The drift behind the earlier `0.22.0` `js/qmux` bugs is permanently eliminated here.
 

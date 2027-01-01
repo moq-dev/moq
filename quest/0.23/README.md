@@ -18,8 +18,8 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `moq-auth-rattle` cutovers live in [0.24](/quest/0.24/moq-auth-rattle/README.md)), `origin-scope/*` (with settled `origin::View`,
   listing options, `RouteMeta`, and route-drop closes broadcast),
   `path-rtt/*` (non-ranking `min_rtt` + `hops` across `ROUTE`/`CLAIM`/`ANNOUNCE`,
-  transport/`PROBE` `min_rtt`, `RouteMeta`/`PlayerQuality` bloat attribution, and
-  `<moq-watch-ui>`/`<moq-publish-ui>` Stats tabs for `#15136`),
+  transport/`PROBE` `min_rtt`, and `RouteMeta`/`PlayerQuality` bloat attribution;
+  `<moq-watch-ui>`/`<moq-publish-ui>` Stats tabs moved to `0.23.x/ui-path-rtt-stats.md`),
   `routes-start-hidden` (compile-time visible), `group-finish-end`,
   `track-finish-unification`, `timestamp-explicit-epochs`, `kixel-net/*`
   (`js-moq-over-kixel`, `js-kixel-push`,

@@ -34,7 +34,7 @@ Even after [quic-sansio-driver.md](/quest/0.23.x/quic-sansio-driver.md) consolid
 2. **Measure before/after:**
    - Net LOC deleted across `rs/moq-relay/src/{relay.rs,uring.rs,handoff.rs,shutdown.rs}`, `rs/moq-tokio/src/worker/`, and `rs/moq-uring/src/transport/local.rs` (explicitly excluding the retained shared-runtime `Send` path for stream/WebSocket/`cluster.listen` sessions).
    - `just bench-runtime` (`video`, `fanout`, and heavy variants) and `just bench-profile instructions` (`chat`, `fanout`, `video`) comparing `workers = 1` vs current `workers = "shared"`, and `workers = auto` (`io_uring` and local-socket) vs current `moq-uring` / `tokio-workers`, reporting instructions/frame and RSS.
-   - Verify whether unifying the public QUIC listener onto one `!Send` worker shell simplifies [unboxed-egress.md](/quest/0.24/relay-fast-path/unboxed-egress.md) for QUIC egress while keeping `Boxable` fallback on the retained `Send` stream/WebSocket path.
+   - Verify whether unifying the public QUIC listener onto one `!Send` worker shell simplifies [unboxed-egress.md](/quest/0.23.x/relay-fast-path/unboxed-egress.md) for QUIC egress while keeping `Boxable` fallback on the retained `Send` stream/WebSocket path.
 3. **If the prerequisite spike is dropped:**
    - If [quic-sansio-driver.md](/quest/0.23.x/quic-sansio-driver.md) ends in a drop verdict (or lands without a unified sans-IO `kuic` endpoint and WebTransport core), do **not** implement a `SocketLoop` over a nonexistent core or rebuild the rejected driver design. Retire or replan this spike in that verdict PR.
 4. **Keep/drop verdict and direct land:**
@@ -50,8 +50,8 @@ Public API: none (spike). Wire: none.
 
 ## Related
 
-- [Relay data-plane 10x to 100x fast path](/quest/0.24/relay-fast-path/README.md) - benefits from one uniform `!Send` worker pipeline
-- [Pre-encoded wire group buffers and concrete unboxed relay egress](/quest/0.24/relay-fast-path/unboxed-egress.md) - simplifies when concrete egress targets one worker model
+- [Relay data-plane 10x to 100x fast path](/quest/0.23.x/relay-fast-path/README.md) - benefits from one uniform `!Send` worker pipeline
+- [Pre-encoded wire group buffers and concrete unboxed relay egress](/quest/0.23.x/relay-fast-path/unboxed-egress.md) - simplifies when concrete egress targets one worker model
 
 ## Hosts
 

@@ -48,4 +48,4 @@ Public API: additive (`moq_audio::bus::MAX_RETENTION` and `moq_audio::bus::Confi
 
 ## Related
 
-- [Redesign PipeWire playback exclusion, 0 dBFS playback limiter, and unified audio bus stats in 0.23](/quest/0.23.x/audio-pipewire-limiter-and-bus-stats.md) - `0.23` unified audio bus overrun/dropout stats
+- [Redesign PipeWire playback exclusion, 0 dBFS playback limiter, and unified audio bus stats in 0.23](/quest/0.23.x/audio-limiter-and-bus-stats.md) - `0.23` unified audio bus overrun/dropout stats

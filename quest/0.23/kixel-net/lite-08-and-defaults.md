@@ -34,7 +34,7 @@ Public API: `moq-relay` `[kixel]` default flipped to enabled (`kixel-00-wip` fir
 ## Required
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - lands the redesigned `moq-lite-08-wip` and `kixel-00-wip` Rust engine and permanent `moq-lite-07` bridge
-- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - lands `@moq/net` `moq-lite-08-wip` support before promoting defaults
+- [Cut @moq/net (js/net) over to Rattle wasm32 or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - lands `@moq/net` `moq-lite-08-wip` support before promoting defaults
 - [Wire @moq/net Service::Moq onto @kixel/net over kixel-00-wip](/quest/0.23/kixel-net/js-moq-over-kixel.md) - ensures Rust and JS `@moq/net` / `@kixel/net` interop before promoting defaults
 
 ## Closes

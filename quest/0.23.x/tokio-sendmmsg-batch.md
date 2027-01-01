@@ -10,7 +10,7 @@ Decided 2026-11-26 (maintainer, `/quest-plan` follow-up on [moq-dev/moq#9705](ht
 
 - ✅ Hold `try_send_many` until [the unified sans-IO kuic driver](/quest/0.23.x/quic-sansio-driver.md) lands so `moq-tokio`'s single-loop driver is the in-tree caller under [moq-dev/moq#8957](https://github.com/moq-dev/moq/pull/8957)'s rule ("publish only what something calls"), and design the best long-term batched send API rather than bolting a flush queue onto today's per-connection-task driver (rejected: publishing `try_send_many` in `kuic-sock` with no in-tree caller; adding an opt-in flush-task queue to the per-connection-task `moq-tokio` driver).
 
-Decided 2026-12-28 (maintainer, `/quest-plan` bench gaps to `0.23.x`): ✅ pull [qmux-kuic-core](/quest/0.23.x/qmux-kuic-core.md) and [quic-sansio-driver](/quest/0.23.x/quic-sansio-driver.md) into `0.23.x` and recreate this quest behind them so `#9705` ships in the `0.23` release line without regressing p50 latency via a flush task (rejected: shipping `try_send_many` on a non-`moq-tokio` caller alone while leaving `quic-sansio-driver` in `0.24`; keeping `#9705` in `0.24`).
+Decided 2026-12-28 (maintainer, `/quest-plan` bench gaps to `0.23.x`): ✅ pull qmux-kuic-core and [quic-sansio-driver](/quest/0.23.x/quic-sansio-driver.md) into `0.23.x` and recreate this quest behind them so `#9705` ships in the `0.23` release line without regressing p50 latency via a flush task (rejected: shipping `try_send_many` on a non-`moq-tokio` caller alone while leaving `quic-sansio-driver` in `0.24`; keeping `#9705` in `0.24`).
 
 ### Evidence and prior art from [#9705](https://github.com/moq-dev/moq/issues/9705)
 
@@ -19,7 +19,7 @@ Decided 2026-12-28 (maintainer, `/quest-plan` bench gaps to `0.23.x`): ✅ pull 
 
 ### Guidance
 
-- Design the long-term batched send API on `kuic_sock::udp::UdpSocketState` (e.g. `try_send_many(&self, socket: UdpSockRef<'_>, transmits: &[Transmit<'_>]) -> io::Result<usize>` on Linux/Android, or the cleanest shape that fits `quic-sansio-driver`'s drain loop and [uring-zero-copy-tx](/quest/0.24/relay-fast-path/uring-zero-copy-tx.md)'s later caller-owned TX buffers):
+- Design the long-term batched send API on `kuic_sock::udp::UdpSocketState` (e.g. `try_send_many(&self, socket: UdpSockRef<'_>, transmits: &[Transmit<'_>]) -> io::Result<usize>` on Linux/Android, or the cleanest shape that fits `quic-sansio-driver`'s drain loop and [uring-zero-copy-tx](/quest/0.23.x/relay-fast-path/uring-zero-copy-tx.md)'s later caller-owned TX buffers):
   - One `sendmmsg` of up to `BATCH_SIZE` (e.g. 32) transmits, running each through `prepare_msg` so every transmit keeps its own destination, GSO `segment_size`, ECN, and `src_ip`.
   - Zero per-call heap allocations.
   - Return the count sent; since `sendmmsg` returns an error only when 0 transmits were sent, errors map cleanly to `transmits[0]`, and `EIO`/`EINVAL` falls back through `send` so the GSO halt and `sendmsg_einval` fallback stay intact.

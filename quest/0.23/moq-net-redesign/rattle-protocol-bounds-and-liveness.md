@@ -25,7 +25,7 @@ Fix the verified liveness, peer-bound, wakeup, and memory-leak bugs across `ratt
    - **`#15134` warm-relay gap (`track.rt:1417-1421`, `moq_wire_lite/src/serve.rt:876-883`):** Pass the active `bridge.line(...)` to `Part::salvage` on warm relays (not only when `self.local.is_some()`), and preserve `Incomplete(Cause::Closed)` groups in `id_of`.
    - **`Viewer` `peek_frame` (`#15137` cutover readiness):** Expose a non-consuming `peek_frame` metadata hook on `moq_host`'s local `Viewer` (returning next frame size & timestamp without inflating or advancing, with single-frame read pacing) so [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) preserves `rs/moq-net`'s `group::Consumer::poll_peek_frame` for `rs/moq-archive`'s shared memory budget.
 
-Non-goals: rewriting `moq_lite08::Serve` onto `TrackReader` (tracked in [moq-lite08-serve-via-track-reader.md](/quest/0.23.x/moq-lite08-serve-via-track-reader.md)); full crate-level MIR proof suites (tracked in [rattle-moq-lite08-proofs.md](/quest/0.23.x/rattle-moq-lite08-proofs.md) and [route-node-proofs.md](/quest/0.24/route-node-proofs.md)).
+Non-goals: rewriting `moq_lite08::Serve` onto `TrackReader` (tracked in [moq-lite08-serve-via-track-reader.md](/quest/0.23.x/moq-lite08-serve-via-track-reader.md)); full crate-level MIR proof suites (tracked in [rattle-moq-lite08-proofs.md](/quest/0.23.x/rattle-moq-lite08-proofs.md) and [route-node-proofs.md](/quest/0.23.x/route-node-proofs.md)).
 
 ## Plan
 
@@ -64,7 +64,7 @@ Public API: none. Wire: none.
 
 - [Deduplicate moq_lite08::Serve onto track_reader::TrackReader](/quest/0.23.x/moq-lite08-serve-via-track-reader.md) - post-0.23 consolidation eliminating `Serve` vs `TrackReader` duplication
 - [Prove moq_lite08 span accounting, stream credit, liveness, and host bounds in Rattle MIR](/quest/0.23.x/rattle-moq-lite08-proofs.md) - follows up with crate-level MIR specs
-- [Prove route_node advertise == forward and waiter-wakeup completeness in Rattle MIR](/quest/0.24/route-node-proofs.md) - proves wakeup completeness across `penalize`/`forgive`
+- [Prove route_node advertise == forward and waiter-wakeup completeness in Rattle MIR](/quest/0.23.x/route-node-proofs.md) - proves wakeup completeness across `penalize`/`forgive`
 
 ## Hosts
 

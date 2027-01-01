@@ -25,4 +25,4 @@ Decided 2026-12-25 (maintainer):
 
 - [Add N:1 anycast MoQ PUBLISH to moq-lite-08-wip and unified Rust/JS session APIs](/quest/0.23/moq-publish.md) - `0.23` N:1 anycast MoQ push completion after [browser push](/quest/0.23/kixel-net/js-kixel-push.md) (`moq-lite-08-wip` and unified Rust/JS session API; IETF `SUBSCRIBE_TRACKS` bridge split into [moq-publish-ietf.md](/quest/0.23/moq-publish-ietf.md))
 - Routing concept page (`doc/concept/routing.md`) - the shipped route layer that moves under `rs/kixel-net`, and the standing route-layer decisions it keeps
-- [Cache-aware routing](/quest/0.23.x/cache-routing/README.md) - multicast-only warm pulls layered on top of Kixel's cold route costs
+- [Cache-aware routing](/quest/0.24/cache-routing/README.md) - multicast-only warm pulls layered on top of Kixel's cold route costs

@@ -21,4 +21,4 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-9Q877GBV.
 
 ## Related
 
-- [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.24/relay-fast-path/kuic-slab-streams.md) - would replace this scheduler
+- [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.23.x/relay-fast-path/kuic-slab-streams.md) - would replace this scheduler

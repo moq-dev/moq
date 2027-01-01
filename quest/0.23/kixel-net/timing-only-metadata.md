@@ -31,7 +31,7 @@ Public API: breaking in `moq-net`, `@moq/net`, and `moq-ffi` + active wrappers (
 ## Required
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - lands `Mode::Timing` and `rattle/health_monitor` in `rs/moq-net`
-- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - lands redesigned `@moq/net` metadata surface before dropping frame sizes across Rust and JS together
+- [Cut @moq/net (js/net) over to Rattle wasm32 or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - lands redesigned `@moq/net` metadata surface before dropping frame sizes across Rust and JS together
 
 ## Closes
 

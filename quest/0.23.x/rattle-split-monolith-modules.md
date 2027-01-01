@@ -33,7 +33,7 @@ Production crates (highest priority):
 - `rattle/fetch_coalesce/src/inflight.rt` (**1,060 LOC**): separate window/backpressure/eviction accounting from fan-out/reconnect delivery.
 - `rattle/moq_wire_ietf/src/pull.rt` (**1,087 LOC**): separate fetch/subgroup state from stream framing.
 
-Out of scope here: `rattle/kixel_node/src/{node,outbox}.rt` (1,329 / 1,001 LOC) are left for [route-node-proofs.md](/quest/0.24/route-node-proofs.md) to split along its proof seams so `kixel_node` paths and `ported.txt` stay aligned with the planned `Outbox` refinement contracts.
+Out of scope here: `rattle/kixel_node/src/{node,outbox}.rt` (1,329 / 1,001 LOC) are left for [route-node-proofs.md](/quest/0.23.x/route-node-proofs.md) to split along its proof seams so `kixel_node` paths and `ported.txt` stay aligned with the planned `Outbox` refinement contracts.
 
 Test-harness crates (split where clearly overgrown while keeping scripts readable):
 - `rattle/lite07_cases/src/world.rt` (**2,983 LOC**), `rattle/ietf_cases/src/node.rt` (**1,721 LOC**), `rattle/bridge_cases/src/world.rt` (**1,503 LOC**), `rattle/route_cases/src/world.rt` (**1,470 LOC**), `rattle/route_cases/src/exclusions.rt` (**1,107 LOC**).
@@ -50,7 +50,7 @@ Public API: none. Wire: none.
 
 - [Redesign moq-net and moq-lite-08 in native Rattle for 0.23](/quest/0.23/moq-net-redesign/README.md) - produced the Wave 1–3 Rattle crates this refactors
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - lands first in `0.23`
-- [Prove RouteNode advertise == forward and waiter wakeups](/quest/0.24/route-node-proofs.md) - owns `rattle/kixel_node/src/{node,outbox}.rt` proof seams
+- [Prove RouteNode advertise == forward and waiter wakeups](/quest/0.23.x/route-node-proofs.md) - owns `rattle/kixel_node/src/{node,outbox}.rt` proof seams
 
 ## Hosts
 

@@ -4,7 +4,7 @@
 
 Expose a consistent 60-second windowed `min_rtt` across Rust (`kuic`, `qmux`, `moq-tokio`, `moq-uring`, `kixel-net`, `moq-net`) and JS (`@moq/net`, `@kixel/net`), and carry an optional `Min RTT (opt(i))` field (`0` = unknown, `ms + 1` = known) in `kixel-00-wip` and `moq-lite-08-wip` link-scoped `PROBE` (`0x4`) so every endpoint observes both smoothed `rtt` and windowed baseline `min_rtt` on its local hop (using the same 60 s windowed minimum over `probe.rtt` on frozen `moq-lite-04..07` links).
 
-Non-goals: propagating `min_rtt` or `hops` across `ROUTE`/`CLAIM`/`ANNOUNCE` (owned by [route-min-rtt-and-hops.md](/quest/0.23/path-rtt/route-min-rtt-and-hops.md)), changing RFC 9002's lifetime `self.rtt.min` used for QUIC ACK-delay recovery in `kuic`, changing frozen `moq-lite-01..07` `PROBE` wire framing, or surfacing metrics in `@moq/watch` / `<moq-watch-ui>` / `<moq-publish-ui>` (owned by [expose-path-rtt-and-hops.md](/quest/0.23/path-rtt/expose-path-rtt-and-hops.md) and [ui-path-rtt-stats.md](/quest/0.23/path-rtt/ui-path-rtt-stats.md)).
+Non-goals: propagating `min_rtt` or `hops` across `ROUTE`/`CLAIM`/`ANNOUNCE` (owned by [route-min-rtt-and-hops.md](/quest/0.23/path-rtt/route-min-rtt-and-hops.md)), changing RFC 9002's lifetime `self.rtt.min` used for QUIC ACK-delay recovery in `kuic`, changing frozen `moq-lite-01..07` `PROBE` wire framing, or surfacing metrics in `@moq/watch` / `<moq-watch-ui>` / `<moq-publish-ui>` (owned by [expose-path-rtt-and-hops.md](/quest/0.23/path-rtt/expose-path-rtt-and-hops.md) and [ui-path-rtt-stats.md](/quest/0.23.x/ui-path-rtt-stats.md)).
 
 ## Plan
 

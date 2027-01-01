@@ -15,7 +15,7 @@ Once `demo/tos.hang` is live on `cdn.moq.dev`, update the public demo references
   - `doc/lib/js/index.md:40` (`<moq-watch url="https://cdn.moq.dev/demo" name="bbb.hang" muted>` -> `tos.hang`).
   - `doc/bin/gstreamer.md:19` (`moqsrc name=s url=https://cdn.moq.dev/demo broadcast=bbb.hang \` -> `tos.hang`).
   - `rs/moq-gst/README.md:49` (`moqsrc name=s url=https://cdn.moq.dev/demo broadcast=bbb.hang \` -> `tos.hang`); keep the separate static `https://vid.moq.dev/bbb.mp4` local-publish example at `rs/moq-gst/README.md:54-60` untouched.
-  - `quest/0.24/web-latency-lab-and-compose.md:25` (if still present and pointing at `bbb.hang` from `https://cdn.moq.dev/demo`).
+  - `quest/0.23.x/web-latency-lab-and-compose.md:25` (if still present and pointing at `bbb.hang` from `https://cdn.moq.dev/demo`).
 - **Keep untouched**:
   - Local-dev recipes (`demo/justfile:59`, `sh/demo/run.sh:21-23`, `doc/setup/index.md:47`, `doc/setup/dev.md:22`, `doc/bin/demo.md:13`, `doc/bin/inspect.md:32-34`, `doc/bin/relay/http.md:22`, `quest/0.23.x/try-watch-archive-rewind.md:18-28`).
   - Unit tests and catalog-format examples (`js/hang/src/catalog/format.ts:4`, `rs/moq-mux/src/catalog/format.rs:4,61-62`, `rs/moq-ffi/src/test/mod.rs:374,380`).

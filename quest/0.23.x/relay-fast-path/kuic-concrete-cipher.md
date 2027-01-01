@@ -4,7 +4,7 @@
 
 Replace double-boxed `Box<Box<dyn rustls::quic::PacketKey>>` and `HeaderKey` in `rs/kuic/src/crypto/rustls.rs` with a concrete cipher enum (`Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`) invoking `rind` in-place with zero vtable indirection per packet, cutting QUIC crypto CPU overhead while preserving RFC 9001, RFC 10069 per-path packet protection, and negotiated provider / key-update semantics.
 
-Non-goals: slab-pooling QUIC streams ([kuic-slab-streams.md](/quest/0.24/relay-fast-path/kuic-slab-streams.md)), `moq-uring` RX/TX driver rewrites ([uring-zero-copy-tx.md](/quest/0.24/relay-fast-path/uring-zero-copy-tx.md)), or changing QUIC wire behavior or public `moq-tokio` API.
+Non-goals: slab-pooling QUIC streams ([kuic-slab-streams.md](/quest/0.23.x/relay-fast-path/kuic-slab-streams.md)), `moq-uring` RX/TX driver rewrites ([uring-zero-copy-tx.md](/quest/0.23.x/relay-fast-path/uring-zero-copy-tx.md)), or changing QUIC wire behavior or public `moq-tokio` API.
 
 ## Plan
 
@@ -19,7 +19,7 @@ Public API: none (`kuic` is in-tree). Wire: none.
 
 ## Related
 
-- [Relay data-plane 10x to 100x fast path](/quest/0.24/relay-fast-path/README.md) - parent performance epic
-- [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.24/relay-fast-path/kuic-slab-streams.md) - parallel `kuic` stream/scheduler optimization
-- [Zero-copy RX and worker-fused TX in moq-uring](/quest/0.24/relay-fast-path/uring-zero-copy-tx.md) - parallel `io_uring` driver optimization
+- [Relay data-plane 10x to 100x fast path](/quest/0.23.x/relay-fast-path/README.md) - parent performance epic
+- [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.23.x/relay-fast-path/kuic-slab-streams.md) - parallel `kuic` stream/scheduler optimization
+- [Zero-copy RX and worker-fused TX in moq-uring](/quest/0.23.x/relay-fast-path/uring-zero-copy-tx.md) - parallel `io_uring` driver optimization
 - [Eliminate kuic packet-path allocations in PartialDecode::finish and Slots::insert](/quest/0.23.x/kuic-packet-path-allocs.md) - earlier isolated `kuic` packet-path allocation cleanup
