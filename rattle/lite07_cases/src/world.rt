@@ -2782,10 +2782,10 @@ pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_
                 break 'run;
             }
             poll_serving(&mut serving, &bridge, which, &closes, &mut coalescer, &mut handler, &mut desk, &mut sink);
-            bridge.end(source, 0, finish, &mut desk);
+            bridge.end(source, 0, finish, None, &mut desk);
             poll_serving(&mut serving, &bridge, which, &closes, &mut coalescer, &mut handler, &mut desk, &mut sink);
         } else {
-            bridge.end(source, 0, finish, &mut desk);
+            bridge.end(source, 0, finish, None, &mut desk);
             let mut add = Vec::new();
             if is_local {
                 // Advance the live edge to group 1 so `Anchor::Position { group: 0 }` reads group 0 from cache (`From::Held`).
@@ -2973,6 +2973,117 @@ pub fn feed_bounded_below_live_key_check() -> bool {
         let mut actions = bridge.close(&mut routes, None, &mut desk);
         actions.clear();
     }
+    shard.close(&mut slab);
+    settle(&mut woken);
+    woken.destroy_empty();
+    routes.release_track(track);
+    routes.release(broadcast);
+    routes.disconnect(peer);
+    routes.revoke_scope(scope);
+    ok && slab.in_use() == 0 && routes.usage().tickets == 0 && routes.usage().permits == 0
+}
+
+/// Checks that `moq_wire_lite::feed::Feed` keeps its requested `Start::Position` floor so a finished peer sending
+/// `Response::Start { start: None, edge: Edge::Largest { group: last, .. } }` + `Response::End { group: end }`
+/// completes cleanly when `floor >= end`, and does not falsely finish when `floor < end` with missing groups.
+pub fn feed_position_end_check() -> bool {
+    let now = Instant::from_nanos(1_000_000_000_000);
+    let Some(me) = NodeId::new(1) else { return false };
+    let mut routes = RouteNode::new(NodeName::new(me), true, now);
+    let Some(scope) = routes.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return false };
+    let Ok(path) = Path::new("cam") else {
+        routes.revoke_scope(scope);
+        return false;
+    };
+    let identity = minted(1);
+    let claim = Claim {
+        item: Attr { epoch: 0, above: 0 },
+        cost: 1,
+        priority: 0,
+        draining: false,
+        unavailable: false,
+        chain: Vec::new(),
+        marked: false,
+    };
+    let port = Port { cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Endpoint };
+    let Ok(peer) = routes.connect(port, Grants { publish: scope, subscribe: scope }) else {
+        routes.revoke_scope(scope);
+        return false;
+    };
+    let mut changes = Vec::new();
+    changes.push(((path.clone(), identity.clone()), Change::Live(claim)));
+    let mut msgs = Vec::new();
+    msgs.push(Msg::Edited);
+    msgs.push(Msg::Synced(Path::empty()));
+    msgs.push(Msg::Announce { changes });
+    let _ = routes.recv(peer, msgs);
+    let Some(broadcast) = routes.open(path, identity) else {
+        routes.disconnect(peer);
+        routes.revoke_scope(scope);
+        return false;
+    };
+    let Some(track) = routes.open_track(&broadcast, "video") else {
+        routes.release(broadcast);
+        routes.disconnect(peer);
+        routes.revoke_scope(scope);
+        return false;
+    };
+
+    let mut slab = StreamSlab::new(64, 4096);
+    let mut shard = Shard::new(1 << 16);
+    shard.open(0, None);
+    let mut woken = Vec::new();
+    let mut ok = true;
+
+    // Case 1: floor == end (101) after last group 100 -> completes cleanly.
+    // Case 2: floor > end (105) after last group 100 -> completes cleanly.
+    // Case 3 (negative control): floor < end (50) with no groups/drops -> must NOT finish.
+    'cases: for (floor, expect_over) in [(101u64, true), (105u64, true), (50u64, false)] {
+        let mut bridge = TrackBridge::new(broadcast.id(), track.id());
+        let mut case_ok = false;
+        'run: {
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+            let ask = Ask { priority: 0, max_delay: None };
+            let Attached::To(_) = bridge.attach(None, ask, Some((floor, 0)), &mut routes, None, &mut desk) else { break 'run };
+            let Some(Action::Subscribe { source, start, .. }) = bridge.action() else { break 'run };
+            let mut feed = Feed::new(source, start, false);
+            feed.described(
+                Described { info: Info { compression: Compression::None, ext: None }, timescale: 0, max_age: None },
+                &mut bridge,
+                &mut routes,
+                None,
+                &mut desk,
+            );
+            let start_resp = Response::Start {
+                id: 0,
+                start: None,
+                edge: Edge::Largest { group: 100, frame: 11, has_ended: true },
+            };
+            if feed.said(start_resp, &mut bridge, &mut routes, None, &mut desk) != Heard::Fine {
+                feed.close(desk.slab);
+                break 'run;
+            }
+            if feed.said(Response::End { group: 101 }, &mut bridge, &mut routes, None, &mut desk) != Heard::Fine {
+                feed.close(desk.slab);
+                break 'run;
+            }
+            let track_ended = bridge.line(Which::Primary).and_then(|line| line.track()).and_then(|track| track.ended());
+            let ended_ok = if expect_over {
+                track_ended.is_some_and(|it| it.last_key == Some(100))
+            } else {
+                track_ended.is_none()
+            };
+            case_ok = feed.is_over() == expect_over && ended_ok;
+            feed.close(desk.slab);
+        }
+        {
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+            let mut actions = bridge.close(&mut routes, None, &mut desk);
+            actions.clear();
+        }
+        ok = ok && case_ok;
+    }
+
     shard.close(&mut slab);
     settle(&mut woken);
     woken.destroy_empty();

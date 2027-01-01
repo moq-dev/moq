@@ -582,7 +582,7 @@ impl Hub {
     pub fn skip(&mut self, source: u64, id: Id) {
         let (entry, source) = split(source);
         let Some((it, _, mut desk)) = self.with(entry) else { return };
-        it.bridge.skip(source, id, &mut desk);
+        it.bridge.skip(source, id, None, &mut desk);
     }
 
     /// No more datagrams come.
@@ -807,13 +807,13 @@ impl Engine for Hub {
     fn end(&mut self, source: u64, key: u64, finish: Finish) {
         let (entry, source) = split(source);
         let Some((it, _, mut desk)) = self.with(entry) else { return };
-        it.bridge.end(source, key, finish, &mut desk);
+        it.bridge.end(source, key, finish, None, &mut desk);
     }
 
     fn drop_groups(&mut self, source: u64, dropped: Dropped) {
         let (entry, source) = split(source);
         let Some((it, _, mut desk)) = self.with(entry) else { return };
-        it.bridge.drop_groups(source, dropped, &mut desk);
+        it.bridge.drop_groups(source, dropped, None, &mut desk);
     }
 
     fn finish(&mut self, source: u64, end: TrackEnd) {

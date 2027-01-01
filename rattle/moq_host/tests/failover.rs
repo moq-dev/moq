@@ -502,9 +502,7 @@ fn a_cold_relay_has_whole_groups() {
 			it.finish(100);
 			it.net.nodes[0].finish(it.number, Some(100));
 			for reader in [&mut first, &mut second] {
-				// #15132: after the first way stalled, node 3 has every group but isn't told the track's end.
-				let is_told = !(way == Way::Stalled && reader.at == 3);
-				reader.finish(&mut it.net, is_told);
+				reader.finish(&mut it.net, true);
 				assert_eq!(
 					reader.whole(),
 					[(100, 11)],
@@ -912,4 +910,72 @@ fn a_track_that_ended_before_it_is_known_is_not_watched() {
 	}
 	assert_eq!(net.carried, before);
 	close(net);
+}
+
+/// An in-flight historical fetch on a stalled peer fails over once that peer is penalized, and a delayed backfill
+/// running on the healthy fallback peer is not yanked back onto the still-stalled peer when its penalty expires after track end.
+#[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
+fn a_backfill_fetch_survives_stall_and_penalty_expiry() {
+	let mut it = diamond((7, 7));
+	it.group(0, 2);
+	it.frames(100, 0, 2);
+	it.net.run();
+	// Hold historical group 0 across candidate subscription IDs on both relays so the Oldest reader has an in-flight
+	// backfill fetch on node 1 first and then on node 2 after failover.
+	it.net.holds = (0..8)
+		.flat_map(|sub| [(it.first, vec![0, 3, sub, 0, 0]), (it.second, vec![0, 3, sub, 0, 0])])
+		.collect();
+	let mut reader = Reader::new(3, it.net.nodes[3].subscribe_from("room", "video", Since::Oldest, End::None));
+	it.net.run();
+	reader.read(&mut it.net);
+	it.net.run();
+	assert!(
+		it.net.held.iter().any(|(conn, _)| *conn == it.first),
+		"node 1 backfill stream must be held before stall: {:?}",
+		it.net.held
+	);
+	assert_eq!(reader.last, Some(Got::Pending));
+	// Stall node 1 and advance until the monitor penalizes node 1 and fails over both live and backfill to node 2.
+	it.end(Way::Stalled);
+	let mut next = 2;
+	while next < 5 {
+		it.frames(100, next, next + 1);
+		next += 1;
+		it.net.wait(SECOND);
+		it.net.run();
+		if it.net.held.iter().any(|(conn, _)| *conn == it.second) {
+			break;
+		}
+	}
+	for _ in 0..6 {
+		if it.net.held.iter().any(|(conn, _)| *conn == it.second) {
+			break;
+		}
+		it.net.wait(SECOND);
+		it.net.run();
+	}
+	assert!(
+		it.net.held.iter().any(|(conn, _)| *conn == it.second),
+		"node 2 fallback backfill stream must be held before track end: {:?}",
+		it.net.held
+	);
+	// Finish any remaining live frames and end the track while node 2's backfill of group 0 is still held in-flight.
+	it.frames(100, next, next + 1);
+	next += 1;
+	it.finish(100);
+	it.net.nodes[0].finish(it.number, Some(100));
+	it.net.run();
+	reader.read(&mut it.net);
+	assert_eq!(reader.last, Some(Got::Pending), "reader must still wait on held node 2 backfill");
+	// Let node 1's stall penalty expire while node 1 is still stalled: the healthy fetch on node 2 must stay put.
+	for _ in 0..65 {
+		it.net.wait(SECOND);
+	}
+	// Release the held backfill stream on node 2; the reader must finish with both groups.
+	it.net.holds.clear();
+	it.net.held.clear();
+	reader.finish(&mut it.net, true);
+	assert_eq!(reader.whole(), [(0, 2), (100, next)]);
+	close(it.net);
 }

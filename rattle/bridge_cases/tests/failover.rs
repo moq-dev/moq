@@ -727,3 +727,99 @@ fn handover_after_peer_closed_still_completes() {
 		net.close();
 	}
 }
+
+/// Once `Line::is_over()` becomes true via `end`, `skip`, or `drop_groups`, `TrackBridge` unfollows the health monitor
+/// so elapsed time after track end never triggers false stall probes or penalizes the finished source's route.
+/// Conversely, while `ending` is set but `!is_over()`, the active source must remain monitored and reroute on stall.
+#[test]
+fn monitor_unfollows_on_track_end_via_end_skip_drop_and_keeps_watching_before_over() {
+	#[derive(Clone, Copy, Debug)]
+	enum FinishBy {
+		EndGroup,
+		Skip,
+		Drop,
+		StallBeforeOver,
+	}
+	for how in [FinishBy::EndGroup, FinishBy::Skip, FinishBy::Drop, FinishBy::StallBeforeOver] {
+		let mut net = Net::new(&[BIG]);
+		net.take(0, Op::Unpublish);
+		let peers = [1, 5].map(|cost| {
+			let Reply::Peer(peer) = net.take(0, Op::Connect) else { unreachable!() };
+			net.take(0, Op::Announce { peer, node: 40 + peer, cost });
+			peer
+		});
+		let viewer = 7;
+		net.take(0, Op::Read { reader: viewer, want: want(Join::Latest) });
+		assert_eq!(calls(&mut net), [(0, Some(peers[0]), None)], "{how:?}");
+		opened(&mut net, 0, Some(0));
+		net.take(0, Op::Open { source: 0, key: 0, prev: Prev::First, first: 0 });
+		net.take(0, Op::Frame { source: 0, key: 0, index: 0, len: 40 });
+		let _ = drain(&mut net, viewer);
+		assert_eq!(net.route(0), To::Peer(peers[0]), "{how:?}");
+
+		// Bring up a second source (`peers[1]`, source 2) via a temporary better-cost route so we can have
+		// `ending.is_some()` from source 2 while source 0 (`peers[0]`) is still active and owes group 0 (`!is_over()`).
+		net.take(0, Op::Announce { peer: peers[1], node: 40 + peers[1], cost: 0 });
+		assert_eq!(calls(&mut net), [(2, Some(peers[1]), Some((0, 1)))], "{how:?}");
+		// Source 2 opens past group 0 and finishes: `ending.is_some()` is now set while `!is_over()`.
+		match how {
+			FinishBy::EndGroup | FinishBy::StallBeforeOver => {
+				opened(&mut net, 2, Some(1));
+				net.take(0, Op::Finish { source: 2, last_key: Some(0) });
+			}
+			FinishBy::Skip | FinishBy::Drop => {
+				opened(&mut net, 2, Some(2));
+				net.take(0, Op::Finish { source: 2, last_key: Some(1) });
+			}
+		}
+		// Restore peer 0 as preferred cost; `source 2` is left, `ending` stays set, and `peers[0]` remains active.
+		net.take(0, Op::Announce { peer: peers[1], node: 40 + peers[1], cost: 5 });
+		assert_eq!(net.route(0), To::Peer(peers[0]), "{how:?}");
+		let _ = calls(&mut net);
+
+		match how {
+			FinishBy::EndGroup => {
+				net.take(0, Op::EndGroup { source: 0, key: 0, finish: net::COMPLETE });
+			}
+			FinishBy::Skip => {
+				net.take(0, Op::EndGroup { source: 0, key: 0, finish: net::COMPLETE });
+				net.take(0, Op::Skip { source: 0, key: 1, prev: Prev::Group(0) });
+			}
+			FinishBy::Drop => {
+				net.take(0, Op::EndGroup { source: 0, key: 0, finish: net::COMPLETE });
+				net.take(0, Op::Drop { source: 0, start: 1, end: 2 });
+			}
+			FinishBy::StallBeforeOver => {}
+		}
+		let _ = drain(&mut net, viewer);
+
+		// Advance past the monitor's stall timeout.
+		(0..12).for_each(|_| {
+			net.take(0, Op::Advance(1000));
+		});
+
+		match how {
+			FinishBy::EndGroup | FinishBy::Skip | FinishBy::Drop => {
+				assert_eq!(
+					net.route(0),
+					To::Peer(peers[0]),
+					"monitor must not penalize finished source after track ended via {how:?}"
+				);
+				assert_eq!(calls(&mut net), [], "no reroute expected after track ended via {how:?}");
+			}
+			FinishBy::StallBeforeOver => {
+				assert_eq!(
+					net.route(0),
+					To::Peer(peers[1]),
+					"monitor must still detect stall and penalize peer 0 while !is_over()"
+				);
+				assert_eq!(
+					calls(&mut net),
+					[(4, Some(peers[1]), Some((0, 1)))],
+					"bridge must reroute to peer 1 while !is_over()"
+				);
+			}
+		}
+		net.close();
+	}
+}

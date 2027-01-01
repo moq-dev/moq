@@ -71,7 +71,6 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 ## Required
 
 - [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) - liveness, peer-bound, wakeup, and slab-leak fixes before cutover
-- [Fix stalled-source failover track-end delivery and post-end monitoring](/quest/0.23/moq-net-redesign/moq-host-stalled-failover-end.md) - delivers finished-track failover end cleanly and unfollows `health_monitor` after track end before cutover
 
 ## Closes
 
