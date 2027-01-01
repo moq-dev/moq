@@ -1179,57 +1179,72 @@ export class Encoder {
 				let pending: { queue: Command[]; done: Promise<void> } | undefined;
 				const encoder = new AudioEncoder({
 					output: (frame) => {
-						if (frame.type !== "key") {
-							throw new Error("only key frames are supported");
-						}
-						// A flush can emit the lookahead and padding after the last owed chunk.
-						if ((pending || flushing || aborted.aborted) && !owed.length) return;
-						const input = owed.shift();
-						if (!input || !("timestamp" in input || "primer" in input)) {
-							abort(new Error("the audio encoder emitted a chunk for no input"));
-							return;
-						}
-						const timestamp = "primer" in input ? input.primer : input.timestamp;
-						if (timestamp === undefined) return settle();
-						if ("history" in input && !input.history) {
-							outstanding--;
-							if (stale) stale--;
-						}
-
-						this.#out.stats.update((stats) => ({
-							...stats,
-							frames: stats.frames + 1,
-							bytes: stats.bytes + frame.byteLength,
-						}));
-
-						// Everything submitted before a closing track's end was for that track.
-						const live = closing[0]?.live ?? sink.live.peek();
-						const floor = live?.closing ? live.closing.floor : sink.floor;
-						if (live && (floor === undefined || timestamp.ge(floor))) {
-							// Every audio frame decodes on its own, so any of them can open a group: the
-							// first after a cut, or one a gap put past the join. The frame that brings the
-							// group to the join closes it, so the relay sees it finish without waiting for
-							// the next. Frames forward as they are written rather than waiting for the group
-							// to fill. A dropped group leaves a gap for the codec's PLC.
-							const open = live.start;
-							const start =
-								open !== undefined && timestamp.saturatingSub(open).lt(this.#join) ? open : timestamp;
-							const keyframe = start !== open;
-							live.producer.encode(frame, timestamp, keyframe);
-							const prepared = this.#slot.peek()?.prepared.peek();
-							if (prepared?.track === live.track) prepared.ready.set(true);
-							const end = timestamp.add(duration);
-							// Where the next frame is stamped, which `end` can overshoot by a fraction.
-							live.end = input.end;
-							if (end.saturatingSub(start).ge(this.#join)) {
-								// A turn's padding runs past its end, where the next turn may already start.
-								live.producer.cut(input.end);
-								live.start = undefined;
-							} else {
-								live.start = start;
+						try {
+							if (frame.type !== "key") {
+								throw new Error("only key frames are supported");
 							}
+							// A flush can emit the lookahead and padding after the last owed chunk.
+							if ((pending || flushing || aborted.aborted) && !owed.length) return;
+							const input = owed.shift();
+							if (!input || !("timestamp" in input || "primer" in input)) {
+								abort(new Error("the audio encoder emitted a chunk for no input"));
+								return;
+							}
+							const timestamp = "primer" in input ? input.primer : input.timestamp;
+							if (timestamp === undefined) return settle();
+							if ("history" in input && !input.history) {
+								outstanding--;
+								if (stale) stale--;
+							}
+
+							this.#out.stats.update((stats) => ({
+								...stats,
+								frames: stats.frames + 1,
+								bytes: stats.bytes + frame.byteLength,
+							}));
+
+							// Everything submitted before a closing track's end was for that track.
+							const live = closing[0]?.live ?? sink.live.peek();
+							const floor = live?.closing ? live.closing.floor : sink.floor;
+							if (
+								live &&
+								live.track.closed.peek() === undefined &&
+								(floor === undefined || timestamp.ge(floor))
+							) {
+								// Every audio frame decodes on its own, so any of them can open a group: the
+								// first after a cut, or one a gap put past the join. The frame that brings the
+								// group to the join closes it, so the relay sees it finish without waiting for
+								// the next. Frames forward as they are written rather than waiting for the group
+								// to fill. A dropped group leaves a gap for the codec's PLC.
+								const open = live.start;
+								const start =
+									open !== undefined && timestamp.saturatingSub(open).lt(this.#join)
+										? open
+										: timestamp;
+								const keyframe = start !== open;
+								try {
+									live.producer.encode(frame, timestamp, keyframe);
+									const prepared = this.#slot.peek()?.prepared.peek();
+									if (prepared?.track === live.track) prepared.ready.set(true);
+									const end = timestamp.add(duration);
+									// Where the next frame is stamped, which `end` can overshoot by a fraction.
+									live.end = input.end;
+									if (end.saturatingSub(start).ge(this.#join)) {
+										// A turn's padding runs past its end, where the next turn may already start.
+										live.producer.cut(input.end);
+										live.start = undefined;
+									} else {
+										live.start = start;
+									}
+								} catch (error) {
+									if (!aborted.aborted) abort(error);
+								}
+							}
+							settle();
+						} catch (error) {
+							if (!aborted.aborted) abort(error);
+							settle();
 						}
-						settle();
 					},
 					error: (err) => {
 						if (!aborted.aborted) abort(err);

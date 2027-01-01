@@ -599,9 +599,15 @@ export class Encoder {
 
 					if (quantizer) quantizer.control.output(frame.timestamp, frame.byteLength, key);
 					else if (paying) overrun.fill((frame.byteLength * 8) / paying);
-					producer.encode(frame, Duration.micros(frame.timestamp), key);
-					// Including a keyframe the encoder placed on its own, which opened a group too.
-					if (key) answer();
+					try {
+						producer.encode(frame, Duration.micros(frame.timestamp), key);
+						// Including a keyframe the encoder placed on its own, which opened a group too.
+						if (key) answer();
+					} catch (error) {
+						if (tearingDown || effect.abort.aborted)
+							console.warn("video encoder output failed while stopping:", error);
+						else this.#abort(error, track);
+					}
 				},
 				error: (err: Error) => {
 					// The black keyframe is cosmetic; failing it must not end the track the broadcast owns.
@@ -633,10 +639,14 @@ export class Encoder {
 				const current = effect.get(settings);
 				if (!current) return;
 				const { config, scale, reported } = current;
-				if (retiring || (codec !== undefined && codec !== reported)) {
+				if (codec !== undefined && codec !== reported) {
 					retiring = true;
 					return;
 				}
+				// A transient probe can report the new codec and then settle back before the
+				// broadcast rotates tracks. Do not leave the encoder permanently retired.
+				if (retiring && codec === reported) retiring = false;
+				if (retiring) return;
 
 				const bitrate = this.#live.peek()?.rate;
 				if (!scale && (bitrate === undefined || bitrate === 0)) {
@@ -699,7 +709,8 @@ export class Encoder {
 
 						// Ours now: every path below has to close it.
 						try {
-							if (effect.abort.aborted || retiring) break;
+							if (effect.abort.aborted) break;
+							if (retiring) continue;
 							const live = this.#live.peek();
 							const bitrate = live?.rate ?? budget;
 							const granted = live !== undefined && bitrate < live.config.bitrate;

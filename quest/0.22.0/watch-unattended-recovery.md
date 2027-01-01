@@ -43,14 +43,8 @@ Zero new public API, zero hidden retry timers, and zero error-variant branching 
      - When `#emit` lands usable PCM (`landed !== undefined`) from the active replacement codec while `restarted !== undefined`, stamp `recoveredAt ??= now()`, and once `now().since(recoveredAt).ge(HEALTHY)` (same `Duration.secs(5)` window checked inline via `@moq/clock`, zero timers), clear `restarted = undefined` and `recoveredAt = undefined`.
      - In `#onFinish()` (`decoder.ts:1394-1409`), guard `decoder.flush()` against failure and escalate `restarted` if no replacement succeeded and nothing landed.
 
-3. **Bound `<moq-watch>`'s `InvalidStateError` canvas replacement loop (`js/watch/src/element.ts:493-500`)**:
-   - Today, `#mount(scope)` unconditionally calls `canvas?.replaceWith(canvas.cloneNode())` whenever `this.renderer.out.error?.name === "InvalidStateError"`. Permanent WebGPU device loss already terminates after one swap because `probe()` returns a reason string (`js/browser/src/video/renderer.ts:109-121`, `js/browser/src/video/renderer.test.ts:511`), so `backend="auto"` falls back to Canvas2D and `backend="webgpu"` surfaces `NotSupportedError`. The unbounded DOM replacement loop occurs when `canvas.getContext("2d")` (or `canvas.getContext("webgpu")` under `backend="webgpu"`) returns `null` on every fresh cloned `<canvas>` (`js/browser/src/video/renderer.ts:124-133,143-147`).
-   - Inside `#mount(scope)`, bound consecutive swaps to a small documented cap (`MAX_CANVAS_SWAPS = 3`, grounded as finite transient context-acquisition tolerance per `AGENTS.md`):
-     - Track `swaps = 0` and `lastSwap?: Node`.
-     - Reset `swaps = 0` on any paint after a swap (`scope.run` watching `this.renderer.out.timestamp`: when `effect.get(this.renderer.out.timestamp) !== undefined`, set `swaps = 0`). Because `#runRender` clears `out.frame` whenever there is no surface (`js/browser/src/video/renderer.ts:204-210`), `renderer.out.timestamp` is `undefined` while `getContext()` is failing and becomes defined only once a replacement canvas actually creates a surface and paints a frame.
-     - Also reset `swaps = 0` and `lastSwap = undefined` in `setCanvas()` whenever the observed `<canvas>` is not `lastSwap` (so an external caller manually inserting a fresh `<canvas>` gets a fresh budget, as does remounting `<moq-watch>`).
-     - When `this.renderer.out.error?.name === "InvalidStateError"`: if `swaps >= MAX_CANVAS_SWAPS`, skip `replaceWith` so `renderer.out.error` remains surfaced cleanly without DOM thrash; otherwise increment `swaps`, clone `const next = canvas.cloneNode()`, record `lastSwap = next`, and call `canvas.replaceWith(next)`.
-     - Leave `NotSupportedError` untouched (zero swaps).
+3. **Use the shared bounded canvas replacement helper (`js/watch/src/element.ts`, `js/browser/src/video/renderer.ts`)**:
+   - `<moq-watch>` now uses the same `@internal` `replaceCanvas` helper as `<moq-publish>`, with a finite recovery budget and reset after a successful draw. Keep the element tests aligned with that shared budget and avoid adding a second per-element swap counter.
 
 ### Tests & verification
 

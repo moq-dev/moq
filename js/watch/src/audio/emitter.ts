@@ -5,6 +5,7 @@ import type { Decoder } from "./decoder.ts";
 // How long a volume or pan change ramps for.
 const FADE = Duration.millis(200);
 const MUTE = Duration.millis(5);
+const anchored = new WeakSet<AudioParam>();
 
 /** Signals the emitter reads. */
 export type EmitterInput = {
@@ -77,8 +78,15 @@ export class Emitter {
 			if (!root) return;
 
 			// Seed without subscribing so volume changes fade on the same node.
-			const gain = new GainNode(root.context, { gain: this.#out.enabled.peek() ? this.in.volume.peek() : 0 });
+			const initial = this.#out.enabled.peek() ? this.in.volume.peek() : 0;
+			const gain = new GainNode(root.context, { gain: Number.isFinite(initial) ? initial : 0 });
 			root.connect(gain);
+			effect.cleanup(() => {
+				gain.disconnect();
+				try {
+					root.disconnect(gain);
+				} catch {}
+			});
 
 			effect.run((inner) => {
 				const enabled = inner.get(this.#out.enabled);
@@ -139,11 +147,18 @@ function clampPan(value: number): number {
 // Hold the current value on a mid-ramp change. Cancelling alone would snap back
 // to the start of the ramp. Linear ramps can also start at or cross zero.
 function ramp(effect: Effect, node: AudioNode, param: AudioParam, value: number, duration: Duration) {
-	effect.cleanup(() => {
-		const now = node.context.currentTime;
-		const level = param.value;
-		param.cancelScheduledValues(now);
+	const now = node.context.currentTime;
+	const level = Number.isFinite(param.value) ? param.value : 0;
+	if (!anchored.has(param)) {
 		param.setValueAtTime(level, now);
+		anchored.add(param);
+	}
+	effect.cleanup(() => {
+		const current = node.context.currentTime;
+		const held = Number.isFinite(param.value) ? param.value : 0;
+		param.cancelScheduledValues(current);
+		param.setValueAtTime(held, current);
 	});
-	param.linearRampToValueAtTime(value, node.context.currentTime + duration.asSecs());
+	const target = Number.isFinite(value) ? value : 0;
+	param.linearRampToValueAtTime(target, now + duration.asSecs());
 }

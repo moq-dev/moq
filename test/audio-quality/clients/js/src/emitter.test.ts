@@ -102,7 +102,7 @@ afterEach(() => {
  */
 async function render(seconds: number, changes: [number, (inputs: Inputs) => void][]): Promise<Float32Array> {
 	const context: Context = { currentTime: 0, destination: {} };
-	const root = { context, connect: () => {} };
+	const root = { context, connect: () => {}, disconnect: () => {} };
 	const decoder = { out: { root: new Signal(root) } } as unknown as Decoder;
 	const inputs: Inputs = { volume: new Signal(1), muted: new Signal(false), paused: new Signal(false) };
 	const clock = new Manual();

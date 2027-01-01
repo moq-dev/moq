@@ -25,6 +25,4 @@ Decided 2026-12-31 (maintainer, `/quest-plan` bug-hunt audit): ✅ extract an ex
 Public API: none. Wire: none.
 
 ## Related
-
-- [Fix js/watch caption wedge & video queue cap, Resampler crash, Signal flush, and js/publish encoder bugs](/quest/0.22.0/browser-playout-publish-and-signals-bugs.md) - immediate `0.22.0` error-handling fixes in `encoder.ts`
 - [Replace @moq/libav WebCodecs audio fallback with pure-Rust kodecs WASM](/quest/0.23.x/kodecs-wasm-audio-fallback.md) - clean encoder shell simplifies swapping backends

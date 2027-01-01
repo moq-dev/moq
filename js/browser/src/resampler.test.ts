@@ -145,4 +145,11 @@ describe("Resampler", () => {
 		expect(second?.channels[0].length).toBe(6);
 		expect(second?.timestamp.asMicros()).toBe(0);
 	});
+
+	test("clamps the first lookahead timestamp to zero", () => {
+		const resampler = new Resampler({ from: 44_100, to: 48_000, channels: 1 });
+		resampler.push({ timestamp: micro(0), channels: [new Float32Array(10)] });
+		const frame = resampler.push({ timestamp: micro(0), channels: [new Float32Array(1_000)] });
+		expect(frame?.timestamp.asMicros()).toBe(0);
+	});
 });

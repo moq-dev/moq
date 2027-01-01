@@ -487,6 +487,8 @@ describe("Renderer", () => {
 
 		type Group = { start: bigint; readFrame: () => Promise<ReturnType<typeof object> | undefined>; close(): void };
 		const groups = queue<Group>();
+		const closedGroups = new Set<number>();
+		const enabled = new Signal(true);
 		const sub = {
 			recvGroup: () => groups.next(),
 			closed: new Signal<Error | undefined>(undefined),
@@ -506,13 +508,22 @@ describe("Renderer", () => {
 		const renderer = new Renderer({
 			source,
 			sync,
-			enabled: new Signal(true),
+			enabled,
 			container: new Signal({ appendChild() {} } as unknown as HTMLElement),
 		});
 
 		const open = (start: number) => {
 			const frames = queue<ReturnType<typeof object>>();
-			groups.push({ start: BigInt(start), readFrame: () => frames.next(), close() {} });
+			class Group {
+				readonly start = BigInt(start);
+				readFrame = () => frames.next();
+				close() {
+					closedGroups.add(Number(this.start));
+					frames.push(undefined);
+				}
+			}
+			const group = new Group();
+			groups.push(group);
 			return frames;
 		};
 		const close = () => {
@@ -523,7 +534,7 @@ describe("Renderer", () => {
 			globals.cancelAnimationFrame = saved.caf;
 			restore.close();
 		};
-		return { drawn, open, close };
+		return { drawn, open, close, enabled, closedGroups: () => closedGroups };
 	}
 
 	async function settle() {
@@ -548,6 +559,34 @@ describe("Renderer", () => {
 			group.push(undefined);
 			await settle();
 			expect(drawn.at(-1)).toEqual(["one", "two"]);
+		} finally {
+			close();
+		}
+	});
+
+	test("closes the oldest stalled caption group at the concurrency cap", async () => {
+		const { drawn, open, close, closedGroups } = subscribed("vtt");
+		try {
+			const retained = open(64);
+			for (let i = 63; i >= 0; i--) void open(i);
+			await settle();
+			expect(closedGroups()).toEqual(new Set([1]));
+			retained.push(object(vtt("00:00:00.000", "00:00:00.400", "retained")));
+			await settle();
+			expect(drawn.at(-1)).toEqual(["retained"]);
+		} finally {
+			close();
+		}
+	});
+
+	test("closes an open group when captions are switched off", async () => {
+		const { open, close, enabled, closedGroups } = subscribed("vtt");
+		try {
+			void open(0);
+			await settle();
+			enabled.set(false);
+			await settle();
+			expect(closedGroups().size).toBeGreaterThanOrEqual(1);
 		} finally {
 			close();
 		}

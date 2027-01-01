@@ -152,6 +152,7 @@ describe("Renderer", () => {
 				frame: new Signal<VideoFrame | undefined>(undefined),
 				interlaced: new Signal(false),
 			},
+			still: new Signal(false),
 			source: { out: { catalog: new Signal(undefined) } },
 		} as unknown as Decoder;
 		const visible = new Signal("20%");

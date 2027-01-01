@@ -23,6 +23,47 @@ test("a closed effect never calls new subscribers", async () => {
 	expect(calls).toBe(0);
 });
 
+test("a subscriber added during flush waits for the next change", async () => {
+	const signal = new Signal(0);
+	const seen: string[] = [];
+	const late = signal.subscribe((value) => seen.push(`late:${value}`));
+	late();
+	const first = signal.subscribe((value) => {
+		seen.push(`first:${value}`);
+		if (value === 1) signal.subscribe((next) => seen.push(`new:${next}`));
+	});
+	signal.set(1);
+	await settle();
+	expect(seen).toEqual(["first:1"]);
+	signal.set(2);
+	await settle();
+	expect(seen).toEqual(["first:1", "first:2", "new:2"]);
+	first();
+});
+
+test("a subscriber removed and re-registered during flush waits for the next change", async () => {
+	const signal = new Signal(0);
+	const seen: number[] = [];
+	let dispose!: () => void;
+	const callback = (value: number) => {
+		seen.push(value);
+	};
+	signal.subscribe(() => {
+		if (signal.peek() === 1) {
+			dispose();
+			dispose = signal.subscribe(callback);
+		}
+	});
+	dispose = signal.subscribe(callback);
+	signal.set(1);
+	await settle();
+	expect(seen).toEqual([]);
+	signal.set(2);
+	await settle();
+	expect(seen).toEqual([2]);
+	dispose();
+});
+
 describe("Signal", () => {
 	test("peek returns the current value synchronously after set", () => {
 		const count = new Signal(0);

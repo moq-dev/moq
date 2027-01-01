@@ -103,7 +103,7 @@ const readers = new WeakSet<object>();
 export class Signal<T> implements Getter<T>, Setter<T> {
 	#value: T;
 
-	#subscribers: Set<Subscriber<T>> = new Set();
+	#subscribers: Map<Subscriber<T>, object> = new Map();
 	// Each registration carries its own token, so a flush fires only the registration it
 	// snapshotted and a stale dispose leaves a newer registration of the same callback alone.
 	#changed: Map<Subscriber<T>, object> = new Map();
@@ -230,7 +230,12 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 		// The live set stays in place, so a waiter cancelled during this flush stays cancelled.
 		const waiters = changed || seenChanged ? [...this.#changed] : undefined;
 
-		for (const fn of this.#subscribers) {
+		// Set iteration is live. Snapshot the delivery list, then check membership before each
+		// callback so a subscriber added by an earlier callback waits for the next flush while one
+		// removed during this flush is skipped.
+		const subscribers = [...this.#subscribers];
+		for (const [fn, token] of subscribers) {
+			if (this.#subscribers.get(fn) !== token) continue;
 			if (this.#initial.has(fn)) continue;
 			// A pending watcher is owed its first value whether or not this flush is a change.
 			if (!initial.has(fn) && !deliver(fn, seenSubscribers)) continue;
@@ -280,8 +285,14 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 	/** Calls `fn` every time the value changes. Returns a function to unsubscribe. */
 	subscribe(fn: Subscriber<T>): Dispose {
 		this.#see(fn, this.#subscribers, this.#seenSubscribers);
-		this.#subscribers.add(fn);
-		return () => this.#subscribers.delete(fn);
+		let token = this.#subscribers.get(fn);
+		if (!token) {
+			token = {};
+			this.#subscribers.set(fn, token);
+		}
+		return () => {
+			if (this.#subscribers.get(fn) === token) this.#subscribers.delete(fn);
+		};
 	}
 
 	// Records what a listener added mid-batch saw, so the flush can compare against it.

@@ -188,14 +188,15 @@ function manualAt(ms: number) {
 		[Symbol.dispose]() {},
 	};
 }
-function sample(group: bigint, timestamp: number, keyframe = true, bytes = 1): Read {
+function sample(group: bigint, timestamp: number, keyframe = true, bytes: number | Uint8Array = 1): Read {
+	const payload = typeof bytes === "number" ? new Uint8Array(bytes).fill(1) : bytes;
 	return {
 		kind: "frame",
 		group,
 		frame: {
 			arrival: now(),
 			timestamp: Duration.micros(timestamp),
-			payload: new Uint8Array(bytes).fill(1),
+			payload,
 			keyframe,
 		},
 	};
@@ -1489,20 +1490,26 @@ describe("Decoder failure recovery", () => {
 		}
 	});
 
-	it("neither restarts nor falls back when the first configure throws", async () => {
+	it("falls back when configure throws synchronously", async () => {
 		using _clock = manualAt(1000);
-		const { playback, close } = await playing({ backup: true });
-		using _configure = spyOn(VideoDecoder.prototype, "configure").mockImplementation(() => {
-			throw failure;
+		const { playback, feeds, close } = await playing({ backup: true });
+		const configure = VideoDecoder.prototype.configure;
+		let attempts = 0;
+		using _configure = spyOn(VideoDecoder.prototype, "configure").mockImplementation(function (
+			this: VideoDecoder,
+			config,
+		) {
+			if (attempts++ === 0) throw failure;
+			return configure.call(this, config);
 		});
 		try {
 			playback.enabled.set(false);
 			await waitFor(() => playback.closed.has(0), Boolean);
 			playback.enabled.set(true);
-			await waitFor(playback.decoder.out.error, (error) => error === failure);
-			await yieldNow();
-			expect(playback.source.out.track.peek()).toBe("video");
-			expect(playback.codecs.peek()).toBe(2);
+			await waitFor(playback.source.out.track, (track) => track === "backup");
+			feeds.push(1, sample(1n, 200_000));
+			await shown(playback, 200);
+			expect(playback.decoder.out.error.peek()).toBeUndefined();
 		} finally {
 			close();
 		}
@@ -3358,6 +3365,7 @@ describe("live decode-ahead backpressure", () => {
 		const queued: Array<() => void> = [];
 		const submitted: number[] = [];
 		let resets = 0;
+		let failCodec: ((error: DOMException) => void) | undefined;
 		const listeners = new Set<() => void>();
 		class StalledCodec {
 			static isConfigSupported = PrevDecoder.isConfigSupported;
@@ -3366,6 +3374,7 @@ describe("live decode-ahead backpressure", () => {
 			readonly #callbacks: VideoDecoderInit;
 			constructor(callbacks: VideoDecoderInit) {
 				this.#callbacks = callbacks;
+				failCodec = (error) => callbacks.error?.(error);
 			}
 			configure() {
 				this.state = "configured";
@@ -3390,6 +3399,9 @@ describe("live decode-ahead backpressure", () => {
 					void this.#callbacks.output(new Picture(ts, pictures) as unknown as VideoFrame);
 				});
 			}
+			fail(error: DOMException) {
+				this.#callbacks.error?.(error);
+			}
 			flush() {
 				return Promise.resolve();
 			}
@@ -3406,6 +3418,9 @@ describe("live decode-ahead backpressure", () => {
 		const globals = stubGlobals({ VideoDecoder: StalledCodec });
 		return {
 			submitted,
+			fail(error: DOMException) {
+				failCodec?.(error);
+			},
 			get resets() {
 				return resets;
 			},
@@ -3477,6 +3492,178 @@ describe("live decode-ahead backpressure", () => {
 			);
 			expect(codec.submitted).toEqual([0, 50_000, 100_000, 150_000, 800_000, 850_000, 1_200_000, 1_250_000]);
 			expect(codec.resets).toBe(0);
+		} finally {
+			codec.restore();
+			feeds.close();
+			playback.close();
+			clock.installed.close();
+		}
+	});
+
+	it("drops old complete GOPs while retaining a bounded newest GOP", async () => {
+		const clock = manualAt(0);
+		const feeds = new Feeds();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, initial: Duration.millis(200) });
+		const codec = installStalledCodec(playback.pictures);
+		try {
+			playback.enabled.set(false);
+			await yieldNow();
+			playback.enabled.set(true);
+			for (let i = 0; i < 6; i++) {
+				if (i > 0) await clock.advance(50);
+				feeds.push(1, sample(0n, i * 50_000, i === 0));
+				await waitFor(
+					() => playback.decoder.out.stats.peek()?.frames,
+					(count) => count === i + 1,
+				);
+			}
+			expect(codec.submitted).toEqual([0, 50_000, 100_000, 150_000]);
+			feeds.push(1, sample(1n, 400_000, true), sample(1n, 450_000, false));
+			feeds.push(1, sample(2n, 800_000, true), sample(2n, 850_000, false));
+			const burst = 1_300;
+			for (let i = 0; i < burst; i++) feeds.push(1, sample(2n, 1_000_000 + i * 10_000, false));
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.bytes,
+				(bytes) => (bytes ?? 0) >= burst + 4,
+			);
+			expect(codec.submitted).toHaveLength(4);
+			await codec.drain();
+			await waitFor(
+				() => codec.submitted.includes(800_000),
+				(ok) => ok,
+			);
+			expect(codec.submitted.length).toBeGreaterThan(1_224);
+			expect(codec.submitted).not.toContain(400_000);
+			expect(codec.submitted.at(-1)).toBeGreaterThan(13_000_000);
+			expect(codec.resets).toBe(0);
+		} finally {
+			codec.restore();
+			feeds.close();
+			playback.close();
+			clock.installed.close();
+		}
+	});
+
+	it("keeps a long live GOP after its keyframe leaves the queue", async () => {
+		const clock = manualAt(0);
+		const feeds = new Feeds();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, initial: Duration.millis(200) });
+		const codec = installStalledCodec(playback.pictures);
+		try {
+			playback.enabled.set(false);
+			await yieldNow();
+			playback.enabled.set(true);
+			for (let i = 0; i < 6; i++) {
+				if (i > 0) await clock.advance(50);
+				feeds.push(1, sample(0n, i * 50_000, i === 0));
+				await waitFor(
+					() => playback.decoder.out.stats.peek()?.frames,
+					(count) => count === i + 1,
+				);
+			}
+			expect(codec.submitted).toEqual([0, 50_000, 100_000, 150_000]);
+			const burst = 1_300;
+			for (let i = 0; i < burst; i++) feeds.push(1, sample(0n, 300_000 + i * 10_000, false));
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.bytes,
+				(bytes) => (bytes ?? 0) >= burst + 6,
+			);
+			expect(codec.submitted).toHaveLength(4);
+			await codec.drain();
+			await waitFor(
+				() => codec.submitted.at(-1),
+				(timestamp) => (timestamp ?? 0) > 12_000_000,
+			);
+			expect(codec.submitted.length).toBeGreaterThan(1_224);
+			expect(playback.decoder.out.error.peek()).toBeUndefined();
+		} finally {
+			codec.restore();
+			feeds.close();
+			playback.close();
+			clock.installed.close();
+		}
+	});
+
+	it("bounds LOC views by their retained backing allocation", async () => {
+		const clock = manualAt(0);
+		const feeds = new Feeds();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, initial: Duration.millis(200) });
+		const codec = installStalledCodec(playback.pictures);
+		try {
+			playback.enabled.set(false);
+			await yieldNow();
+			playback.enabled.set(true);
+			for (let i = 0; i < 6; i++) {
+				if (i > 0) await clock.advance(50);
+				feeds.push(1, sample(0n, i * 50_000, i === 0));
+				await waitFor(
+					() => playback.decoder.out.stats.peek()?.frames,
+					(count) => count === i + 1,
+				);
+			}
+			expect(codec.submitted).toEqual([0, 50_000, 100_000, 150_000]);
+
+			// Each one-byte LOC view pins the same 2MiB transport buffer. Charging only the view would
+			// retain all 300 frames, while charging the backing allocation truncates the stalled queue.
+			const backing = new Uint8Array(2 * 1024 * 1024);
+			const view = backing.subarray(0, 1);
+			for (let i = 0; i < 300; i++) feeds.push(1, sample(0n, 300_000 + i * 10_000, false, view));
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.bytes,
+				(bytes) => (bytes ?? 0) >= 306,
+			);
+			await codec.drain();
+			await yieldNow();
+			expect(codec.submitted).toHaveLength(4);
+			expect(playback.decoder.out.error.peek()).toBeUndefined();
+		} finally {
+			codec.restore();
+			feeds.close();
+			playback.close();
+			clock.installed.close();
+		}
+	});
+
+	it("keeps a truncated-tail recovery barrier across codec restart", async () => {
+		const clock = manualAt(0);
+		const feeds = new Feeds();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, initial: Duration.millis(200) });
+		const codec = installStalledCodec(playback.pictures);
+		try {
+			playback.enabled.set(false);
+			await yieldNow();
+			playback.enabled.set(true);
+			for (let i = 0; i < 6; i++) {
+				if (i > 0) await clock.advance(50);
+				feeds.push(1, sample(0n, i * 50_000, i === 0));
+				await waitFor(
+					() => playback.decoder.out.stats.peek()?.frames,
+					(count) => count === i + 1,
+				);
+			}
+			feeds.push(1, sample(1n, 400_000, true), sample(1n, 450_000, false));
+			feeds.push(1, sample(2n, 800_000, true), sample(2n, 850_000, false));
+			for (let i = 0; i < 1_300; i++) feeds.push(1, sample(2n, 1_000_000 + i * 10_000, false, 300_000));
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.bytes,
+				(bytes) => (bytes ?? 0) >= 1_300 * 300_000,
+			);
+			const accepted = playback.decoder.out.stats.peek()?.frames;
+			codec.fail(new DOMException("decoder restart", "EncodingError"));
+			await yieldNow();
+			feeds.push(1, sample(3n, 14_000_000, false));
+			await yieldNow();
+			expect(playback.decoder.out.stats.peek()?.frames).toBe(accepted);
+			feeds.push(1, sample(4n, 15_000_000, true));
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.frames,
+				(frames) => frames === (accepted ?? 0) + 1,
+			);
+			expect(
+				playback.decoder.out.buffered
+					.peek()
+					.some((range) => range.start.lt(Duration.millis(12_000)) && range.end.ge(Duration.millis(15_000))),
+			).toBe(false);
 		} finally {
 			codec.restore();
 			feeds.close();

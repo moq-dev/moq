@@ -3,7 +3,6 @@ import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
-import { Errors as NetError } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { VTTCue, VTTRegion } from "media-captions";
 import { mediaOrder, nextMedia, resolving, subscribeDvr, subscribeMedia } from "../media.ts";
@@ -20,6 +19,12 @@ const PRUNE_BEHIND = Duration.millis(30_000);
 // The longest a cue shows. A `utf8` roll-up cue lingers this long when no later cue supersedes it,
 // and a longer declared end is clamped to it, so every cue eventually falls behind the prune horizon.
 const MAX_CUE = Duration.millis(30_000);
+
+// A peer can leave groups unfinished. Keep enough readers for normal caption reordering while
+// making the number of held Group.Consumer instances independent of the publisher's rate.
+// Eight groups can be ordinary during a delayed seek. Keep a generous bound while never
+// discarding the group currently being admitted before its first frame is read.
+const MAX_OPEN_GROUPS = 64;
 
 /**
  * The most cues, and separately clear marks, one track retains, evicting the earliest start first.
@@ -488,27 +493,51 @@ export class Renderer {
 			// group whose stream stalls then delays only its own cue instead of every later one.
 			effect.spawn(async () => {
 				let opened = false;
+				type OpenGroup = {
+					start: bigint;
+					close: () => void;
+				};
+				const groups = new Set<OpenGroup>();
+				effect.cleanup(() => {
+					for (const group of groups) group.close();
+					groups.clear();
+				});
 				for (;;) {
-					const group = await sub.recvGroup().catch((err) => {
-						if (!(err instanceof NetError.Stream || err instanceof NetError.Dropped)) throw err;
-						console.debug("captions subscription ended", err);
+					const group = await sub.recvGroup().catch((error) => {
+						console.debug(`captions: group read ended for ${track}`, error);
 						return undefined;
 					});
 					if (!group) {
 						if (!refill || sub.closed.peek() instanceof Error || !(await refill.next(opened))) break;
 						continue;
 					}
+					while (groups.size >= MAX_OPEN_GROUPS && !abort.aborted) {
+						// A stalled group must not block every later cue. Close the oldest reader and
+						// keep accepting groups so a peer-controlled stream cannot create HOL blocking.
+						// Keep the incoming group: it has not had a chance to read its first frame yet.
+						let oldest: OpenGroup | undefined;
+						for (const candidate of groups) {
+							if (!oldest || candidate.start < oldest.start) oldest = candidate;
+						}
+						if (!oldest) break;
+						oldest.close();
+						groups.delete(oldest);
+					}
+					if (abort.aborted) {
+						group.close();
+						break;
+					}
+					if (groups.size >= MAX_OPEN_GROUPS) continue;
 					if (!opened) refill?.open(group.start);
 					opened = true;
 
+					const entry: OpenGroup = { start: group.start, close: () => group.close() };
+					groups.add(entry);
 					effect.spawn(async () => {
 						try {
 							for (;;) {
 								// A stream error is the group ending, as routine as a clean end.
-								const frame = await group.readFrame().catch((err) => {
-									if (!(err instanceof NetError.Stream || err instanceof NetError.Dropped)) throw err;
-									return undefined;
-								});
+								const frame = await group.readFrame().catch(() => undefined);
 								if (!frame) break;
 								// A decode failure is the track's framing, such as a raw or cts track without a
 								// timescale, so it drops the group and says so once rather than passing for an end.
@@ -550,6 +579,7 @@ export class Renderer {
 							}
 						} finally {
 							group.close();
+							groups.delete(entry);
 						}
 					});
 				}

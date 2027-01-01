@@ -379,6 +379,7 @@ export class Capture {
 	): void {
 		const { track } = source;
 		const reader = blocks.getReader();
+		effect.get(this.#retries);
 		effect.cleanup(() => {
 			void reader.cancel();
 			this.#release();
@@ -449,35 +450,50 @@ export class Capture {
 
 			// Blocks held until the backlog they may belong to ends, which `placed` waits for.
 			let held: Block[] = [];
-			for (;;) {
-				const next = reader.read();
-				if (held.length > 0) {
-					if (held.length >= BACKLOG || !(await more(next))) {
-						const late = delivery.settle(held);
-						for (const [i, block] of held.entries()) {
-							// Let the renditions drain their queues.
-							if (i > 0 && i % (QUEUE / 2) === 0) await yieldNow();
-							if (effect.abort.aborted) break;
-							publish(block, late[i]);
+			let pending: ReturnType<typeof reader.read> | undefined;
+			try {
+				for (;;) {
+					const next = reader.read();
+					pending = next;
+					if (held.length > 0) {
+						if (held.length >= BACKLOG || !(await more(next))) {
+							const late = delivery.settle(held);
+							for (const [i, block] of held.entries()) {
+								// Let the renditions drain their queues.
+								if (i > 0 && i % (QUEUE / 2) === 0) await yieldNow();
+								if (effect.abort.aborted) break;
+								publish(block, late[i]);
+							}
+							held = [];
+							this.#release();
 						}
-						held = [];
-						this.#release();
 					}
+
+					const { value: data } = await next;
+					pending = undefined;
+					if (!data) return;
+					if (effect.abort.aborted) return data.close();
+					const { sampleRate: from, timestamp } = data;
+					const planes = planar(data);
+					if (!planes[0]?.length) continue;
+
+					const at = now();
+					const block = { at, timestamp, from, planes, arrived: MediaClock.capture(at).asMicros() };
+					if (held.length > 0 || delivery.doubts(block)) {
+						held.push(block);
+						this.#held ??= Promise.withResolvers();
+					} else publish(block, delivery.late(block));
 				}
-
-				const { value: data } = await next;
-				if (!data) return;
-				if (effect.abort.aborted) return data.close();
-				const { sampleRate: from, timestamp } = data;
-				const planes = planar(data);
-				if (!planes[0]?.length) continue;
-
-				const at = now();
-				const block = { at, timestamp, from, planes, arrived: MediaClock.capture(at).asMicros() };
-				if (held.length > 0 || delivery.doubts(block)) {
-					held.push(block);
-					this.#held ??= Promise.withResolvers();
-				} else publish(block, delivery.late(block));
+			} catch (error) {
+				heard = true;
+				if (!effect.abort.aborted) {
+					this.#fail(effect, error);
+					this.#out.format.set(undefined);
+				}
+				this.#release();
+				await reader.cancel(error).catch(() => {});
+				if (pending) (await pending.catch(() => undefined))?.value?.close();
+				throw error;
 			}
 		});
 	}
@@ -611,8 +627,13 @@ function silent(channels: Float32Array[]): boolean {
 function split(): TransformStream<AudioData, AudioFrame> {
 	return new TransformStream<AudioData, AudioFrame>({
 		transform(data, controller) {
-			const timestamp = Duration.micros(data.timestamp);
-			controller.enqueue({ timestamp, channels: planar(data) });
+			try {
+				const timestamp = Duration.micros(data.timestamp);
+				controller.enqueue({ timestamp, channels: planar(data) });
+			} catch (error) {
+				data.close();
+				throw error;
+			}
 		},
 	});
 }

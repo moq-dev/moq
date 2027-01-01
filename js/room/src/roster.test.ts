@@ -1,4 +1,5 @@
 import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { performance } from "node:perf_hooks";
 import { Manual } from "@moq/clock/test";
 import * as Net from "@moq/net";
 import { Signal } from "@moq/signals";
@@ -11,6 +12,16 @@ const camera = Net.Path.from("room/bob/camera");
 const alias = Net.Path.from("room/bob/camera.hang");
 const screen = Net.Path.from("room/bob/screen.hang");
 const prefix = Net.Path.from("room");
+
+async function waitForParticipants(roster: Roster, size: number): Promise<void> {
+	const deadline = performance.now() + 1_000;
+	for (let attempts = 0; attempts < 1_000; attempts++) {
+		if (roster.out.participants.peek().size === size) return;
+		if (performance.now() >= deadline) break;
+		await new Promise<void>((resolve) => setImmediate(resolve));
+	}
+	throw new Error(`timed out waiting for ${size} participants`);
+}
 
 test("roster keeps the first live alias per kind without opening players", async () => {
 	const origin = new Net.Origin.Producer();
@@ -101,5 +112,90 @@ test("unsynced, a participant live before stays until sync while one discovered 
 		release?.();
 		roster.close();
 		relay.close();
+	}
+});
+
+test("promotes a bounded overflow participant after a slot is freed", async () => {
+	const origin = new Net.Origin.Producer();
+	const roster = new Roster({ origin: origin.consume(), prefix });
+	try {
+		const routes = Array.from({ length: 1_025 }, (_, index) =>
+			origin.route(Net.Path.from(`room/p${index}/camera`)),
+		);
+		await waitForParticipants(roster, 1_024);
+		const extra = Net.Path.from("p1024");
+		expect(roster.out.participants.peek().has(extra)).toBe(false);
+		routes[0]?.close();
+		await roster.out.participants.changed();
+		expect(roster.out.participants.peek().has(extra)).toBe(true);
+		for (const route of routes.slice(1)) route.close();
+	} finally {
+		roster.close();
+		origin.close();
+	}
+});
+
+test("keeps both queued camera aliases when overflow is promoted", async () => {
+	const origin = new Net.Origin.Producer();
+	const roster = new Roster({ origin: origin.consume(), prefix });
+	const routes = Array.from({ length: 1_024 }, (_, index) => origin.route(Net.Path.from(`room/p${index}/camera`)));
+	const first = origin.route(camera);
+	const second = origin.route(alias);
+	try {
+		await waitForParticipants(roster, 1_024);
+		expect(roster.out.participants.peek().has(bob)).toBe(false);
+		routes[0]?.close();
+		const paths = defined((await roster.out.participants.changed()).get(bob));
+		expect(paths.camera.peek()).toBe(camera);
+		first.close();
+		expect(await paths.camera.changed()).toBe(alias);
+	} finally {
+		second.close();
+		for (const route of routes.slice(1)) route.close();
+		roster.close();
+		origin.close();
+	}
+});
+
+test("does not count the local participant against remote capacity", async () => {
+	const origin = new Net.Origin.Producer();
+	const identity = new Signal<Net.Path.Valid | undefined>(Net.Path.from("me"));
+	const roster = new Roster({ origin: origin.consume(), prefix, identity });
+	const routes = Array.from({ length: 1_023 }, (_, index) => origin.route(Net.Path.from(`room/p${index}/camera`)));
+	const local = origin.route(Net.Path.from("room/me/camera"));
+	const extra = origin.route(Net.Path.from("room/extra/camera"));
+	try {
+		await waitForParticipants(roster, 1_024);
+		expect(roster.out.participants.peek().has(Net.Path.from("extra"))).toBe(true);
+		expect(roster.out.participants.peek().has(Net.Path.from("me"))).toBe(false);
+	} finally {
+		extra.close();
+		local.close();
+		for (const route of routes) route.close();
+		roster.close();
+		origin.close();
+	}
+});
+
+test("promotes the former local participant after a remote slot opens", async () => {
+	const origin = new Net.Origin.Producer();
+	const identity = new Signal<Net.Path.Valid | undefined>(Net.Path.from("me"));
+	const roster = new Roster({ origin: origin.consume(), prefix, identity });
+	const routes = Array.from({ length: 1_024 }, (_, index) => origin.route(Net.Path.from(`room/p${index}/camera`)));
+	const local = origin.route(Net.Path.from("room/me/camera"));
+	try {
+		await waitForParticipants(roster, 1_024);
+		identity.set(Net.Path.from("other"));
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(roster.out.participants.peek().has(Net.Path.from("me"))).toBe(false);
+		routes[0]?.close();
+		await roster.out.participants.changed();
+		expect(roster.out.participants.peek().has(Net.Path.from("me"))).toBe(true);
+	} finally {
+		local.close();
+		for (const route of routes.slice(1)) route.close();
+		roster.close();
+		origin.close();
 	}
 });

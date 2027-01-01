@@ -972,7 +972,11 @@ test("a page stalled past a suspend takes the jump where the audio thread woke",
 
 // Chromium's track processor, handing over the blocks a test pushes.
 function installTrackProcessor() {
-	const processors: { options: { maxBufferSize?: number }; push: (data: AudioData) => void; end: () => void }[] = [];
+	const processors: {
+		options: { maxBufferSize?: number };
+		push: (data: AudioData) => void;
+		end: () => void;
+	}[] = [];
 	const previous = Object.getOwnPropertyDescriptor(globalThis, "MediaStreamTrackProcessor");
 	class Processor {
 		readable: ReadableStream<AudioData>;

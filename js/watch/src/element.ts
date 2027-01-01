@@ -8,6 +8,7 @@
  */
 
 import { HTMLElement as BrowserHTMLElement, Enabled, follow, stylesheet } from "@moq/browser";
+import { replaceCanvas } from "@moq/browser/video";
 import { Duration, Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
@@ -496,7 +497,7 @@ export default class MoqWatch extends HTMLElement {
 			if (effect.get(this.renderer.out.error)?.name !== "InvalidStateError") return;
 			// Peek: rerunning on the swap itself would replace the fresh canvas before the error clears.
 			const canvas = this.#canvas.peek();
-			canvas?.replaceWith(canvas.cloneNode());
+			if (canvas) replaceCanvas(canvas);
 		});
 
 		// Track the element's rendered size for the rendition picker, scaled by devicePixelRatio so

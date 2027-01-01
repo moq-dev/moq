@@ -144,7 +144,7 @@ export class Resampler {
 		if (!channels) return undefined;
 
 		// A signed offset, so the sum is taken in microseconds rather than with Duration arithmetic.
-		const timestamp = Duration.micros(input.timestamp.asMicros() + (offset / this.#from) * 1_000_000);
+		const timestamp = Duration.micros(Math.max(0, input.timestamp.asMicros() + (offset / this.#from) * 1_000_000));
 		return { timestamp, channels };
 	}
 

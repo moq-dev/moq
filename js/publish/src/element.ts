@@ -6,6 +6,7 @@
  * @module
  */
 import { HTMLElement as BrowserHTMLElement, Enabled, stylesheet } from "@moq/browser";
+import { replaceCanvas } from "@moq/browser/video";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, readonlys, Signal } from "@moq/signals";
 import * as Announce from "./announce.ts";
@@ -469,8 +470,9 @@ export default class MoqPublish extends HTMLElement {
 					// A canvas that lost its GPU never hands out another context, so swap in a fresh copy.
 					// The observer above picks it up and this effect builds a renderer for it.
 					active.run((inner) => {
-						if (inner.get(renderer.out.error)?.name === "InvalidStateError")
-							preview.replaceWith(preview.cloneNode());
+						if (inner.get(renderer.out.error)?.name !== "InvalidStateError") return;
+						if (!replaceCanvas(preview))
+							console.error("moq-publish: preview canvas recovery exhausted", renderer.out.error.peek());
 					});
 				});
 				return;

@@ -34,6 +34,15 @@ const SUSTAINED = Duration.secs(1);
 // Leaves remaining playout delay or lookahead encoded so a high shared delay (e.g. audio NetEQ +
 // device output latency) cannot exhaust hardware WebCodecs surface pools (~8-16 surfaces).
 const MAX_DECODED = 4;
+// Even when a publisher never sends another keyframe, live playback must not retain an arbitrary
+// encoded burst while the decoder is parked or saturated. The limit covers the largest supported
+// delay plus ten seconds at 120fps, with a generous 256KiB/frame byte budget above ordinary video.
+const QUEUE_FPS = 120;
+const QUEUE_HEADROOM = Duration.secs(10);
+const QUEUE_BYTES_PER_FRAME = 256 * 1024;
+// Payload bytes dominate ordinary frames, but every retained frame also owns queue metadata.
+// Charge a fixed overhead so a peer cannot retain an unbounded number of tiny deltas.
+const QUEUE_FRAME_OVERHEAD = 1024;
 
 // The startup floor counts received media across holes, without counting the missing spans.
 function startupSpan(ranges: Container.BufferedRanges, first: Duration): { start: Duration; end: Duration } {
@@ -871,6 +880,11 @@ interface RenditionProps {
 	priority: Getter<number>;
 }
 
+type QueueItem =
+	| { kind: "frame"; frame: Container.ReceivedFrame }
+	| { kind: "gap" }
+	| { kind: "finish"; latest: bigint | undefined };
+
 /** One rendition's playback through one WebCodecs decoder. */
 class Rendition {
 	readonly stream: Stream;
@@ -981,11 +995,13 @@ class Rendition {
 	// Decoded VideoFrames currently parked in present() awaiting the playback clock.
 	#parked = 0;
 	// Accepted encoded media waiting for codec headroom before submission.
-	#queue: Array<
-		| { kind: "frame"; frame: Container.ReceivedFrame }
-		| { kind: "gap" }
-		| { kind: "finish"; latest: bigint | undefined }
-	> = [];
+	#queue: QueueItem[] = [];
+	#queueBytes = 0;
+	#queueKeyframes = 0;
+	#queueNeedsBound = false;
+	// A byte-truncated GOP remains reference-incomplete across codec restart replay. A newly received
+	// keyframe clears this barrier, while replaying the retained keyframe does not.
+	#truncatedQueue = false;
 	// Wakes the decode loop when items arrive, a parked frame closes, or the codec dequeues.
 	#decodeWake?: () => void;
 	// Wakes callers waiting for #queue to drain before flushing the codec.
@@ -1130,7 +1146,7 @@ class Rendition {
 			if (this.#windowEnd === undefined || timestamp.asMicros() < this.#windowEnd) return false;
 			if (!this.#windowFinished) {
 				this.#windowFinished = true;
-				this.#queue.push({ kind: "finish", latest: undefined });
+				this.#enqueue({ kind: "finish", latest: undefined });
 				this.consumer?.close();
 			}
 			return true;
@@ -1203,7 +1219,14 @@ class Rendition {
 					// still deliver output after close().
 					if (signal.aborted || this.#codec !== decoder) return frame.close();
 					this.#count({ decoded: 1 });
-					const timestamp = Duration.micros(frame.timestamp);
+					let timestamp: Duration;
+					try {
+						timestamp = Duration.micros(frame.timestamp);
+					} catch (error) {
+						frame.close();
+						this.#fail(effect, decoder, error);
+						return;
+					}
 					const generation = this.#generation;
 					// Decode the group's preroll for references, but never promote it through the normal
 					// handoff slack before the switch point. History holds the latest one, in case it is
@@ -1240,7 +1263,7 @@ class Rendition {
 			return decoder;
 		};
 		effect.cleanup(() => {
-			this.#queue.length = 0;
+			this.#clearQueue();
 			this.#wakeDecode();
 			this.#wakeDrain();
 			if (this.#codec && this.#codec.state !== "closed") this.#codec.close();
@@ -1272,8 +1295,8 @@ class Rendition {
 	}
 
 	// Run `task` for this track. A setup or read failure that is not its cancellation is fatal at
-	// once, unlike a configured codec's (see #fail): reported through `fault`, which the decoder latches, with the
-	// track's effect closed.
+	// once. Codec failures are handled by #fail or reported through `fault`, which the decoder latches,
+	// with the track's effect closed.
 	#spawn(effect: Effect, task: () => Promise<void>): void {
 		effect.spawn(async () => {
 			try {
@@ -1302,7 +1325,17 @@ class Rendition {
 		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
 
 		this.#description = resolved.description;
-		this.#configure(open());
+		const decoder = open();
+		try {
+			this.#configure(decoder);
+		} catch (error) {
+			// WebCodecs reports unsupported configurations synchronously in some browsers. Treat
+			// those exactly like an asynchronous codec error so rendition fallback can run.
+			if (decoder.state !== "closed") decoder.close();
+			this.#codec = undefined;
+			this.fault.set({ kind: "codec", error: error instanceof Error ? error : new Error(String(error)) });
+			return;
+		}
 		this.#pump(effect, consumer, open);
 	}
 
@@ -1318,7 +1351,7 @@ class Rendition {
 				if (!next) break;
 				if (next.kind === "finish") {
 					if (this.ended.peek() === undefined) this.ended.set(latest ?? 0n);
-					this.#queue.push({ kind: "finish", latest });
+					this.#enqueue({ kind: "finish", latest });
 					this.#wakeDecode();
 					break;
 				}
@@ -1329,7 +1362,7 @@ class Rendition {
 					if (next.kind === "gap") {
 						this.#recovery.gap();
 						if (latest !== undefined) {
-							this.#queue.push({ kind: "gap" });
+							this.#enqueue({ kind: "gap" });
 							this.#wakeDecode();
 						}
 					}
@@ -1345,6 +1378,7 @@ class Rendition {
 				const accepted = !stale && this.#recovery.accept(frame);
 				this.#receive(frame, accepted);
 				if (!accepted) continue;
+				if (frame.keyframe) this.#truncatedQueue = false;
 
 				// Track decode buffer: frames received and accepted for decode, not yet rendered. Only
 				// bridge from the previous frame when no gap or end came between them. Group ids can't
@@ -1354,7 +1388,8 @@ class Rendition {
 				this.#extend(frame.timestamp);
 				latest = next.group;
 				this.#prime(frame);
-				this.#queue.push({ kind: "frame", frame });
+				this.#enqueue({ kind: "frame", frame });
+				this.#boundQueue();
 				if (frame.keyframe) this.#skipTrailing();
 				this.#wakeDecode();
 				if (this.#refill || !this.sync.playing.peek()) await this.#waitForSpace(effect, frame.timestamp);
@@ -1369,13 +1404,13 @@ class Rendition {
 				if (effect.abort.aborted) break;
 				const item = this.#queue[0];
 				if (item.kind === "gap") {
-					this.#queue.shift();
+					this.#dequeue();
 					this.#holed = true;
 					this.#wakeDrain();
 					continue;
 				}
 				if (item.kind === "finish") {
-					this.#queue.shift();
+					this.#dequeue();
 					this.#wakeDrain();
 					await this.#onFinish(effect, item.latest);
 					break;
@@ -1392,7 +1427,7 @@ class Rendition {
 				this.#skipTrailing();
 				// #onBreak(), #restart(), and #skipTrailing() can discard the queued timeline while waiting for headroom.
 				if (this.#queue[0] !== item) continue;
-				this.#queue.shift();
+				this.#dequeue();
 				this.#wakeDrain();
 				// After a failure every frame before the keyframe was refused, so it opens the replacement.
 				const replaced = this.#codec === undefined;
@@ -1410,6 +1445,102 @@ class Rendition {
 				}
 			}
 		});
+	}
+
+	// Drop an old complete prefix when live decode is blocked. Keep the newest keyframe when one
+	// exists so every retained delta still has references, and mark the discarded span as a hole.
+	#boundQueue(): void {
+		if (this.#refill) return;
+		const maxFrames = Math.ceil(this.sync.out.maxDelay.peek().add(QUEUE_HEADROOM).asSecs() * QUEUE_FPS);
+		const maxBytes = maxFrames * QUEUE_BYTES_PER_FRAME;
+		const bytes = this.#queueBytes;
+		if (this.#queue.length <= maxFrames && bytes <= maxBytes) return;
+		// A long GOP whose keyframe has already been submitted is safe to keep until its byte budget
+		// is reached. Avoid rescanning it on every tiny delta and never cut it merely for frame count.
+		if (bytes <= maxBytes && (!this.#queueNeedsBound || this.#queueKeyframes === 0)) return;
+		let keyframe = -1;
+		for (let i = this.#queue.length - 1; i >= 0; i--) {
+			const item = this.#queue[i];
+			if (item.kind === "frame" && item.frame.keyframe) {
+				keyframe = i;
+				break;
+			}
+		}
+		const kept = keyframe < 0 ? [] : this.#takeQueue(keyframe);
+		let keptBytes = kept.reduce(
+			(total, item) => total + (item.kind === "frame" ? this.#frameBytes(item.frame) : 0),
+			0,
+		);
+		let truncated = false;
+		// A single long GOP is valid. The frame count drops complete superseded GOPs above, while
+		// the byte budget bounds an unusually long GOP without freezing it until its next keyframe.
+		while (keptBytes > maxBytes) {
+			const item = kept.pop();
+			if (!item) break;
+			if (item.kind === "frame") keptBytes -= this.#frameBytes(item.frame);
+			truncated = true;
+		}
+		this.#clearQueue();
+		this.#holed = true;
+		this.#cut();
+		this.#clipBuffered(this.#submitted);
+		this.#recovery.gap();
+		for (const item of kept) {
+			if (item.kind === "gap") {
+				this.#recovery.gap();
+				this.#cut();
+			} else if (item.kind === "frame") {
+				if (!this.#recovery.accept(item.frame)) continue;
+				this.#extend(item.frame.timestamp);
+			}
+			this.#enqueue(item);
+		}
+		this.#queueNeedsBound = false;
+		if (keyframe < 0 || truncated) {
+			this.#cut();
+			this.#recovery.restart();
+			if (truncated) this.#truncatedQueue = true;
+		}
+	}
+
+	#frameBytes(frame: Container.ReceivedFrame): number {
+		// LOC payloads can be subarray views into a much larger wire buffer. Retaining a small view
+		// keeps that backing allocation alive, so charge the allocation rather than only the view.
+		return Math.max(frame.payload.byteLength, frame.payload.buffer.byteLength) + QUEUE_FRAME_OVERHEAD;
+	}
+
+	#enqueue(item: QueueItem): void {
+		this.#queue.push(item);
+		if (item.kind !== "frame") return;
+		this.#queueBytes += this.#frameBytes(item.frame);
+		if (item.frame.keyframe) {
+			this.#queueKeyframes++;
+			this.#queueNeedsBound = true;
+		}
+	}
+
+	#dequeue(): QueueItem | undefined {
+		const item = this.#queue.shift();
+		if (!item) return;
+		if (item.kind === "frame") {
+			this.#queueBytes -= this.#frameBytes(item.frame);
+			if (item.frame.keyframe) this.#queueKeyframes--;
+			if (this.#queueKeyframes === 0) this.#queueNeedsBound = false;
+		}
+		return item;
+	}
+
+	#takeQueue(start: number): QueueItem[] {
+		const kept = this.#queue.slice(start);
+		this.#clearQueue();
+		return kept;
+	}
+
+	#clearQueue(): void {
+		this.#queue.length = 0;
+		this.#queueBytes = 0;
+		this.#queueKeyframes = 0;
+		this.#queueNeedsBound = false;
 	}
 
 	#wakeDecode(): void {
@@ -1550,7 +1681,7 @@ class Rendition {
 		this.#onRestart(this);
 		this.#resume = undefined;
 		this.#holed = false;
-		this.#queue.length = 0;
+		this.#clearQueue();
 		this.#wakeDecode();
 		this.#wakeDrain();
 		this.first.set(undefined);
@@ -1583,7 +1714,7 @@ class Rendition {
 	// The codec failed, taking the pictures inside it. Keep the subscription, the clock, and whatever is
 	// queued from the next keyframe on, which opens the replacement.
 	#restart(): void {
-		const queue = this.#queue.splice(0);
+		const queue = this.#takeQueue(0);
 		this.#recovery.restart();
 		this.#cut();
 		this.#buffered.set([]);
@@ -1599,7 +1730,12 @@ class Rendition {
 				this.#extend(item.frame.timestamp);
 				this.#prime(item.frame);
 			}
-			this.#queue.push(item);
+			this.#enqueue(item);
+		}
+		this.#queueNeedsBound = false;
+		if (this.#truncatedQueue) {
+			this.#cut();
+			this.#recovery.restart();
 		}
 		this.#wakeDecode();
 		this.#wakeDrain();
@@ -1648,8 +1784,8 @@ class Rendition {
 		const target = (atOrBefore ?? after)?.index;
 		if (target === undefined || target <= headIndex) return;
 
-		const kept = this.#queue.splice(target);
-		this.#queue.length = 0;
+		const kept = this.#takeQueue(target);
+		this.#clearQueue();
 		this.#holed = true;
 		this.#recovery.gap();
 		this.#cut();
@@ -1662,8 +1798,9 @@ class Rendition {
 				if (!this.#recovery.accept(item.frame)) continue;
 				this.#extend(item.frame.timestamp);
 			}
-			this.#queue.push(item);
+			this.#enqueue(item);
 		}
+		this.#queueNeedsBound = false;
 	}
 
 	// Re-prime at a keyframe after a timeline restart, or a hole that resumes at or below a picture already fed

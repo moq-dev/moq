@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "bun:test";
 import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
-import { type Backend, Renderer } from "./renderer.ts";
+import { type Backend, Renderer, replaceCanvas } from "./renderer.ts";
 
 type Kind = "2d" | "webgpu";
 
@@ -225,6 +225,24 @@ describe("Renderer", () => {
 			backend,
 		});
 	}
+
+	it("bounds automatic canvas replacement", () => {
+		let current: HTMLCanvasElement;
+		const make = (): HTMLCanvasElement => {
+			const canvas = {
+				cloneNode: () => make(),
+				replaceWith: (next: Node) => {
+					current = next as HTMLCanvasElement;
+				},
+			} as unknown as HTMLCanvasElement;
+			return canvas;
+		};
+		current = make();
+		for (let i = 0; i < 3; i++) {
+			expect(replaceCanvas(current)).toBe(true);
+		}
+		expect(replaceCanvas(current)).toBe(false);
+	});
 
 	it("shares a device across bundles but compiles a pipeline per bundle", async () => {
 		gpu.adapters = [{}];
@@ -545,6 +563,37 @@ describe("Renderer", () => {
 		try {
 			await renderer.out.error.changed();
 			expect(renderer.out.error.peek()?.name).toBe("InvalidStateError");
+		} finally {
+			renderer.close();
+		}
+	});
+
+	it("skips drawing while a canvas is 0x0", async () => {
+		const canvas = new FakeCanvas();
+		canvas.width = 0;
+		canvas.height = 0;
+		const renderer = create(canvas, "2d");
+		try {
+			await waitForPaint();
+			expect(paint()).toBe(1);
+			expect(canvas.draws).toHaveLength(0);
+			expect(renderer.out.frame.peek()).toBeUndefined();
+		} finally {
+			renderer.close();
+		}
+	});
+
+	it("draws when a zero-sized canvas is resized before its animation callback", async () => {
+		const canvas = new FakeCanvas();
+		canvas.width = 0;
+		canvas.height = 0;
+		const renderer = create(canvas, "2d");
+		try {
+			await waitForPaint();
+			canvas.width = 640;
+			canvas.height = 360;
+			paint();
+			expect(canvas.draws).toHaveLength(1);
 		} finally {
 			renderer.close();
 		}

@@ -595,3 +595,31 @@ test("a playback rejection fails the fallback and detaches the track", async () 
 	expect(video.srcObject).toBeNull();
 	expect(getEventListeners(track, "ended")).toHaveLength(0);
 });
+
+test("a Firefox frame construction failure detaches the fallback video", async () => {
+	const previous = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
+	const failure = new Error("frame construction failed");
+	Object.defineProperty(globalThis, "VideoFrame", {
+		configurable: true,
+		value: class {
+			constructor() {
+				throw failure;
+			}
+		},
+	});
+	try {
+		const { video, reader } = fallback();
+		const pending = reader.read();
+		await video.started.promise;
+		video.onloadedmetadata?.();
+		video.playing.resolve();
+		const callback = await video.requested.promise;
+		callback(1, {} as VideoFrameCallbackMetadata);
+		await expect(pending).rejects.toBe(failure);
+		expect(video.srcObject).toBeNull();
+		expect(getEventListeners(video, "error")).toHaveLength(0);
+	} finally {
+		if (previous) Object.defineProperty(globalThis, "VideoFrame", previous);
+		else Reflect.deleteProperty(globalThis, "VideoFrame");
+	}
+});

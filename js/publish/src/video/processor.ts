@@ -347,8 +347,11 @@ function videoProcessor(track: StreamTrack): ReadableStream<VideoFrame> {
 	const video = document.createElement("video");
 	// Streams serialize start and pull. Teardown only ever has one pending operation to unblock.
 	let interrupt: (() => void) | undefined;
+	let closed = false;
 	let end: () => void;
 	const cleanup = () => {
+		if (closed) return;
+		closed = true;
 		track.removeEventListener("ended", end);
 		video.removeEventListener("error", end);
 		video.onloadedmetadata = null;
@@ -360,7 +363,12 @@ function videoProcessor(track: StreamTrack): ReadableStream<VideoFrame> {
 	return new ReadableStream<VideoFrame>(
 		{
 			async start(controller) {
-				if (track.readyState === "ended") return controller.close();
+				if (track.readyState === "ended") {
+					try {
+						controller.close();
+					} catch {}
+					return;
+				}
 				// Autoplay policies refuse play() on an unmuted element without a user gesture, even one
 				// with no audio track, so mute it: it carries the video track alone. Inline keeps iOS from
 				// taking it fullscreen.
@@ -369,7 +377,9 @@ function videoProcessor(track: StreamTrack): ReadableStream<VideoFrame> {
 				video.srcObject = new MediaStream([track]);
 				end = () => {
 					cleanup();
-					controller.close();
+					try {
+						controller.close();
+					} catch {}
 				};
 				track.addEventListener("ended", end);
 				video.addEventListener("error", end);
@@ -405,9 +415,17 @@ function videoProcessor(track: StreamTrack): ReadableStream<VideoFrame> {
 						const at = Instant.ZERO.saturatingAdd(
 							Duration.millis(Math.max(metadata.captureTime ?? now, 0)),
 						);
-						controller.enqueue(
-							new VideoFrame(video, { timestamp: Math.round(MediaClock.capture(at).asMicros()) }),
-						);
+						let frame: VideoFrame | undefined;
+						try {
+							frame = new VideoFrame(video, { timestamp: Math.round(MediaClock.capture(at).asMicros()) });
+							controller.enqueue(frame);
+						} catch (error) {
+							cleanup();
+							frame?.close();
+							try {
+								controller.error(error);
+							} catch {}
+						}
 						resolve();
 					});
 					interrupt = () => {

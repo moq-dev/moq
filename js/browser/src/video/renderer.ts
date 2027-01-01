@@ -51,6 +51,25 @@ export type RendererOutput = {
 
 type Surface = Gpu | Canvas2D;
 
+/** Maximum automatic canvas replacements after a terminal graphics error. */
+const MAX_CANVAS_SWAPS = 3;
+const CANVAS_SWAPS = new WeakMap<object, number>();
+
+/** Replace a failed HTML canvas, returning false after the bounded recovery budget is spent. */
+/** @internal */
+export function replaceCanvas(canvas: HTMLCanvasElement): boolean {
+	const swaps = CANVAS_SWAPS.get(canvas) ?? 0;
+	if (swaps >= MAX_CANVAS_SWAPS) return false;
+	const fresh = canvas.cloneNode() as HTMLCanvasElement;
+	CANVAS_SWAPS.set(fresh, swaps + 1);
+	canvas.replaceWith(fresh);
+	return true;
+}
+
+function canvasHealthy(canvas: Canvas | undefined): void {
+	if (canvas) CANVAS_SWAPS.delete(canvas);
+}
+
 /**
  * Draws video frames into a canvas through WebGPU or Canvas2D.
  *
@@ -198,8 +217,8 @@ export class Renderer {
 			canvas.width = display.width;
 			canvas.height = display.height;
 		}
-
 		const surface = effect.get(this.#surface);
+		const presentation = effect.get(this.in.presentation);
 		if (!surface) {
 			this.#out.frame.update((current) => {
 				current?.close();
@@ -208,10 +227,26 @@ export class Renderer {
 			return;
 		}
 
-		const presentation = effect.get(this.in.presentation);
-
 		const draw = () => {
-			surface.draw(frame, presentation);
+			// WebGPU's normalized transform divides by the canvas dimensions. A detached or hidden
+			// canvas can briefly be 0x0, so leave it clear and wait for the next size update. Check
+			// when the draw runs because an animation callback may outlive the zero-sized canvas.
+			if (canvas && (canvas.width === 0 || canvas.height === 0)) {
+				this.#out.frame.update((current) => {
+					current?.close();
+					return undefined;
+				});
+				return;
+			}
+			try {
+				surface.draw(frame, presentation);
+				canvasHealthy(canvas);
+			} catch (error) {
+				// A device can be lost between the surface check and draw. The surface effect will
+				// replace it, while this frame is safely retried on the next signal.
+				console.warn("video render failed", error);
+				return;
+			}
 
 			this.#out.frame.update((current) => {
 				current?.close();

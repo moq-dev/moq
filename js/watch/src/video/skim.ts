@@ -192,9 +192,11 @@ export class Skimmer {
 		// One codec for every step, replaced only after it failed.
 		const open = (description: Uint8Array | undefined) => {
 			if (codec && codec.decoder.state !== "closed") return codec;
+			codec?.output?.close();
 			const opened: NonNullable<typeof codec> = {
 				decoder: new VideoDecoder({
 					output: (frame) => {
+						if (codec !== opened) return frame.close();
 						opened.output?.close();
 						opened.output = frame;
 					},
@@ -224,8 +226,9 @@ export class Skimmer {
 				.ordered();
 			const close = () => sub.close();
 			signal.addEventListener("abort", close);
+			let group: Awaited<ReturnType<typeof sub.nextGroup>>;
 			try {
-				const group = await sub.nextGroup();
+				group = await sub.nextGroup();
 				const object = await group?.readFrame();
 				if (!object || signal.aborted) return undefined;
 				const [frame] = demux.format.decode(object.payload, object.timestamp);
@@ -248,6 +251,7 @@ export class Skimmer {
 				output.close();
 				return undefined;
 			} finally {
+				group?.close();
 				signal.removeEventListener("abort", close);
 				close();
 			}

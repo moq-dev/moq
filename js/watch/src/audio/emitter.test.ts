@@ -74,7 +74,9 @@ afterEach(() => {
 
 async function setup(level = 0.5, silenced = false, position?: number) {
 	const context = { currentTime: 10, destination: {}, baseLatency: 0.01 };
-	const source = { out: { root: new Signal({ context, connect: () => {} }) } } as unknown as Decoder;
+	const source = {
+		out: { root: new Signal({ context, connect: () => {}, disconnect: () => {} }) },
+	} as unknown as Decoder;
 	const volume = new Signal(level);
 	const muted = new Signal(silenced);
 	const pan = new Signal(position);
@@ -93,6 +95,18 @@ test("ramps a volume change from wherever the last ramp reached", async () => {
 			["cancel", 0, 10],
 			["set", 0.5, 10],
 			["ramp", 0, 10.2],
+		]);
+	} finally {
+		emitter.close();
+	}
+});
+
+test("anchors the first ramp at the current gain", async () => {
+	const { emitter, node } = await setup();
+	try {
+		expect(node.calls.slice(-2)).toEqual([
+			["set", 0.5, 10],
+			["ramp", 0.5, 10.2],
 		]);
 	} finally {
 		emitter.close();

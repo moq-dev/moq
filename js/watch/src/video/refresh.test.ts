@@ -61,6 +61,7 @@ function setup() {
 		in: { enabled },
 		lead,
 		out: { display: new Signal(undefined), frame: new Signal(undefined), interlaced: new Signal(false) },
+		still: new Signal(false),
 		source: { out: { catalog: new Signal(undefined) } },
 	};
 	const renderer = new Renderer({ decoder: decoder as never, canvas, visible: "always", backend: "2d" });

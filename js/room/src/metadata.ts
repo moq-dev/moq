@@ -360,6 +360,7 @@ function subscribeJson<T>(
 		try {
 			for (;;) {
 				const state = await effect.race([consumer.latest()]);
+				if (effect.abort.aborted) break;
 				if (state === undefined) break;
 				update(state.value);
 			}
