@@ -527,6 +527,8 @@ impl Parts {
             }
             Do::Claim { path, identity, epoch, cost, priority } => {
                 let claim = Claim {
+                    min_rtt: Some(0),
+                    hops: Some(0),
                     item: Attr { epoch, above: 0 },
                     cost,
                     priority,

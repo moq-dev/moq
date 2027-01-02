@@ -241,7 +241,7 @@ A route leads to the node that announces claims, which is the first hop of its P
 - **`ROUTE_END`** retires the Route ID and the Claim ID of every claim under the route: the sender sends no `CLAIM_END` for them, and the receiver drops them at once. It says nothing about whether those claims are served elsewhere.
 
 Naming an unassigned or retired Route ID is a `PROTOCOL_VIOLATION`.
-So is a `ROUTE` whose Path has a Session Number other than `0` on its first hop, does not end with the sender's Node ID, contains the receiver's `Relay`, has one hop and a `Cost`, is marked past its first hop, or starts with a marked Node ID not followed by `(same Relay, Marked = 0, Session Number 0)`.
+So is a `ROUTE` whose Path has a Session Number other than `0` on its first hop, does not end with the sender's Node ID, contains the receiver's `Relay`, has one hop and a non-zero `Cost` or non-zero known `Min RTT`, is marked past its first hop, or starts with a marked Node ID not followed by `(same Relay, Marked = 0, Session Number 0)`.
 
 ### Claims behind a Route {#floors}
 Each node keeps a `Revision` per Node ID of its own, starting from `1`, and raises it whenever the claims under that Node ID change.
@@ -297,6 +297,23 @@ A `GOAWAY` drains only its own link ({{goaway}}): the node passes on what it lea
 ## Accounting {#accounting}
 A receiver adds the peer's `Cost` to what it learns over the link, and lowers its priority to the lower of the two endpoints' `Priority`.
 Between routing nodes it does so for routes, and a claim costs what the node that announced it reached it at; its total cost adds that of the route to that node.
+
+`Min RTT` and `Hops` are informational. Neither enters route or claim selection.
+Each is encoded as zero when unknown and otherwise as its value plus one.
+The publisher's own claim has zero hops and zero milliseconds. Both are encoded as 1.
+A claim learned over moq-lite-01 through moq-lite-07 or moq-transport has both fields unknown, even when the peer appears to be a publisher.
+
+`Min RTT` is the sum in milliseconds of each link's minimum RTT over the last 60 seconds, saturated at 2^62-1.
+If any summand is unknown, the sum is unknown.
+A route to self, including a marked Node ID of one's own, has zero milliseconds and crosses no links.
+A receiver adds the link's minimum RTT when extending a route.
+The physical length of a received route, including the receiving link, is its Hop Count less one if its first Node ID is marked.
+
+A receiver adds a route's physical length and `Min RTT` to those of each claim reached through it.
+On a link without routes the sender gives the resulting totals and the receiver adds one hop and the link's minimum RTT.
+An unknown hop count stays unknown. A received claim with `Hops` above 32 is a `PROTOCOL_VIOLATION`.
+A node discards a claim that would exceed 32 hops on extension.
+A change to either total updates a claim in place. Live smoothed RTT is never advertised in a route or claim.
 
 `Chain` ends loops through links that exchange no routes.
 A routing node appends its `Relay` to the `Chain` of a claim it takes from a link without routes, and of one it sends over such a link, unless the `Chain` already ends with it or the claim is its own and names it.
@@ -708,6 +725,8 @@ Claim {
   Priority (8),
   Chain Count (i),        ; 0..=31
   Relay (i) ...,          ; non-zero
+  Hops (opt(i)),          ; 0 = unknown, otherwise physical links + 1 (at most 33)
+  Min RTT (opt(i)),       ; 0 = unknown, otherwise ms + 1
 }
 
 CLAIM_FLOOR Message {
@@ -750,6 +769,7 @@ ROUTE Message {
   Flags (8),              ; 0x1 = Marked, 0x2 = Draining
   Priority (8),
   Cost (i),
+  Min RTT (opt(i)),       ; 0 = unknown, otherwise ms + 1
 }
 
 Hop {
@@ -990,6 +1010,7 @@ This document has no IANA actions.
 ## kixel-00 (in progress)
 {:numbered="false"}
 
+- Appended `Min RTT` to `ROUTE` and `Hops` and `Min RTT` to claims.
 - Appended `Min RTT` to `PROBE`.
 - Initial version.
 - Specified the QMux revisions offered over TLS and WebSocket.

@@ -487,8 +487,10 @@ impl Router {
         touched: &mut BTreeMap<Broadcast, Change>,
     ) {
         for (broadcast, change) in changes {
+            let mut baseline = None;
             let change = match change {
                 Change::Live(claim) => {
+                    baseline = claim.min_rtt;
                     let Some(change) = self.taken(from, &broadcast, &claim) else { continue };
                     change
                 }
@@ -498,7 +500,10 @@ impl Router {
             let Some(peer) = self.peers.get_mut(&from) else { continue };
             match change {
                 Change::Live(claim) => {
-                    peer.given.entry(broadcast.0.clone()).or_default().insert(broadcast.1.clone(), claim.clone());
+                    // Keep the pre-link baseline for a later refresh, even while the link is unknown.
+                    let mut given = claim.clone();
+                    given.min_rtt = baseline;
+                    peer.given.entry(broadcast.0.clone()).or_default().insert(broadcast.1.clone(), given);
                     if let Some(was) = self.givers.entry(broadcast.clone()).or_default().insert(from, claim.clone()) {
                         self.copies.release(&broadcast, &was, Holder::Peer(from));
                     }

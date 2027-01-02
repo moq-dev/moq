@@ -474,6 +474,11 @@ impl Router {
         if self.is_from(peer, source) {
             return None;
         }
+        if let Some(hops) = claim.hops {
+            if hops as usize > kixel_route::MAX_HOPS {
+                return None;
+            }
+        }
         let claim = claim.exported(self.me().relay, self.stamps(origin, &claim), state.port.upstream)?;
         Some(Stand { claim, from })
     }

@@ -178,6 +178,7 @@ pub struct Session {
     /// It exchanges routes, and is trusted with all of them.
     pub(crate) is_routing: bool,
     cost: u64,
+    min_rtt: Option<u64>,
     priority: i8,
     /// Whether the peer says, and is told, that what is announced has no way to it just now.
     reach: bool,
@@ -409,6 +410,7 @@ impl Session {
             pinned: None,
             is_routing: false,
             cost,
+            min_rtt: None,
             priority,
             reach,
             grants: owned,
@@ -1261,10 +1263,19 @@ impl Session {
         self.connect(node, cost, origin);
     }
 
+    /// Supply the transport's windowed baseline in milliseconds, before or after setup.
+    pub fn set_min_rtt(&mut self, origin: &mut Origin, min_rtt: Option<u64>) {
+        self.min_rtt = min_rtt;
+        if let Some(peer) = self.peer {
+            origin.routes.set_min_rtt(peer, min_rtt);
+        }
+    }
+
     /// The peer is one of the routes' from now on. `cost` is what it says that the way to it costs.
     fn connect(&mut self, node: Option<NodeName>, cost: Option<u64>, origin: &mut Origin) {
         self.is_routing = node.is_some();
         let port = Port {
+            min_rtt: self.min_rtt,
             // What was set here counts, or else what the peer says.
             cost: if self.cost > 0 { self.cost } else { cost.unwrap_or(0) },
             priority: self.priority,

@@ -36,3 +36,8 @@ fn exclusion_checks() {
 fn exclusion_faults() {
 	cases::agree("exclusion_faults", route_cases::exclusion_faults);
 }
+
+#[test]
+fn physical_links_agree_across_marked_and_unmarked_routes() {
+	assert_eq!(route_cases::path_checks(), 0);
+}

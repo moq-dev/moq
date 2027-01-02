@@ -207,6 +207,7 @@ fn decode_offer(r: &mut Decoder<'_>) -> Result<Offer, DecodeError> {
 	let priority = super::priority::from_wire(r.u8()?);
 	let cost = r.varint()?;
 	Ok(Offer {
+		min_rtt: None,
 		path: path.into(),
 		draining: flags & DRAINING != 0,
 		priority,
@@ -264,6 +265,8 @@ fn decode_claim(r: &mut Decoder<'_>, epoch: u64) -> Result<Claim, DecodeError> {
 		chain.push(crate::NodeId::new(r.varint()?).ok_or(DecodeError::InvalidValue)?);
 	}
 	Ok(Claim {
+		min_rtt: None,
+		hops: None,
 		item: Attr::new(epoch).with_above(above),
 		cost,
 		priority,

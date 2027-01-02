@@ -11,6 +11,12 @@ open import Relation.Binary.PropositionalEquality using (_≡_; refl)
 
 open import Named
 
+_ : physical false 1 ≡ 1
+_ = refl
+
+_ : physical true 2 ≡ 1
+_ = refl
+
 _ : extend (link true 0 0 false (4 ∷ []) ([]) true false true 0) (1 , 1001) (valid (route tt false 0 0 false [] []))
   ≡ valid (route tt false 0 0 true ((1 , 1001) ∷ []) (0 ∷ []))
 _ = refl

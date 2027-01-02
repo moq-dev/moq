@@ -515,6 +515,14 @@ impl RouteNode {
         }
     }
 
+    /// Update the link measurement without interrupting the peer's routes.
+    pub fn set_min_rtt(&mut self, peer: PeerId, min_rtt: Option<u64>) {
+        if let Some(peer) = self.peers.get(&peer.0) {
+            self.node.set_min_rtt(peer.key, min_rtt);
+            self.settle();
+        }
+    }
+
     /// Take what the router now serves through each peer. The node filtered what they gave, so any of it may be served.
     pub(crate) fn confirm(&mut self)
         ensures { specs.Keeps self.old self.new }

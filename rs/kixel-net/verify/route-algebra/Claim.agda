@@ -169,3 +169,20 @@ policy = record
   }
 
 open Rule policy public
+
+-- A claim accounts for its path to the publisher and the route to the
+-- announcer exactly once. Absence of either baseline is absorbing.
+over-path : Measurements → ℕ → Maybe ℕ → Measurements
+over-path (h , r) n s = more h , sum r s
+  where
+  more : Maybe ℕ → Maybe ℕ
+  more nothing = nothing
+  more (just count) = just (count + n)
+
+  sum : Maybe ℕ → Maybe ℕ → Maybe ℕ
+  sum (just a) (just b) = just (if a + b ≤ᵇ 4611686018427387903 then a + b else 4611686018427387903)
+  sum _ _ = nothing
+
+claim-independent : ∀ a b x y x′ y′ →
+  proj₁ (observed _≟ᵣ_ _⊕_ (a , x) (b , y)) ≡ proj₁ (observed _≟ᵣ_ _⊕_ (a , x′) (b , y′))
+claim-independent = independent _≟ᵣ_ _⊕_

@@ -119,6 +119,7 @@ exports = [
     "moq_host::session::impl-Session::resumed",
     "moq_host::session::impl-Session::route",
     "moq_host::session::impl-Session::route_next",
+    "moq_host::session::impl-Session::set_min_rtt",
     "moq_host::session::impl-Session::set_uni_limit",
     "moq_host::session::impl-Session::list",
     "moq_host::session::impl-Session::new",

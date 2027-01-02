@@ -411,6 +411,8 @@ fn path() -> Path {
 
 fn claim(cost: u64) -> Claim {
     Claim {
+        min_rtt: Some(0),
+        hops: Some(0),
         item: Attr { epoch: 0, above: 0 },
         cost,
         priority: 0,
@@ -952,6 +954,7 @@ impl Parts {
 
     fn connect(&mut self) -> Option<u64> {
         let port = Port {
+            min_rtt: Some(0),
             cost: 1,
             priority: 0,
             upstream: false,

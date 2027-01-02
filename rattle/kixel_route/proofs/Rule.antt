@@ -11,9 +11,9 @@ use Rattle.kixel_route.crate.needs as needs
 from Rattle.kixel_net.types use node-NodeId as NodeId
 from Rattle.kixel_route.specs.Rule use
     Known, Link, NoLoop, Once, Walk, added, arrive, claim_cmp, crossed, crosses, ends_with, extend, fresh, held, is_via,
-    last, on_chain, onward, over, adopted, exported, route_cmp, seed, stamped, starts, takes, visits
+    last, on_chain, onward, over, adopted, exported, route_cmp, seed, stamped, starts, takes, visits, claim_order, route_order, hops
 from Rattle.kixel_route.types use
-    claim-Claim as Claim, offer-Hop as Hop, offer-NodeName as NodeName, offer-Offer as Offer
+    claim-Claim as Claim, offer-Best as Best, offer-Hop as Hop, offer-NodeName as NodeName, offer-Offer as Offer
 from RattleGenerated.Prelude use None, Option, Some, inl, inr
 from RattleIntegers.Integer use ℤ
 from RattleOwnership.References use RefValue
@@ -24,6 +24,20 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use none, some
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Selection sees the same key for every measurement, including unknown.
+pub route-observations : (best : Best) (current baseline : Option ℕ)
+    → route_order (record best { offer = record best.offer { min_rtt = baseline } }) current ≡ route_order best current
+route-observations best current baseline = refl
+
+pub claim-observations : (claim : Claim) (route : Option (RefValue Offer)) (origin : NodeName) (count baseline : Option ℕ)
+    → claim_order (record claim { hops = count; min_rtt = baseline }) route origin ≡ claim_order claim route origin
+claim-observations claim None origin count baseline = refl
+claim-observations claim (Some route) origin count baseline = refl
+
+-- Both local identities have a free path even though the marked one has a second entry.
+pub own-links : (me origin : NodeName) → hops (held me 0 (seed origin)) ≡ 0
+own-links me origin = refl
 
 -- ---- The last of a list
 
@@ -132,7 +146,7 @@ walk-is-short _ (crossed link me route next walk plain is) =
 abbrev pub offers-then : (you me : NodeName) (session : ℕ) (link : Link) → Offer → Option Offer
 offers-then you me session link route = elim (onward route you session me.relay.id link.marked_there) [
   | None ↦ None
-  | Some offer ↦ elim (arrive link.known link.cost link.priority link.marked_here link.drains offer) [
+  | Some offer ↦ elim (arrive link.known link.cost link.priority link.marked_here link.drains link.min_rtt offer) [
     | None ↦ None
     | Some taken ↦ Some (held me link.session taken)
   ]

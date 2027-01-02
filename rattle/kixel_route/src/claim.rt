@@ -43,6 +43,10 @@ pub struct Claim {
     pub item: Attr,
     /// From the announcing node to the publisher: 0 for its own endpoint.
     pub cost: Metric,
+    /// Physical links to the publisher, unknown through a legacy peer.
+    pub hops: Option<u8>,
+    /// Sum of link minimum RTTs in milliseconds, unknown if any link did not report.
+    pub min_rtt: Option<u64>,
     /// The lowest link priority between the two.
     pub priority: i8,
     /// The way to the publisher crosses a draining session.
@@ -103,6 +107,8 @@ impl Claim {
         Claim {
             item: self.item,
             cost,
+            hops: further(self.hops, route.hops()),
+            min_rtt: rtt(self.min_rtt, route.min_rtt),
             priority,
             draining,
             unavailable: self.unavailable,
@@ -153,7 +159,8 @@ impl Claim {
     /// appended, names a relay twice or reaches the longest path.
     pub fn adopted(&self, me: Id, forwards: bool, port: &Port) -> Option<Claim>
         ensures {
-            result ≡ specs.adopted self.now me forwards port.now.cost port.now.priority port.now.upstream
+            result ≡ specs.across port.now.cost port.now.min_rtt
+                (specs.adopted self.now me forwards port.now.cost port.now.priority port.now.upstream)
         }
     {
         if !takes(&self.chain, me, forwards) {
@@ -162,6 +169,16 @@ impl Claim {
         let mut claim = self.clone();
         // Saturating, so a claim's cost never decides whether it can serve.
         claim.cost = added(claim.cost, port.cost);
+        // Free filings are in-process. Even a zero-millisecond network link counts once.
+        if port.cost != 0 {
+            if let Some(hops) = claim.hops {
+                if hops as usize >= MAX_HOPS {
+                    return None;
+                }
+            }
+            claim.hops = further(claim.hops, 1);
+            claim.min_rtt = rtt(claim.min_rtt, port.min_rtt);
+        }
         if port.priority < claim.priority {
             claim.priority = port.priority;
         }
@@ -169,6 +186,19 @@ impl Claim {
         stamp(&mut claim.chain, me, forwards);
         Some(claim)
     }
+}
+
+/// Combine only complete baselines, saturating at the wire ceiling.
+pub fn rtt(one: Option<u64>, other: Option<u64>) -> Option<u64>
+    ensures { result ≡ specs.rtt one other }
+{
+    Some(added(one?, other?))
+}
+
+fn further(hops: Option<u8>, links: u8) -> Option<u8>
+    ensures { result ≡ specs.further hops links }
+{
+    Some(hops?.saturating_add(links))
 }
 
 /// The sum of two costs, which saturates at the highest that a claim carries.

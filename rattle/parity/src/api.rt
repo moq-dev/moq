@@ -29,7 +29,7 @@ pub fn nanos(at: Instant) -> u64 {
 }
 
 pub fn offer(path: Vec<Hop>, draining: bool, priority: i8, cost: u64, marked: bool) -> Offer {
-    Offer { path, draining, priority, cost, marked }
+    Offer { min_rtt: None, path, draining, priority, cost, marked }
 }
 
 pub fn ancestors(path: &Path) -> Vec<Path> {
@@ -227,6 +227,10 @@ impl Hub {
 
     pub fn leave(&mut self, key: u64) {
         self.node.leave(key);
+    }
+
+    pub fn set_min_rtt(&mut self, key: u64, min_rtt: Option<u64>) {
+        self.node.set_min_rtt(key, min_rtt);
     }
 
     pub fn stale(&mut self, key: u64, stale: bool) {

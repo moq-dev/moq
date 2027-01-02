@@ -979,6 +979,7 @@ impl Parts {
             Event::Ready { node, declared } => {
                 let is_routing = node.is_some();
                 let port = Port {
+                    min_rtt: None,
                     // What was set here counts, or else what the peer says.
                     cost: if link.cost > 0 { link.cost } else { declared.cost.unwrap_or(0) },
                     priority: 0,
@@ -2692,6 +2693,8 @@ pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_
     let Ok(path) = Path::new("cam") else { return false };
     let identity = minted(1);
     let claim = Claim {
+        min_rtt: None,
+        hops: None,
         item: Attr { epoch: 0, above: 0 },
         cost: 1,
         priority: 0,
@@ -2708,7 +2711,7 @@ pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_
         };
         routes.announce(route);
     } else {
-        let port = Port { cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Endpoint };
+        let port = Port { min_rtt: None, cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Endpoint };
         let Ok(connected) = routes.connect(port, Grants { publish: scope, subscribe: scope }) else {
             routes.revoke_scope(scope);
             return false;
@@ -2868,6 +2871,8 @@ pub fn feed_bounded_below_live_key_check() -> bool {
     };
     let identity = minted(1);
     let claim = Claim {
+        min_rtt: None,
+        hops: None,
         item: Attr { epoch: 0, above: 0 },
         cost: 1,
         priority: 0,
@@ -2876,7 +2881,7 @@ pub fn feed_bounded_below_live_key_check() -> bool {
         chain: Vec::new(),
         marked: false,
     };
-    let port = Port { cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Endpoint };
+    let port = Port { min_rtt: None, cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Endpoint };
     let Ok(peer) = routes.connect(port, Grants { publish: scope, subscribe: scope }) else {
         routes.revoke_scope(scope);
         return false;
@@ -2997,6 +3002,8 @@ pub fn feed_position_end_check() -> bool {
     };
     let identity = minted(1);
     let claim = Claim {
+        min_rtt: None,
+        hops: None,
         item: Attr { epoch: 0, above: 0 },
         cost: 1,
         priority: 0,
@@ -3005,7 +3012,7 @@ pub fn feed_position_end_check() -> bool {
         chain: Vec::new(),
         marked: false,
     };
-    let port = Port { cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Endpoint };
+    let port = Port { min_rtt: None, cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Endpoint };
     let Ok(peer) = routes.connect(port, Grants { publish: scope, subscribe: scope }) else {
         routes.revoke_scope(scope);
         return false;

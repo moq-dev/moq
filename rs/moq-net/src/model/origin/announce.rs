@@ -968,6 +968,8 @@ impl OwnClaims {
 		// Only a route published here has crossed no node.
 		let learned = !route.hops.is_empty();
 		let claim = Claim {
+			min_rtt: (!learned).then_some(0),
+			hops: (!learned).then_some(0),
 			// Filed at a grant prefix beneath the prefix it claims, it is shown no higher.
 			item: Attr::new(route.epoch).with_above(route.lane.above.into()),
 			cost: route.cost.value(),

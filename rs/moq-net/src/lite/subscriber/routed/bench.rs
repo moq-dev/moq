@@ -279,6 +279,8 @@ impl ClaimBench {
 			suffix: PathRef::literal(path),
 			identity,
 			claim: Claim {
+				min_rtt: None,
+				hops: None,
 				item: Attr::new(0).with_above(above),
 				cost: 0,
 				priority: i8::MAX,

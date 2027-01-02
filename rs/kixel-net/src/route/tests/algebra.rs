@@ -83,6 +83,7 @@ fn penalty(priority: i8) -> i16 {
 
 fn port(rng: &mut Rng, role: Role) -> Port {
 	Port {
+		min_rtt: None,
 		cost: 1 + rng.below(4),
 		priority: rng.pick(&PRIORITIES),
 		upstream: rng.one_in(3),
@@ -213,6 +214,7 @@ fn learned(rng: &mut Rng, neighbour: NodeName) -> Offer {
 		}
 	}
 	Offer {
+		min_rtt: None,
 		path: path.into(),
 		draining: rng.one_in(4),
 		priority: rng.pick(&PRIORITIES),
@@ -439,11 +441,37 @@ fn route_vectors() -> String {
 		 open import Relation.Binary.PropositionalEquality using (_≡_; refl)\n\n\
 		 open import Named\n",
 	);
+	let mut samples = Rng(1);
+	let near = NodeName::new(Id::new(2).unwrap());
+	let sample_port = port(&mut samples, Role::Routing(near));
+	for origin in [near, marked(near)] {
+		let own = Offer::own(near, origin, false).unwrap();
+		let received = State::default()
+			.here()
+			.arrive(
+				&Port {
+					cost: 1,
+					..sample_port.clone()
+				},
+				false,
+				&own,
+			)
+			.unwrap();
+		writeln!(
+			out,
+			"\n_ : physical {} {} ≡ {}\n_ = refl",
+			origin.marked,
+			own.path.len(),
+			received.hops()
+		)
+		.unwrap();
+	}
 	let mut rng = Rng(0x0123_4567_89ab_cdef);
 	// The receiver's marked identity hangs off it by a free, marked link at session 0.
 	for claimed in [true, false] {
 		let state = state(&mut rng);
 		let free = Port {
+			min_rtt: None,
 			cost: 0,
 			priority: i8::MAX,
 			upstream: true,
@@ -637,6 +665,8 @@ fn chain_len(rng: &mut Rng) -> usize {
 
 fn claim(rng: &mut Rng, chain: Vec<Id>) -> Claim<Run> {
 	Claim {
+		min_rtt: None,
+		hops: None,
 		item: run(rng),
 		cost: rng.below(12),
 		priority: rng.pick(&PRIORITIES),
@@ -667,6 +697,8 @@ fn published(rng: &mut Rng) -> Holding {
 	Holding {
 		holder: NodeName::new(PUBLISHER),
 		claim: Claim {
+			min_rtt: None,
+			hops: None,
 			item: Run {
 				epoch: rng.below(3),
 				above: 0,
@@ -691,6 +723,7 @@ fn relay(rng: &mut Rng, relays: u64) -> NodeName {
 /// claim reads of it.
 fn domain_route(rng: &mut Rng, to: NodeName) -> Offer {
 	Offer {
+		min_rtt: None,
 		path: [Hop { node: to, session: 0 }].into(),
 		draining: rng.one_in(4),
 		priority: rng.pick(&PRIORITIES),
@@ -1020,6 +1053,32 @@ fn claim_vectors() -> String {
 		 open import Relation.Binary.PropositionalEquality using (_≡_; refl)\n\n\
 		 open import Claim\n",
 	);
+	let mut samples = Rng(1);
+	let mut published = claim(&mut samples, Vec::new());
+	let mut route = Offer::own(ME, ME, false).unwrap();
+	route.cost = 1;
+	let opt = |n: Option<u64>| n.map_or_else(|| "nothing".into(), |n| format!("(just {n})"));
+	for (hops, first, trunk) in [
+		(Some(1), Some(7), Some(30)),
+		(Some(0), Some(0), None),
+		(None, None, Some(9)),
+		(Some(3), Some(crate::route::MAX_COST), Some(1)),
+	] {
+		published.hops = hops;
+		published.min_rtt = first;
+		route.min_rtt = trunk;
+		let result = published.over(&route);
+		writeln!(
+			out,
+			"\n_ : over-path ({} , {}) 1 {} ≡ ({} , {})\n_ = refl",
+			opt(hops.map(u64::from)),
+			opt(first),
+			opt(trunk),
+			opt(result.hops.map(u64::from)),
+			opt(result.min_rtt)
+		)
+		.unwrap();
+	}
 	let mut rng = Rng(0x0f1e_2d3c_4b5a_6978);
 	for _ in 0..200 {
 		let to = relay(&mut rng, 8);

@@ -35,12 +35,13 @@ short_of penalty = pos 127 -ℤ pos penalty
 
 abbrev pub route : (draining : Bool) → (penalty cost : ℕ) → (marked : Bool) → List Hop → Offer
 route draining penalty cost marked path =
-    record { path = path; draining = draining; priority = short_of penalty; cost = cost; marked = marked }
+    record { path = path; draining = draining; priority = short_of penalty; cost = cost; min_rtt = Some 0; marked = marked }
 
 abbrev pub link : (cost penalty : ℕ) → (drains : Bool) → (draining : List (NodeName × Unit {0})) → Floors
     → (marked_here marked_there : Bool) → (session : ℕ) → Link
 link cost penalty drains draining floors marked_here marked_there session = record {
   cost = cost;
+  min_rtt = Some 0;
   priority = short_of penalty;
   drains = drains;
   known = knows draining [] floors;
@@ -92,8 +93,10 @@ choose from (Some one) from' (Some other) =
 
 abbrev pub claim : (epoch above : ℕ) → (draining : Bool) → (penalty cost : ℕ) → (marked : Bool) → List NodeId → Claim
 claim epoch above draining penalty cost marked chain = record {
+  hops = None;
   item = record { epoch = epoch; above = above };
   cost = cost;
+  min_rtt = None;
   priority = short_of penalty;
   draining = draining;
   unavailable = false;

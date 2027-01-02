@@ -40,6 +40,7 @@ fn route_at(session: u64, via: u64, len: usize) -> Msg<u64, u64> {
 	Msg::Route {
 		origin: node(9),
 		offer: Some(Offer {
+			min_rtt: None,
 			path: path.into(),
 			cost: len as u64,
 			priority: 0,

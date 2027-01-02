@@ -291,7 +291,9 @@ impl Discovery {
     }
 
     /// `None` if it came by way of this side before, or by way of more relays than anybody takes.
-    fn claim(&self, node: Option<NodeId>, way: Way) -> Option<Claim> {
+    fn claim(&self, node: Option<NodeId>, way: Way) -> Option<Claim>
+        ensures { (it : _) → result ≡ Some it → (it.hops ≡ None) × (it.min_rtt ≡ None) }
+    {
         let Way { hops, cost } = way;
         let mut chain = hops;
         if let Some(node) = node {
@@ -304,6 +306,8 @@ impl Discovery {
             return None;
         }
         Some(Claim {
+            min_rtt: None,
+            hops: None,
             item: Attr { epoch: 0, above: 0 },
             cost,
             priority: 0,

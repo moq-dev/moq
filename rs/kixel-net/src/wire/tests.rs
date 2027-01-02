@@ -49,6 +49,8 @@ fn path(path: &str) -> Path {
 
 fn claim() -> Claim {
 	Claim {
+		min_rtt: Some(0),
+		hops: Some(32),
 		item: Attr::new(5).with_above(1),
 		cost: 7,
 		priority: -1,
@@ -251,7 +253,7 @@ fn control_layout() {
 
 #[test]
 fn route_layout() {
-	let claims = [5, 7, 1, 0b110, 127, 1, 3];
+	let claims = [5, 7, 1, 0b110, 127, 1, 3, 33, 1];
 	let start = Route::Start {
 		path: path("a/b"),
 		identity: "i".parse().unwrap(),
@@ -282,13 +284,14 @@ fn route_layout() {
 		session,
 	};
 	let offer = Offer {
+		min_rtt: None,
 		path: [hop(1, true, 6), hop(2, false, 7)].into_iter().collect(),
 		draining: true,
 		priority: 0,
 		cost: 9,
 		marked: false,
 	};
-	golden(Route::Offer(offer), &typed(7, &[2, 1, 1, 6, 2, 0, 7, 0b10, 128, 9]));
+	golden(Route::Offer(offer), &typed(7, &[2, 1, 1, 6, 2, 0, 7, 0b10, 128, 9, 0]));
 	golden(Route::OfferEnd { id: 5 }, &typed(8, &[5]));
 	let dead = Route::Dead {
 		hop: hop(1, false, 6),
@@ -302,7 +305,7 @@ fn route_layout() {
 
 #[test]
 fn route_messages_refuse_nonsense() {
-	let refused: [(u8, &[u8]); 16] = [
+	let refused: [(u8, &[u8]); 18] = [
 		// An unknown type, and a claim of an unknown reach or none.
 		(0x0b, &[]),
 		(0x0a, &[2, 3]),
@@ -319,6 +322,9 @@ fn route_messages_refuse_nonsense() {
 		(7, &[33]),
 		(7, &[2, 1, 0, 6, 2, 1, 7, 0, 128, 9]),
 		(7, &[1, 1, 0, 6, 0b100, 128, 9]),
+		// A self-route with nonzero RTT, and a claim crossing 33 links.
+		(7, &[1, 1, 0, 0, 0, 128, 0, 2]),
+		(2, &[0, 0, 0, 0, 0, 128, 0, 34, 1]),
 		// A claim with an unknown flag, of a path not normal, above the root, and by node 0.
 		(2, &[0, 0, 0, 0, 0b1000, 128, 0]),
 		(0, &[1, b'/', 1, b'i', 0, 0, 0, 0, 0, 128, 0]),

@@ -1,20 +1,27 @@
 -- The bytes of what an Announce Stream has.
 
 from Prim.Native.Nat use ℕ, ◌≤◌
-from Rattle.moq_coding.specs use Fits, Form, IsText, flag, prefixed, varint
+from Rattle.moq_coding.specs use Fits, Form, IsText, flag, from_option, prefixed, varint
 from Rattle.moq_lite08_wire.specs.Fields use flags
 from Rattle.moq_lite08_wire.specs.Lists use Every, each
 from Rattle.moq_lite08_wire.types use announce-Add as Add, announce-Announce as Announce, announce-Claim as Claim
 from native.List use length
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub IsHops : Option ℕ → Type 0
+IsHops none = Unit {0}
+IsHops (some count) = count ≤ 32
 
 abbrev pub claim : Form → Claim → List ℕ
 claim form it =
     varint form it.epoch ++ (varint form it.cost ++ (varint form it.above
-      ++ (flags it.unavailable it.draining ∷ (it.priority ∷ []))))
+      ++ (flags it.unavailable it.draining ∷ (it.priority ∷
+          (varint form (from_option it.hops) ++ varint form (from_option it.min_rtt))))))
 
 abbrev pub IsClaim : Form → Claim → Type 0
 IsClaim form it = Fits form it.epoch × Fits form it.cost × Fits form it.above × (it.cost ≤ 0x3fffffffffffffff)
+    × Fits form (from_option it.hops) × IsHops it.hops × Fits form (from_option it.min_rtt)
 
 abbrev pub IsIdentity : List ℕ → Type 0
 IsIdentity it = (1 ≤ length it) × (length it ≤ 256)

@@ -175,9 +175,24 @@ pub struct Offer {
 	pub cost: Metric,
 	/// A marked link is on its path, so it is never sent over another.
 	pub marked: bool,
+	/// Sum of link minimum RTTs in milliseconds, unknown if any link did not report.
+	pub min_rtt: Option<u64>,
+}
+
+fn rtt(one: Option<u64>, other: Option<u64>) -> Option<u64> {
+	Some(one?.saturating_add(other?).min(MAX_COST))
 }
 
 impl Offer {
+	/// Physical links in a received route. The receiver is implicit and a marked alias adds no link.
+	pub fn hops(&self) -> u8 {
+		if self.cost == 0 {
+			return 0;
+		}
+		let alias = self.path.first().is_some_and(|hop| hop.node.marked);
+		u8::try_from(self.path.len().saturating_sub(usize::from(alias))).unwrap_or(u8::MAX)
+	}
+
 	/// Preference rank of this route offer (lower compares better).
 	pub fn rank(&self) -> Rank {
 		(self.draining, Reverse(self.priority), self.cost)
@@ -204,6 +219,7 @@ impl Offer {
 			priority: i8::MAX,
 			cost: 0,
 			marked: origin.marked,
+			min_rtt: Some(0),
 		};
 		(!(own.marked && upstream)).then_some(own)
 	}
@@ -252,6 +268,7 @@ impl Here<'_> {
 			priority: offer.priority.min(port.priority),
 			// A route no link could extend is past every other, so it is never used.
 			cost: offer.cost.checked_add(port.cost)?,
+			min_rtt: rtt(offer.min_rtt, port.min_rtt),
 			marked: offer.marked || port.upstream,
 		})
 	}
@@ -336,6 +353,10 @@ pub struct Claim<A> {
 	pub item: A,
 	/// From the announcing node to the publisher: 0 for its own endpoint.
 	pub cost: Metric,
+	/// Physical links to the publisher, unknown through a legacy peer.
+	pub hops: Option<u8>,
+	/// Sum of link minimum RTTs in milliseconds, unknown if any link did not report.
+	pub min_rtt: Option<u64>,
 	/// The lowest link priority between the two.
 	pub priority: i8,
 	/// The way to the publisher crosses a draining session.
@@ -388,6 +409,8 @@ impl<A: Item> Claim<A> {
 			draining,
 			priority,
 			cost,
+			hops: self.hops.map(|count| count.saturating_add(route.hops())),
+			min_rtt: rtt(self.min_rtt, route.min_rtt),
 			marked,
 			..self.clone()
 		}
@@ -413,18 +436,27 @@ impl<A: Item> Claim<A> {
 		self.chain.len() + usize::from(stamped) < MAX_HOPS
 	}
 
+	// Only in-process filings are free. A network link counts even at zero milliseconds.
+	fn can_cross(&self, port: &Port) -> bool {
+		port.cost == 0 || self.hops.is_none_or(|count| usize::from(count) < MAX_HOPS)
+	}
+
 	/// This claim, given by a neighbour on `port`, as relay `me` takes it: priced over the
 	/// link, marked if `port` is, and its chain naming `me` as it enters `me`'s routing
 	/// domain. `None` where `me` refuses it: the chain, with `me` appended, names a relay
 	/// twice or reaches the longest path.
 	pub fn adopted(&self, me: Id, forwards: bool, port: &Port) -> Option<Self> {
-		if !takes(&self.chain, me, forwards) {
+		if !takes(&self.chain, me, forwards) || !self.can_cross(port) {
 			return None;
 		}
 		let mut claim = self.clone();
 		// Saturating, as `model::origin`'s claim cost does, so a claim's cost never
 		// decides whether it can serve.
 		claim.cost = claim.cost.saturating_add(port.cost).min(MAX_COST);
+		if port.cost != 0 {
+			claim.hops = claim.hops.map(|count| count + 1);
+			claim.min_rtt = rtt(self.min_rtt, port.min_rtt);
+		}
 		claim.priority = claim.priority.min(port.priority);
 		claim.marked |= port.upstream;
 		stamp(&mut claim.chain, me, forwards);
@@ -881,6 +913,8 @@ pub struct Port {
 	pub reach: bool,
 	/// Neighbour role on this link.
 	pub role: Role,
+	/// Minimum RTT of this link in milliseconds.
+	pub min_rtt: Option<u64>,
 }
 
 impl Port {
@@ -2000,6 +2034,25 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.rerank(peer);
 	}
 
+	/// Refresh a live link without charging it twice or changing any rank.
+	pub fn set_min_rtt(&mut self, peer: N, min_rtt: Option<u64>) {
+		let Some(state) = self.peers.get_mut(&peer) else { return };
+		if state.port.min_rtt == min_rtt || state.port.cost == 0 {
+			return;
+		}
+		state.port.min_rtt = min_rtt;
+		for broadcast in state.broadcasts() {
+			let given = state.given(&broadcast).expect("held by peer");
+			let claim = self
+				.givers
+				.get_mut(&broadcast)
+				.and_then(|givers| givers.get_mut(&peer))
+				.expect("indexed giver");
+			claim.min_rtt = rtt(given.min_rtt, min_rtt);
+		}
+		self.rerank(peer);
+	}
+
 	/// This node is leaving its session with `peer`: every route and claim `peer` gave ranks as
 	/// draining here, and every route this node offers over that session is offered as draining,
 	/// so readers at both ends move to a successor's routes as they land. A successor session
@@ -2817,6 +2870,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let flipped = was.is_some() != pick.is_some();
 		let moved = was.map(|best| best.offer.rank()) != pick.as_ref().map(|best| best.offer.rank());
 		// Every claim shown through the route carries its mark, whatever the rank.
+		let metrics_changed = was.zip(pick.as_ref()).is_some_and(|(was, pick)| {
+			was.offer.min_rtt != pick.offer.min_rtt || was.offer.hops() != pick.offer.hops()
+		});
 		let remarked = (was.zip(pick.as_ref())).is_some_and(|(was, pick)| was.offer.marked != pick.offer.marked);
 		match &pick {
 			Some(best) if best.offer.marked => _ = self.marks.insert(origin),
@@ -2835,7 +2891,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		{
 			self.count(known.items.len());
 			self.dirty.extend(known.items.keys().cloned());
-		} else if moved && let Some(mut ranked) = self.ranked.remove(&origin) {
+		} else if (moved || metrics_changed)
+			&& let Some(mut ranked) = self.ranked.remove(&origin)
+		{
 			self.count(ranked.len());
 			ranked.retain(|broadcast| self.shared(broadcast) || self.watched(&broadcast.0));
 			self.dirty.extend(ranked.iter().cloned());
@@ -3583,6 +3641,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	) {
 		for (broadcast, change) in changes {
 			self.visit();
+			let mut baseline = None;
 			let change = match change {
 				Change::Live(claim) if !takes(&claim.chain, self.me.relay, self.forwards) => {
 					if let Some(log) = &mut self.log {
@@ -3590,10 +3649,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					}
 					Change::Lost
 				}
+				Change::Live(claim) if !claim.can_cross(&self.peers[&from].port) => Change::Lost,
 				Change::Live(claim) => {
 					let peer = &self.peers[&from];
 					let had = peer.given(&broadcast).map(|had| precedence(&had.item));
 					// Adopted before anything reads its mark, which the link it came over may set.
+					baseline = claim.min_rtt;
 					let mut claim = claim.adopted(self.me.relay, self.forwards, &peer.port).expect("taken");
 					if self.forwards && peer.port.client() {
 						claim.chain.rotate_right(1);
@@ -3623,7 +3684,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			match change {
 				Change::Live(claim) => {
 					let claims = peer.given.entry(broadcast.0.clone()).or_default();
-					claims.insert(broadcast.1.clone(), claim.clone());
+					// Keep the pre-link baseline for a later refresh, even while the link is unknown.
+					let mut given = claim.clone();
+					given.min_rtt = baseline;
+					claims.insert(broadcast.1.clone(), given);
 					let givers = self.givers.entry(broadcast.clone()).or_default();
 					let holder = Holder::Peer(from);
 					if let Some(was) = givers.insert(from, claim.clone()).and_then(|was| given_of(&was)) {
@@ -4851,6 +4915,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				}
 			}
 		};
+		if claim.hops.is_some_and(|n| usize::from(n) > MAX_HOPS) {
+			return None;
+		}
 		let claim = claim.exported(self.me.relay, self.stamps(origin, &claim), port.upstream)?;
 		Some(Stand {
 			claim,
@@ -5281,10 +5348,14 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			for (path, claims) in &state.given {
 				assert!(!claims.is_empty());
 				for (id, claim) in claims {
+					let mut claim = claim.clone();
+					if state.port.cost != 0 {
+						claim.min_rtt = rtt(claim.min_rtt, state.port.min_rtt);
+					}
 					givers
 						.entry((path.clone(), id.clone()))
 						.or_default()
-						.insert(*peer, claim.clone());
+						.insert(*peer, claim);
 				}
 			}
 			if state.routing().is_none() {

@@ -106,6 +106,7 @@ impl RouteRelay {
 				// The peer answered what the node asks it for.
 				receive.recv(crate::route::node::Msg::Edited).unwrap();
 				let offer = crate::route::relay::Offer {
+					min_rtt: None,
 					path: [crate::route::relay::Hop {
 						node: origin,
 						session: 0,
@@ -357,6 +358,7 @@ impl RouteAsker {
 		relay.recv(crate::route::node::Msg::Edited).unwrap();
 		let hop = crate::route::relay::Hop { node: far, session: 0 };
 		let offer = crate::route::relay::Offer {
+			min_rtt: None,
 			path: [hop].into(),
 			draining: false,
 			priority: i8::MAX,

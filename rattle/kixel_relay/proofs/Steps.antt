@@ -160,6 +160,13 @@ same-path (x ∷ a) (y ∷ b) is =
     let rest = same-path {𝓁} a b one.1 in
     λ i. first i ∷ rest i
 
+rtt-same {𝓁} : (one other : Option ℕ)
+    → (option-Option-impl-PartialEq-members {𝓁} ℕ (cmp-scalars-impl-PartialEq-for-u64-members {𝓁})).eq one other ≡ true → one ≡ other
+rtt-same None None is = refl
+rtt-same None (Some other) is = absurd (grind only is)
+rtt-same (Some one) None is = absurd (grind only is)
+rtt-same (Some one) (Some other) is = ap Some (same-nat {𝓁} one other (each-true _ true is).0)
+
 best-same {𝓁} : (one other : Best) → (offer-Best-impl-PartialEq-members {𝓁}).eq one other ≡ true → one ≡ other
 best-same one other is =
     let all = each-true _ _ is in
@@ -169,14 +176,15 @@ best-same one other is =
     let draining = each-true _ _ offer.1 in
     let priority = each-true _ _ draining.1 in
     let cost = each-true _ _ priority.1 in
-    let marked = each-true _ true cost.1 in
+    let marked = each-true _ _ cost.1 in
+    let baseline = rtt-same {𝓁} one.offer.min_rtt other.offer.min_rtt (each-true _ true marked.1).0 in
     let its = same-bool {𝓁} one.offer.draining other.offer.draining draining.0 in
     let lowest = same-int {𝓁} one.offer.priority other.offer.priority priority.0 in
     let sum = same-nat {𝓁} one.offer.cost other.offer.cost cost.0 in
     let mark = same-bool {𝓁} one.offer.marked other.offer.marked marked.0 in
     λ i. record {
       via = via i;
-      offer = record { path = path i; draining = its i; priority = lowest i; cost = sum i; marked = mark i };
+      offer = record { path = path i; draining = its i; priority = lowest i; cost = sum i; marked = mark i; min_rtt = baseline i };
     }
 
 maybe-same {𝓁} : (one other : Option Best)
@@ -188,7 +196,7 @@ maybe-same (Some one) (Some other) is = ap Some (best-same {𝓁} one other (eac
 
 cloned {𝓁} : (it clone : Best) → (offer-Best-impl-Clone-members {𝓁}).is_clone it clone → clone ≡ it
 cloned it clone is =
-    let offer : clone.offer ≡ it.offer = is.0.offer.1 (equal_clones) in
+    let offer : clone.offer ≡ it.offer = is.0.offer.1 (equal_clones, λ a b equal. equal.1 (λ x y same. same)) in
     λ i. record { via = is.0.via i; offer = offer i }
 
 pub routes-impl-Router-reselect-returns-then-eq {𝓁} : needs.routes-impl-Router-reselect-returns-then-eq-goal {𝓁}
@@ -258,10 +266,10 @@ each-push : {A : Type 0} {P : A → Type 0} (list : List A) (it : A) → Each P 
 each-push [] it all more = (more, tt)
 each-push (first ∷ rest) it all more = (all.0, each-push rest it all.1 more)
 
-arrive-held : (me : ℕ) (known : Known) (cost : ℕ) (priority : ℤ) (marks drains : Bool) (offer next : Offer) (via : ℕ)
-    → arrive known cost priority marks drains offer ≡ Some next → crosses me offer.path ≡ false
+arrive-held : (me : ℕ) (known : Known) (cost : ℕ) (priority : ℤ) (marks drains : Bool) (baseline : Option ℕ) (offer next : Offer) (via : ℕ)
+    → arrive known cost priority marks drains baseline offer ≡ Some next → crosses me offer.path ≡ false
     → Held me (record { via = via; offer = next })
-arrive-held me known cost priority marks drains offer next via is apart = grind only (is, apart)
+arrive-held me known cost priority marks drains baseline offer next via is apart = grind only (is, apart)
 
 pub routes-impl-Router-usable-offers-init {𝓁} : needs.routes-impl-Router-usable-offers-init-goal {𝓁}
 routes-impl-Router-usable-offers-init known =
@@ -293,10 +301,10 @@ routes-impl-Router-usable-offers-preserved-3 known =
     let apart = subst (Each (λ (it : ℕ × Heard). Apart me it.1.offer)) parts apart in
     let found : lookup (nat_cmp it.0.now) (entries router.peers) ≡ Some peer =
       sym known.get-peer.ensures.value ∙ ap seen known.in-Some-get.is in
-    let arrive : known.arrive.result ≡ arrive what peer.port.cost peer.port.priority peer.port.upstream known.demoted.result it.1.now.offer =
+    let arrive : known.arrive.result ≡ arrive what peer.port.cost peer.port.priority peer.port.upstream known.demoted.result peer.port.min_rtt it.1.now.offer =
       known.arrive.ensures.value
       ∙ ap (λ nobody. arrive (knows nobody router.dead router.closed) peer.port.cost peer.port.priority peer.port.upstream
-          known.demoted.result it.1.now.offer) known.new-nobody.ensures.value in
+          known.demoted.result peer.port.min_rtt it.1.now.offer) known.new-nobody.ensures.value in
     let arrived : arrives what router.peers (it.0.now, it.1.now) ≡ known.arrive.result =
       grind only (known.if-ended.is, found, known.demoted.ensures.value, arrive) in
     let now : known.offers.usable ++ with_via it.0.now known.arrive.result (step known.borrow-next.new.left)
@@ -313,7 +321,7 @@ routes-impl-Router-usable-offers-preserved-3 known =
              ∙ ap (λ it'. known.offers.usable ++ with_via it.0.now it' (step known.borrow-next.new.left)) (sym way.in-Some-arrive.is)
              ∙ now,
            subst⁻¹ (Each (Held me)) new (each-push known.offers.usable best holds
-             (arrive-held me what _ _ _ _ it.1.now.offer best.offer it.0.now (sym arrive ∙ way.in-Some-arrive.is) apart.0.0)),
+             (arrive-held me what _ _ _ _ _ it.1.now.offer best.offer it.0.now (sym arrive ∙ way.in-Some-arrive.is) apart.0.0)),
            apart.1, left)
       | inr way ↦
           (ap (λ usable. usable ++ step known.borrow-next.new.left) way.usable-is

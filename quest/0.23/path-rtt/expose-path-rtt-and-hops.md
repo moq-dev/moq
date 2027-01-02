@@ -49,7 +49,6 @@ Public API: additive `min_rtt` and `hops` on `moq_net::origin::RouteMeta` / `bro
 
 ## Required
 
-- [Propagate non-ranking min_rtt and hops through ROUTE and CLAIM](/quest/0.23/path-rtt/route-min-rtt-and-hops.md) - provides wire & Rattle/Rust/JS `Claim` `(min_rtt, hops)` propagation
 - [Dynamic revocable origin::Scope in moq-net and @moq/net model](/quest/0.23/origin-scope/model.md) - introduces `origin::RouteMeta` / `Origin.RouteMeta` across Rust and JS on top of the Rattle cutovers
 
 ## Related

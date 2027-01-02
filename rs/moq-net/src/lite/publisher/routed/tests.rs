@@ -1225,6 +1225,7 @@ fn withdrawn_claims_give_back_their_room() {
 fn withdrawn_routed_claims_give_back_their_room() {
 	let origin = Hop::new(1).unwrap().produce();
 	let port = crate::route::relay::Port {
+		min_rtt: None,
 		cost: 1,
 		priority: 0,
 		upstream: false,
@@ -1827,6 +1828,8 @@ fn a_claim_told_before_the_origin_holds_it_is_judged_once_it_does() {
 	let reader = origin.consume().scope_exact("", &[path("room/a/b")]).unwrap();
 	let (mut answer, mut writer, mut peer) = running(reader);
 	let claim = crate::route::node::Claim {
+		min_rtt: None,
+		hops: None,
 		item: crate::route::node::Attr::new(0).with_above(1),
 		cost: 0,
 		priority: 0,

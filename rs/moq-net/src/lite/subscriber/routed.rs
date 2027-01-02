@@ -355,6 +355,7 @@ impl Routed {
 			None => relay::Role::Scoped(Vec::new()),
 		};
 		let port = relay::Port {
+			min_rtt: None,
 			// A zero-cost link never reaches here: SETUP refuses it on lite-07.
 			cost: link_cost.max(1),
 			priority: subscriber.origin.priority().value(),

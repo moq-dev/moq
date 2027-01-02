@@ -232,6 +232,8 @@ adopts-ours me it epoch above cost penalty marks drains key once fits = by (on_c
     next = record {
       item = it.item;
       cost = added it.cost cost;
+      hops = it.hops;
+      min_rtt = it.min_rtt;
       priority = cond (ltb_ℤ (short_of penalty) it.priority) (short_of penalty) it.priority;
       draining = it.draining;
       unavailable = it.unavailable;
@@ -320,6 +322,8 @@ grant-is-agda me giver it claimant its-key epoch above cost penalty lowered mark
     let given : Claim = record {
       item = record { epoch = it.item.epoch; above = it.item.above + lowered };
       cost = it.cost;
+      hops = it.hops;
+      min_rtt = it.min_rtt;
       priority = it.priority;
       draining = it.draining;
       unavailable = it.unavailable;
@@ -347,6 +351,8 @@ grant-is-agda me giver it claimant its-key epoch above cost penalty lowered mark
     told-as = record {
       item = it.item;
       cost = it.cost;
+      hops = it.hops;
+      min_rtt = it.min_rtt;
       priority = it.priority;
       draining = it.draining;
       unavailable = it.unavailable;
@@ -458,6 +464,8 @@ adopted-is-ranked me given epoch above cost penalty marks drains key it is =
     next = record {
       item = given.item;
       cost = added given.cost cost;
+      hops = given.hops;
+      min_rtt = given.min_rtt;
       priority = cond (ltb_ℤ (short_of penalty) given.priority) (short_of penalty) given.priority;
       draining = given.draining;
       unavailable = given.unavailable;

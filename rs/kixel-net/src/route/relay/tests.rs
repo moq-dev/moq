@@ -17,6 +17,7 @@ fn node(relay: u64) -> NodeName {
 
 fn port(role: Role) -> Port {
 	Port {
+		min_rtt: None,
 		cost: 1,
 		priority: 0,
 		upstream: false,
@@ -72,6 +73,7 @@ fn hop(node: NodeName, session: u64) -> Hop {
 /// A route to `origin` along `path`.
 fn along<A>(origin: NodeName, path: Vec<Hop>, cost: Metric, marked: bool) -> Msg<u64, A> {
 	let offer = Offer {
+		min_rtt: None,
 		path: path.into(),
 		draining: false,
 		priority: i8::MAX,
@@ -149,6 +151,8 @@ fn connect<A: Item>(router: &mut Router<usize, u64, A>, peer: usize, port: Port)
 
 fn alive<A>(item: A, cost: Metric) -> Change<A> {
 	Change::Live(Claim {
+		min_rtt: None,
+		hops: None,
 		item,
 		cost,
 		priority: i8::MAX,
@@ -2067,3 +2071,140 @@ mod copies;
 mod exports;
 mod limits;
 mod reach;
+
+fn measured(hops: Option<u8>, min_rtt: Option<u64>) -> Claim<u64> {
+	let Change::Live(mut claim) = live(0) else {
+		unreachable!()
+	};
+	claim.hops = hops;
+	claim.min_rtt = min_rtt;
+	claim
+}
+
+#[test]
+fn path_measurements_never_break_a_tie() {
+	let origin = node(2);
+	let mut offer = Offer::own(origin, origin, false).unwrap();
+	offer.cost = 1;
+	let base = measured(None, None);
+	let joined = claim_order(&base, Some(&offer), origin);
+	let rank = offer.rank();
+	for min_rtt in [None, Some(0), Some(90), Some(MAX_COST)] {
+		offer.min_rtt = min_rtt;
+		assert_eq!(offer.rank(), rank);
+		for hops in [None, Some(0), Some(1), Some(32)] {
+			let claim = measured(hops, min_rtt);
+			assert_eq!(claim.rank(), base.rank());
+			assert_eq!(claim_order(&claim, None, origin), claim_order(&base, None, origin));
+			assert_eq!(claim_order(&claim, Some(&offer), origin), joined);
+		}
+	}
+}
+
+#[test]
+fn remote_trunk_restates_rtt_and_equal_cost_detours() {
+	// A publisher is 7 ms from ingest 2. Edge 1 tells a viewer over a scoped link.
+	let mut edge = relay(1);
+	let origin = node(2);
+	connect(
+		&mut edge,
+		2,
+		Port {
+			min_rtt: Some(30),
+			cost: 2,
+			..port(Role::Routing(origin))
+		},
+	);
+	connect(
+		&mut edge,
+		3,
+		Port {
+			min_rtt: Some(40),
+			..port(Role::Routing(node(3)))
+		},
+	);
+	open(&mut edge, 4, Role::Scoped(vec![p(ROOT)]));
+	edge.edit(4, asks(&[ROOT])).unwrap();
+	edge.recv(
+		2,
+		Msg::Route {
+			origin,
+			offer: Offer::own(origin, origin, false),
+		},
+	)
+	.unwrap();
+	let live = Change::Live(measured(Some(1), Some(7)));
+	edge.recv(2, claims(2, vec![at("cam", live)], 1)).unwrap();
+	let check = |edge: &mut Relay, via, hops, ms| {
+		let (peer, offer) = edge.best(origin).unwrap();
+		assert_eq!((peer, offer.cost), (via, 2));
+		let changes = told(&edge.drain(), 4);
+		let [(_, Change::Live(claim))] = &changes[..] else {
+			panic!("expected one restatement, got {changes:?}")
+		};
+		assert_eq!((claim.hops, claim.min_rtt), (Some(hops), ms));
+	};
+	check(&mut edge, 2, 2, Some(37));
+	let detour = Offer {
+		path: vec![hop(origin, 0), hop(node(3), 1)].into(),
+		cost: 1,
+		priority: i8::MAX,
+		draining: false,
+		marked: false,
+		min_rtt: Some(50),
+	};
+	edge.recv(
+		3,
+		Msg::Route {
+			origin,
+			offer: Some(detour),
+		},
+	)
+	.unwrap();
+	assert!(told(&edge.drain(), 4).is_empty());
+	edge.set_min_rtt(2, Some(90));
+	check(&mut edge, 2, 2, Some(97));
+	edge.set_min_rtt(2, None);
+	check(&mut edge, 2, 2, None);
+	edge.set_min_rtt(2, Some(90));
+	check(&mut edge, 2, 2, Some(97));
+	// Same cost, mark and baseline. Only the number of physical links changes.
+	edge.recv(2, Msg::Route { origin, offer: None }).unwrap();
+	check(&mut edge, 3, 3, Some(97));
+}
+
+#[test]
+fn refreshing_an_adopted_claim_always_starts_at_the_peer() {
+	let mut router = relay(1);
+	open(&mut router, 2, Role::Endpoint);
+	open(&mut router, 3, Role::Endpoint);
+	router.edit(3, asks(&[ROOT])).unwrap();
+	let original = Change::Live(measured(Some(1), Some(11)));
+	router.recv(2, announce(vec![at("cam", original)])).unwrap();
+	for (link, expected) in [
+		(None, None),
+		(Some(0), Some(11)),
+		(Some(10), Some(21)),
+		(Some(80), Some(91)),
+		(None, None),
+	] {
+		router.set_min_rtt(2, link);
+		let changes = told(&router.drain(), 3);
+		let [(_, Change::Live(claim))] = &changes[..] else {
+			panic!("{changes:?}")
+		};
+		assert_eq!((claim.cost, claim.hops, claim.min_rtt), (1, Some(2), expected));
+		router.set_min_rtt(2, link);
+		assert!(router.drain().is_empty());
+	}
+	let link = Port {
+		min_rtt: Some(20),
+		..port(Role::Endpoint)
+	};
+	let adopt = |claim: Claim<u64>| claim.adopted(id(1), true, &link);
+	let legacy = adopt(measured(None, None)).unwrap();
+	assert_eq!((legacy.hops, legacy.min_rtt), (None, None));
+	assert!(adopt(measured(Some(32), Some(0))).is_none());
+	let last = adopt(measured(Some(31), Some(MAX_COST - 1))).unwrap();
+	assert_eq!((last.hops, last.min_rtt), (Some(32), Some(MAX_COST)));
+}

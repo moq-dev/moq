@@ -432,8 +432,9 @@ impl Hubs {
             }
             27 => {
                 let (at, key) = self.end(script)?;
-                match script.below(6) {
+                match script.below(7) {
                     0 => self.hub(at)?.goaway(key),
+                    5 => self.hub(at)?.set_min_rtt(key, if script.one_in(4) { None } else { Some(script.number()) }),
                     1 => self.hub(at)?.stale(key, true),
                     2 => self.hub(at)?.stale(key, false),
                     3 => self.hub(at)?.leave(key),
@@ -634,6 +635,8 @@ impl Hubs {
             0 => Change::Ended,
             1 => Change::Lost,
             _ => Change::Live(Claim {
+                min_rtt: Some(0),
+                hops: Some(0),
                 item: Attr { epoch: script.one_in(5) as u64, above: if script.one_in(3) { 1 } else { 0 } },
                 cost: script.one_in(4) as u64,
                 priority: i8::MAX,

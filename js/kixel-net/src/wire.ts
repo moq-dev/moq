@@ -441,6 +441,10 @@ export interface ClaimInfo {
 	/** A later run of the same publisher has a higher one. */
 	epoch: bigint;
 	cost: bigint;
+	/** Physical links to the publisher, if every hop reports. */
+	hops?: number;
+	/** Sum of link minimum RTTs, if every hop reports. */
+	minRtt?: Duration;
 	/** How many segments above its path the claim really stands. */
 	above: number;
 	unavailable: boolean;
@@ -475,10 +479,17 @@ function decodeInfo(body: Decoder): ClaimInfo {
 	const chain = body.count(1);
 	if (chain > MAX_CHAIN) throw violation(`a chain past ${MAX_CHAIN} relays`);
 	for (let left = chain; left > 0; left--) if (body.varint() === 0n) throw violation("Node ID 0");
-	return { epoch, cost, above, unavailable: (flags & 1) !== 0, draining: (flags & 2) !== 0, priority };
+	const count = body.number(33, "a claim's Hops");
+	const hops = count ? count - 1 : undefined;
+	const ms = body.varint();
+	const minRtt = ms ? Duration.millis(saturate(ms - 1n)) : undefined;
+	return { epoch, cost, hops, minRtt, above, unavailable: (flags & 1) !== 0, draining: (flags & 2) !== 0, priority };
 }
 
 function encodeInfo(body: Encoder, info: ClaimInfo): Encoder {
+	if (info.hops !== undefined && (!Number.isInteger(info.hops) || info.hops < 0 || info.hops > 32))
+		throw new RangeError("a claim outside 0..32 hops");
+	const ms = info.minRtt && BigInt(Math.floor(info.minRtt.asMillis()));
 	const flags = (info.unavailable ? 1 : 0) | (info.draining ? 2 : 0);
 	// An edge is no relay, so its own claims have no Chain.
 	return body
@@ -487,7 +498,9 @@ function encodeInfo(body: Encoder, info: ClaimInfo): Encoder {
 		.varint(info.above)
 		.u8(flags)
 		.u8(info.priority + 128)
-		.varint(0);
+		.varint(0)
+		.varint(info.hops === undefined ? 0 : info.hops + 1)
+		.varint(ms === undefined ? 0n : (ms > MAX_COST ? MAX_COST : ms) + 1n);
 }
 
 export function decodeRoute(type: bigint, body: Decoder): Route {

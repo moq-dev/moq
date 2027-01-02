@@ -1,6 +1,7 @@
 // One service's claims over a link: what this end serves, told where the peer asks and both grants
 // allow, and what the peer serves, for whoever watches. An edge exchanges no routes.
 
+import { Duration } from "@moq/clock";
 import type { Getter } from "@moq/signals";
 import { CloseCode, LinkError, ResetCode, streamCode, transportReason, violation } from "./error.ts";
 import { concat, patiently, type Reader } from "./io.ts";
@@ -61,6 +62,10 @@ export interface Seen {
 	readonly epoch: bigint;
 	/** What it costs to reach, this link included. */
 	readonly cost: bigint;
+	/** Physical links to the publisher, this link included. */
+	readonly hops?: number;
+	/** Sum of minimum RTTs, including this link while measured by PROBE. */
+	readonly minRtt?: Duration;
 	/** From -128 to 127, higher preferred. */
 	readonly priority: number;
 	/** Its publisher, or a relay on the way, asked its peers to leave. */
@@ -138,7 +143,16 @@ export class Claims {
 		const own: Own = {
 			prefix: checkPrefix(prefix),
 			identity: checkIdentity(identity),
-			info: { epoch, cost, above: 0, unavailable: false, draining: false, priority },
+			info: {
+				epoch,
+				cost,
+				hops: 0,
+				minRtt: Duration.ZERO,
+				above: 0,
+				unavailable: false,
+				draining: false,
+				priority,
+			},
 			close: () => {
 				if (this.#own.delete(own)) this.#session?.tell(false);
 			},
@@ -240,6 +254,8 @@ interface Held {
 	readonly key: string;
 	readonly path: string;
 	readonly size: number;
+	/** The peer's baseline before adding this link. */
+	upstream?: Duration;
 	seen: Seen;
 	/** A grant covers it, so watches heard of it. */
 	told: boolean;
@@ -272,6 +288,7 @@ export class Session {
 	readonly #byKey = new Map<string, Held>();
 	/** Claims an edit dropped whose prefix is asked for again, until the peer tells them again or does not. */
 	readonly #stale = new Map<string, Seen>();
+	#minRtt?: Duration;
 	#nextHeld = 0;
 	#bytes = 0;
 
@@ -362,8 +379,14 @@ export class Session {
 				const held = this.#held.get(route.id);
 				if (!held) throw violation("CLAIM_UPDATE for no such claim");
 				if (route.info.above > parts(held.path).length) throw violation("a claim above the root");
-				held.seen = see(held.seen, route.info, peer);
-				if (held.told) this.#hear({ type: "live", claim: held.seen });
+				const previous = held.seen;
+				held.upstream = route.info.minRtt;
+				held.seen = see(previous, route.info, peer, this.#minRtt);
+				const told = this.#visible(held.seen);
+				const was = held.told;
+				held.told = told;
+				if (told) this.#hear({ type: "live", claim: held.seen });
+				else if (was) this.#hear({ type: "end", claim: previous, lost: true });
 				return;
 			}
 			case "end": {
@@ -518,9 +541,9 @@ export class Session {
 		const size = byteLength(path) + byteLength(identity);
 		if (this.#held.size >= MAX_CLAIMS || this.#bytes + size > MAX_CLAIM_BYTES)
 			throw new LinkError(CloseCode.TooManyRequests, "the peer sent too many claims");
-		const told = anyCovers(this.#context.allowed.peek(), path);
-		const seen = see({ path, identity, minted }, info, peer);
-		const held: Held = { id: this.#nextHeld++, key, path, size, seen, told };
+		const seen = see({ path, identity, minted }, info, peer, this.#minRtt);
+		const told = this.#visible(seen);
+		const held: Held = { id: this.#nextHeld++, key, path, size, seen, upstream: info.minRtt, told };
 		this.#held.set(held.id, held);
 		this.#byKey.set(key, held);
 		this.#bytes += size;
@@ -535,11 +558,26 @@ export class Session {
 		this.#bytes -= held.size;
 	}
 
+	/** A claim at the hop limit keeps its ID in case an update shortens the path. */
+	#visible(seen: Seen): boolean {
+		return (seen.hops === undefined || seen.hops <= 32) && anyCovers(this.#context.allowed.peek(), seen.path);
+	}
+
+	/** The existing link probe supplied a new baseline. */
+	setMinRtt(minRtt?: Duration): void {
+		this.#minRtt = minRtt;
+		for (const held of this.#held.values()) {
+			if (!held.upstream) continue;
+			held.seen = { ...held.seen, minRtt: sum(held.upstream, minRtt) };
+			if (held.told) this.#hear({ type: "live", claim: held.seen });
+		}
+	}
+
 	/** What the peer may claim changed: tell of what it now covers, and take back the rest. */
 	#permit(): void {
 		const allowed = this.#context.allowed.peek();
 		for (const held of [...this.#held.values()]) {
-			const told = anyCovers(allowed, held.path);
+			const told = this.#visible(held.seen);
 			if (held.told === told) continue;
 			held.told = told;
 			this.#hear(told ? { type: "live", claim: held.seen } : { type: "end", claim: held.seen, lost: true });
@@ -566,11 +604,17 @@ export class Session {
 	}
 }
 
+function sum(upstream?: Duration, link?: Duration): Duration | undefined {
+	if (!upstream || !link) return undefined;
+	return Duration.millis(Math.min(Number.MAX_SAFE_INTEGER, upstream.asMillis() + link.asMillis()));
+}
+
 /** A claim as this end counts it, this link's cost and priority included. */
 function see(
 	claim: Pick<Seen, "path" | "identity" | "minted">,
-	{ above, epoch, cost, priority, draining, unavailable }: ClaimInfo,
+	{ above, epoch, cost, priority, draining, unavailable, hops, minRtt }: ClaimInfo,
 	peer: PeerSetup,
+	link?: Duration,
 ): Seen {
 	const { path, identity, minted } = claim;
 	const segments = parts(path);
@@ -581,6 +625,8 @@ function see(
 		minted,
 		epoch,
 		cost: cost + peer.cost,
+		hops: hops === undefined ? undefined : hops + 1,
+		minRtt: sum(minRtt, link),
 		priority: Math.min(priority, peer.priority),
 		draining,
 		unavailable,

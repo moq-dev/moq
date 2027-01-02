@@ -4,7 +4,7 @@
 -- the route on. That is the reverse of an `Offer`'s path. A path names a marked identity only right before its node, so
 -- a loop is a relay met twice, and both ask only that.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
 from Rattle.core.specs.Traits.Cmp use Equal, Ordering, and_then, bool_cmp, int_cmp, is_eq, nat_cmp
 from Rattle.core.types use cmp-Reverse as Reverse
 from RattleOwnership.References use RefValue
@@ -48,6 +48,7 @@ held me session offer = record {
   draining = offer.draining;
   priority = offer.priority;
   cost = offer.cost;
+  min_rtt = offer.min_rtt;
   marked = offer.marked;
 }
 
@@ -64,6 +65,7 @@ seed origin = record {
   draining = false;
   priority = pos 127;
   cost = 0;
+  min_rtt = Some 0;
   marked = origin.marked;
 }
 
@@ -119,15 +121,32 @@ shut_after dead floors far (hop ∷ rest) =
 abbrev pub knows : (nodes : BTreeMap NodeName (Unit {0})) → (dead : BTreeMap Hop NodeName) → Floors → Known
 knows nodes dead floors = record { drains = drained nodes; shut = shut_after dead floors None }
 
+abbrev pub rtt : Option ℕ → Option ℕ → Option ℕ
+rtt None _ = None
+rtt (Some _) None = None
+rtt (Some a) (Some b) = Some (min (a + b) 4611686018427387903)
+
+abbrev pub links : List Hop → ℕ
+links [] = 0
+links (hop ∷ rest) = cond hop.node.marked (length rest) (length (hop ∷ rest))
+
+abbrev pub hops : Offer → ℕ
+hops offer = cond (eqb offer.cost 0) 0 (min (links offer.path) 255)
+
+abbrev pub further : Option ℕ → ℕ → Option ℕ
+further None _ = None
+further (Some count) by = Some (min (count + by) 255)
+
 -- What a node makes of a route that a neighbour offers it over a link. The port's cost, priority and mark are its own.
-abbrev pub arrive : Known → (cost : ℕ) → (priority : ℤ) → (marks drains : Bool) → Offer → Option Offer
-arrive known cost priority marks drains offer =
+abbrev pub arrive : Known → (cost : ℕ) → (priority : ℤ) → (marks drains : Bool) → Option ℕ → Offer → Option Offer
+arrive known cost priority marks drains baseline offer =
     cond ((leb 32 (length offer.path) || known.shut offer.path) || not (ltb (offer.cost + cost) (2 ^ 64))) None
       (Some (record {
         path = offer.path;
         draining = (offer.draining || drains) || drains_on known.drains offer.path;
         priority = lower offer.priority priority;
         cost = offer.cost + cost;
+        min_rtt = rtt offer.min_rtt baseline;
         marked = offer.marked || marks;
       }))
 
@@ -135,6 +154,7 @@ arrive known cost priority marks drains offer =
 
 pub record Link : Type 0 where
   pub cost : ℕ
+  pub min_rtt : Option ℕ
   pub priority : ℤ
   -- The neighbour sent GOAWAY.
   pub drains : Bool
@@ -157,6 +177,7 @@ extend link me route =
         draining = (route.draining || link.drains) || drains_on link.known.drains route.path;
         priority = lower route.priority link.priority;
         cost = route.cost + link.cost;
+        min_rtt = rtt route.min_rtt link.min_rtt;
         marked = route.marked || link.marked_here;
       }))
 
@@ -217,6 +238,8 @@ abbrev pub over : Claim → (route : Offer) → Claim
 over claim route = record {
   item = claim.item;
   cost = added route.cost claim.cost;
+  hops = further claim.hops (hops route);
+  min_rtt = rtt claim.min_rtt route.min_rtt;
   priority = lower route.priority claim.priority;
   draining = route.draining || claim.draining;
   unavailable = claim.unavailable;
@@ -232,6 +255,8 @@ exported claim me forwards upstream =
     cond ((upstream && claim.marked) || not (fits claim.chain me.id forwards)) None
       (Some (record {
         item = claim.item;
+        hops = claim.hops;
+        min_rtt = claim.min_rtt;
         cost = claim.cost;
         priority = claim.priority;
         draining = claim.draining;
@@ -245,6 +270,8 @@ adopted claim me forwards cost priority marks =
     cond (takes claim.chain me.id forwards)
       (Some (record {
         item = claim.item;
+        hops = claim.hops;
+        min_rtt = claim.min_rtt;
         cost = added claim.cost cost;
         priority = cond (ltb_ℤ priority claim.priority) priority claim.priority;
         draining = claim.draining;
@@ -252,6 +279,16 @@ adopted claim me forwards cost priority marks =
         chain = stamped claim.chain me forwards;
         marked = claim.marked || marks;
       })) None
+
+abbrev pub full : Option ℕ → Bool
+full None = false
+full (Some count) = leb 32 count
+
+abbrev pub across : ℕ → Option ℕ → Option Claim → Option Claim
+across _ _ None = None
+across cost baseline (Some claim) =
+    cond (eqb cost 0) (Some claim) (cond (full claim.hops) None
+      (Some (record claim { hops = further claim.hops 1; min_rtt = rtt claim.min_rtt baseline })))
 
 abbrev pub claim_cmp : Claim → Claim → Ordering
 claim_cmp one other = rank_cmp one.draining one.priority one.cost other.draining other.priority other.cost

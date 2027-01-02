@@ -339,9 +339,11 @@ impl Router {
         // Every claim shown through the route carries its mark, whatever the rank.
         let mut moved = flipped;
         let mut remarked = false;
+        let mut metrics_changed = false;
         if let (Some(was), Some(pick)) = (&was, &pick) {
             moved = was.offer.rank() != pick.offer.rank();
             remarked = was.offer.marked != pick.offer.marked;
+            metrics_changed = was.offer.min_rtt != pick.offer.min_rtt || was.offer.hops() != pick.offer.hops();
         }
         match &pick {
             Some(best) => {
@@ -368,7 +370,7 @@ impl Router {
                 }
             }
         }
-        if !all_dirty && moved {
+        if !all_dirty && (moved || metrics_changed) {
             if let Some(ranked) = self.ranked.remove(&origin) {
                 self.rerank_shown(origin, ranked);
             }

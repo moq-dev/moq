@@ -4,7 +4,7 @@ use super::api::{
     Attr, Broadcast, Change, Claim, Clear, Close, Edit, Error, Event, Held, Hop, Kind, Msg, Next, NodeId, NodeName, Offer, Port,
     Queued, Reach, Role, Shown, Standing, Way, offer,
 };
-use super::script::{Script, put, put_bool, put_path, put_text};
+use super::script::{Script, put, put_bool, put_option, put_path, put_text};
 
 /// Relays are numbered from 1.
 pub fn node(relay: u8, marked: bool) -> Option<NodeName> {
@@ -68,12 +68,15 @@ pub fn put_offer(out: &mut Vec<u8>, offer: &Offer) {
     put_bool(out, offer.draining);
     put_priority(out, offer.priority);
     put(out, offer.cost);
+    put_option(out, offer.min_rtt);
     put_bool(out, offer.marked);
 }
 
 pub fn put_claim(out: &mut Vec<u8>, claim: &Claim) {
     put_attr(out, &claim.item);
     put(out, claim.cost);
+    put_option(out, claim.min_rtt);
+    put_option(out, claim.hops.map(|n| n as u64));
     put_priority(out, claim.priority);
     put_bool(out, claim.draining);
     put_bool(out, claim.unavailable);
@@ -301,6 +304,8 @@ pub fn any_claim(script: &mut Script<'_>) -> Option<Claim> {
     }
     let above = if script.one_in(4) { script.below(3) as u64 } else { 0 };
     Some(Claim {
+        min_rtt: if script.one_in(3) { None } else { Some(script.number()) },
+        hops: if script.one_in(3) { None } else { Some(script.below(34)) },
         item: Attr { epoch: script.below(3) as u64, above },
         cost: if script.one_in(3) { script.number() } else { 0 },
         priority: if script.one_in(5) { -3 } else { i8::MAX },
@@ -365,6 +370,7 @@ fn any_reach(script: &mut Script<'_>) -> Reach {
 pub fn any_port(script: &mut Script<'_>, role: Role) -> Port {
     let bits = script.byte();
     Port {
+        min_rtt: if script.one_in(3) { None } else { Some(script.number()) },
         cost: match bits % 8 {
             0 => 5,
             1 => script.number(),

@@ -37,6 +37,7 @@ fn hop(relay: u64, session: u64) -> Hop {
 
 fn offer(path: &[Hop]) -> Offer {
 	Offer {
+		min_rtt: None,
 		path: path.into(),
 		draining: false,
 		priority: 0,
@@ -51,6 +52,8 @@ fn cast(path: &str) -> Broadcast {
 
 fn live(epoch: u64, unavailable: bool) -> Change {
 	Change::Live(Claim {
+		min_rtt: None,
+		hops: None,
 		item: Attr::new(epoch),
 		cost: 0,
 		priority: 0,
@@ -1048,6 +1051,7 @@ fn scoped_grant_sequences_preserve_markers_and_only_current_snapshots() {
 				.connect(
 					peer,
 					Port {
+						min_rtt: None,
 						cost: 1,
 						priority: 0,
 						upstream: false,

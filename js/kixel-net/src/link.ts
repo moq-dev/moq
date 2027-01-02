@@ -1,4 +1,4 @@
-import { Duration, sleep, type Wall, wall } from "@moq/clock";
+import { Duration, now, sleep, type Wall, wall } from "@moq/clock";
 import { Derived, type Getter, race, Signal } from "@moq/signals";
 import type { Session as ClaimSession } from "./claims.ts";
 import { CloseCode, LinkError, ResetCode, ResetError, streamCode, transportReason, violation } from "./error.ts";
@@ -246,27 +246,56 @@ export class Link {
 		const target = encodeProbe({ bitrate });
 		const peer = await this.#ready.promise;
 		if (peer.probe === "none") throw new LinkError(CloseCode.NotSupported, "the server measures nothing");
-		this.#probing?.close();
 		const stream = await this.#open(() => this.#transport.createBidirectionalStream(CONTROL));
+		this.#probing?.close();
 		const writer = stream.writable.getWriter();
 		const reader = new Reader(stream.readable);
 		const report = new Signal<Probe | undefined>(undefined);
 		// It fails only with the stream, which ends the reports as well.
 		const write = (bytes: Uint8Array) => void writer.write(bytes).catch(() => {});
 		write(concat([typed(StreamType.Probe), target]));
-		const read = async () => {
-			for (let body = await reader.message(); body; body = await reader.message()) report.set(decodeProbe(body));
+		// The browser edge learns this link's baseline from the probe it already runs.
+		let last: Duration | undefined;
+		const finish = () => {
+			if (this.#probing !== probing) return;
+			this.#probing = undefined;
+			if (last) for (const service of this.#attached.values()) service.claims.setMinRtt(undefined);
 		};
-		this.#spawn(read().catch(unlessReset));
+		const read = async () => {
+			let at: ReturnType<typeof now> | undefined;
+			try {
+				for (let body = await reader.message(); body; body = await reader.message()) {
+					if (this.#probing !== probing) return;
+					const sample = decodeProbe(body);
+					const next = sample.minRtt;
+					if (
+						last !== next &&
+						(!at || now().since(at).ge(Duration.secs(5))) &&
+						(!last ||
+							!next ||
+							Math.abs(next.asMillis() - last.asMillis()) >= Math.max(5, last.asMillis() / 5))
+					) {
+						at = now();
+						last = next;
+						for (const service of this.#attached.values()) service.claims.setMinRtt(next);
+					}
+					report.set(sample);
+				}
+			} finally {
+				finish();
+			}
+		};
 		const probing = {
 			report,
 			target: (bitrate: number) => write(encodeProbe({ bitrate })),
 			close: () => {
+				finish();
 				writer.close().catch(() => {});
 				reader.cancel(transportReason(ResetCode.Cancelled));
 			},
 		};
 		this.#probing = probing;
+		this.#spawn(read().catch(unlessReset));
 		return probing;
 	}
 

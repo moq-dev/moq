@@ -446,6 +446,7 @@ impl Node {
 			let key = Filing { marked, remote }.key();
 			// Free, so a claim costs what the links it crossed do.
 			let port = Port {
+				min_rtt: Some(0),
 				cost: 0,
 				priority: i8::MAX,
 				upstream: marked,
@@ -1076,6 +1077,16 @@ impl Stream {
 		let now = self.now(&state);
 		state.router.clock(now);
 		state.router.leave(self.key);
+		state.note(Some(self.key));
+		state.flush(&self.node);
+	}
+
+	/// Restate routes and claims that include this link's minimum RTT, in milliseconds.
+	pub fn set_min_rtt(&self, min_rtt: Option<u64>) {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		state.router.set_min_rtt(self.key, min_rtt);
 		state.note(Some(self.key));
 		state.flush(&self.node);
 	}

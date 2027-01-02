@@ -136,7 +136,7 @@ fn port(cost: u64, reach: bool, role: Role) -> Port {
         Role::Routing(_) => false,
         Role::Scoped(_) | Role::Endpoint => true,
     };
-    Port { cost, priority: 0, upstream: false, local, view_local: false, reach, role }
+    Port { min_rtt: None, cost, priority: 0, upstream: false, local, view_local: false, reach, role }
 }
 
 fn number(answer: Answer) -> u64 {

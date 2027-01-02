@@ -1486,6 +1486,7 @@ impl Answer {
 	/// [`Self::alone`], on the session `auth`.
 	pub(in crate::lite) fn alone_on(origin: origin::Consumer, auth: crate::auth::Link) -> Self {
 		let port = relay::Port {
+			min_rtt: None,
 			cost: 1,
 			priority: 0,
 			upstream: false,

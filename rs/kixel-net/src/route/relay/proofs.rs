@@ -442,6 +442,7 @@ impl Neighbour {
 			session: 0,
 		};
 		let trivial = |path: Vec<Hop>, marked| Offer {
+			min_rtt: None,
 			path: path.into(),
 			draining: false,
 			priority: i8::MAX,
@@ -582,6 +583,7 @@ fn long_path<const N: usize>() -> Vec<Hop> {
 
 fn any_offer(path: Vec<Hop>) -> Offer {
 	Offer {
+		min_rtt: None,
 		path: path.into(),
 		draining: kani::any(),
 		priority: kani::any(),
@@ -592,6 +594,7 @@ fn any_offer(path: Vec<Hop>) -> Offer {
 
 fn any_port() -> Port {
 	Port {
+		min_rtt: None,
 		cost: kani::any(),
 		priority: kani::any(),
 		upstream: kani::any(),
@@ -1162,6 +1165,8 @@ fn any_claim(chain: Vec<Id>) -> Claim<Run> {
 	};
 	kani::assume(item.above <= 4);
 	let claim = Claim {
+		min_rtt: None,
+		hops: None,
 		item,
 		cost: kani::any(),
 		priority: kani::any(),
@@ -1179,6 +1184,8 @@ fn published() -> Holding {
 	Holding {
 		holder: NodeName::new(Id::new(PUBLISHER).unwrap()),
 		claim: Claim {
+			min_rtt: None,
+			hops: None,
 			item: Run {
 				epoch: kani::any(),
 				above: 0,
