@@ -133,6 +133,77 @@ test("openings follow which tracks carry media, until they finish", async () => 
 	}
 });
 
+test("after a reset the first opening past it is next, whichever answers first", async () => {
+	const producer = new Moq.Broadcast.Producer();
+	const consumer = producer.consume();
+	const tracks = Object.fromEntries(
+		["first", "second", "third"].map((name) => [
+			name,
+			defined(producer.createTrack(name, { timescale: Moq.Time.Timescale.MILLI })),
+		]),
+	);
+	const write = (name: string, at: number) =>
+		tracks[name]
+			.appendGroup({ payload: new Uint8Array([1]), timestamp: Moq.Time.Timestamp.fromMillis(at) })
+			.finish();
+	const broadcast = { out: { active: new Signal(consumer) }, relativeBroadcast: () => consumer };
+	const ranked = Object.entries(turns)
+		.filter(([id]) => id in tracks)
+		.map(([id, window]): [string, Catalog.AudioConfig] => [
+			id,
+			Catalog.AudioConfigSchema.parse({
+				codec: "opus",
+				container: { kind: "legacy" },
+				sampleRate: 48_000,
+				numberOfChannels: 1,
+				...window,
+			}),
+		]);
+	const playhead = new Signal<Playhead>({ played: ms(500), interrupted: ms(500) });
+	const catalog = new Signal(ranked);
+	const openings = new Openings();
+	const effect = new Effect();
+	const joined = new Signal<number[]>([]);
+	effect.run((inner) => {
+		openings.run(inner, broadcast, inner.get(catalog), inner.get(playhead));
+	});
+	effect.run((inner) =>
+		joined.set([...openings.following(inner, Object.fromEntries(inner.get(catalog)), inner.get(playhead))]),
+	);
+	const next = (...starts: number[]) =>
+		waitFor(joined, (value) => [...value].sort().join() === starts.map(micros).sort().join());
+	try {
+		write("first", 0);
+		write("third", 3_000);
+		await next(3_000);
+		// Another catalog asks again, and the turn before it still counts.
+		catalog.set([...ranked]);
+		await yieldNow();
+		write("second", 2_000);
+		tracks.second.finish();
+		await next(2_000);
+		// One that left the catalog meanwhile is no longer next.
+		catalog.set(ranked.filter(([id]) => id !== "second"));
+		await next(3_000);
+		catalog.set(ranked);
+		await next(2_000);
+		// Cut off in turn, and then placed: a turn that finished is no longer one to join.
+		playhead.set({ played: ms(500), interrupted: ms(2_000) });
+		await next(3_000);
+		tracks.third.finish();
+		await waitFor(openings.begun, (begun) => !begun.has(micros(3_000)));
+		await next(3_000);
+		playhead.set({ now: ms(3_000), played: ms(3_000) });
+		await next(0);
+		playhead.set({ played: ms(500) });
+		await yieldNow();
+		await next(0);
+	} finally {
+		effect.close();
+		producer.close();
+	}
+});
+
 function track(renditions: Signal<Record<string, object>>, props: ConstructorParameters<typeof Sync>[0] = {}) {
 	const sync = new Sync({ delay: ms(100), ...props });
 	const identity = new Signal<unknown>("one");

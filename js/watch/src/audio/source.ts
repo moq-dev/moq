@@ -149,7 +149,8 @@ export class Source {
 		const playhead = placed ? effect.get(this.in.playhead) : UNPLACED;
 		const { broadcast, origin, snapshot } = effect.get(this.#probe.tag);
 		const timeline = [broadcast, origin?.id];
-		const showing = keep(available, playhead, effect.get(this.#openings.begun), this.#last, timeline);
+		const begun = this.#openings.following(effect, available, playhead);
+		const showing = keep(available, playhead, begun, this.#last, timeline);
 		const track = choose(showing, target, globalThis.navigator?.languages ?? []);
 		// Even an empty selection belongs to its catalog, so a seek to it moves on.
 		effect.set(this.#from, broadcast);

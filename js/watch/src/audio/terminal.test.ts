@@ -57,6 +57,19 @@ test("warmup trims by timestamp across callback sizes, not ordinary groups or de
 	expect(terminal.span({ timestamp: 3_000_000, sampleRate: 48_000, numberOfFrames: 960 }).frames).toBe(0);
 });
 
+test("an opening that owes no warmup leaves each later gap its own", () => {
+	for (const first of [[], [gap]]) {
+		const terminal = new Terminal();
+		terminal.clear(0, 80_000, undefined, 0);
+		for (const read of first) update(terminal, read);
+		update(terminal, frame(10n, 1_000_000));
+		expect(terminal.span({ timestamp: 1_000_000, sampleRate: 48_000, numberOfFrames: 960 }).frames).toBe(960);
+		update(terminal, gap);
+		update(terminal, frame(12n, 2_000_000));
+		expect(terminal.span({ timestamp: 2_000_000, sampleRate: 48_000, numberOfFrames: 960 }).frames).toBe(0);
+	}
+});
+
 test("Terminal trims a partial packet to the source endpoint", () => {
 	const terminal = new Terminal();
 	update(terminal, end(0n, 17_916));

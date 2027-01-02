@@ -61,6 +61,8 @@ export class Terminal {
 	#preSkip = 0;
 	#preSkipRemaining?: number;
 	#warmup = 0;
+	// The warmup the first frame owes instead, until it is read.
+	#opening?: number;
 	// Where output may start, in microseconds: a seek's target, which earlier frames only prime.
 	#cutoff?: number;
 	#prime = true;
@@ -92,15 +94,18 @@ export class Terminal {
 
 	/**
 	 * Reset with Opus pre-skip in 48 kHz frames and warmup in microseconds. Output before `cutoff`, in
-	 * microseconds, only primes the decoder, as when a seek reads from before its target.
+	 * microseconds, only primes the decoder, as when a seek reads from before its target. The first frame
+	 * owes `opening` rather than `warmup`, which each later gap still does: zero when nothing was read
+	 * ahead of it to converge on, so none of it is lost.
 	 */
-	clear(preSkip = 0, warmup = 0, cutoff?: number): void {
+	clear(preSkip = 0, warmup = 0, cutoff?: number, opening = warmup): void {
 		this.#started = false;
 		this.#cutoff = cutoff;
 		this.#end = undefined;
 		this.#endGroup = undefined;
 		this.#preSkip = preSkip;
 		this.#warmup = warmup;
+		this.#opening = opening;
 		this.#prime = true;
 		this.#read = false;
 		this.#before = undefined;
@@ -145,6 +150,8 @@ export class Terminal {
 		this.#read = true;
 		if (reset) this.#restart();
 		this.#started = true;
+		const warmup = this.#opening ?? this.#warmup;
+		this.#opening = undefined;
 		const timestamp = read.frame.timestamp.asMicros();
 		this.#epoch ??= timestamp;
 		if (this.#prime) {
@@ -155,7 +162,7 @@ export class Terminal {
 			const start = timestamp - this.delay;
 			this.#before = {
 				start,
-				end: start + Math.max(0, this.#warmup - primed),
+				end: start + Math.max(0, warmup - primed),
 				waived: first ? () => track.isSkipped(0n, group) : undefined,
 			};
 			this.#waive();

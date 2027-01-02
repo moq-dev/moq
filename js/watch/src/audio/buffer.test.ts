@@ -50,7 +50,7 @@ const ms = (value: number) => value * 1000;
 function open(): {
 	buffer: AudioBuffer;
 	// An undefined timestamp reports a ring no frame has anchored yet, whose playhead reads 0.
-	state: (timestamp: number | undefined, stalled: boolean, epoch: number) => Promise<void>;
+	state: (timestamp: number | undefined, stalled: boolean, epoch: number, silent?: boolean) => Promise<void>;
 	close: () => void;
 } {
 	const channel = new MessageChannel();
@@ -64,7 +64,7 @@ function open(): {
 		buffer,
 		// Posts a worklet state report and resolves once the buffer has handled it: this
 		// listener is added after the buffer's, so it runs after it for the same message.
-		state: (timestamp, stalled, epoch) => {
+		state: (timestamp, stalled, epoch, silent = false) => {
 			const msg: State = {
 				type: "state",
 				timestamp: timestamp ?? 0,
@@ -75,7 +75,7 @@ function open(): {
 				skips: 0,
 				trimmed: 0,
 				accelerated: 0,
-				silent: false,
+				silent,
 				epoch,
 			};
 			const handled = new Promise<void>((resolve) =>
@@ -355,6 +355,29 @@ describe("AudioBuffer", () => {
 
 			await state(600_000, false, 1);
 			expect(Bun.peek.status(ahead)).toBe("fulfilled");
+		} finally {
+			close();
+		}
+	});
+
+	it("takes a silence from the reset that starts or ends it, not from a report before one", async () => {
+		const { buffer, state, close } = open();
+		const ring = () => ({ stalled: buffer.stalled.peek(), silent: buffer.silent.peek() });
+		try {
+			await state(0, false, 0);
+			buffer.reset(true);
+			expect(ring()).toEqual({ stalled: false, silent: true });
+			// It had run dry just before the reset.
+			await state(0, true, 0);
+			expect(ring()).toEqual({ stalled: false, silent: true });
+			await state(undefined, true, 1, true);
+			expect(ring()).toEqual({ stalled: true, silent: true });
+
+			// Another timeline starts up at once, though a suspended context reports nothing.
+			buffer.reset();
+			expect(ring()).toEqual({ stalled: true, silent: false });
+			await state(undefined, true, 1, true);
+			expect(ring()).toEqual({ stalled: true, silent: false });
 		} finally {
 			close();
 		}

@@ -1400,9 +1400,10 @@ export class Sync {
 	#zero: number | undefined;
 
 	/**
-	 * Re-anchor playback to the next frame received. Call this at an utterance boundary
-	 * in buffered mode (typically alongside flushing the audio buffer) so the new content
-	 * plays from its own first frame instead of inheriting the previous reference.
+	 * Re-anchor playback to the next frame received, so new content plays from its own first frame
+	 * instead of inheriting the previous reference. This moves the clock alone: to interrupt playback, use
+	 * `Player.reset`, which also drops the audio already received. Utterances that should all play need
+	 * neither, since a declared end keeps the clock.
 	 */
 	reset(): void {
 		this.#clock.reset();

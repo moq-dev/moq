@@ -43,7 +43,7 @@ class Render extends AudioWorkletProcessor {
 			} else if (msg.type === "reset") {
 				if (msg.next) ring?.next();
 				else {
-					ring?.reset();
+					ring?.reset(msg.silent);
 					this.#renderer?.reset();
 				}
 				this.#epoch = msg.epoch;

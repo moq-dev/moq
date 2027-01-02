@@ -350,7 +350,10 @@ export class AudioBuffer {
 	readonly accelerated: Getter<Duration> = this.#accelerated;
 
 	readonly #silent = new Signal<boolean>(false);
-	/** Whether playback is at a declared end, reached or announced before any audio, and nothing has played since. */
+	/**
+	 * Whether playback is at a declared end, reached or announced before any audio, or reset into a
+	 * silence, and nothing has played since.
+	 */
 	readonly silent: Getter<boolean> = this.#silent;
 
 	// Backpressure runs off the playhead the worklet reports in its state messages.
@@ -443,14 +446,17 @@ export class AudioBuffer {
 				this.#observeOutput();
 				this.#observeLead(heard);
 				this.#timestamp.set(this.#heardAt(data, heard));
-				this.#stalled.set(data.stalled);
+				// A report from before a reset says nothing of the ring it left.
+				if (data.epoch === this.#epoch) {
+					this.#stalled.set(data.stalled);
+					this.#silent.set(data.silent);
+				}
 				if (data.stalled) this.#started = undefined;
 				else if (data.epoch === this.#epoch) this.#started ??= data.time;
 				this.#underruns.set(data.underruns);
 				this.#skips.set(data.skips);
 				this.#trimmed.set(Duration.millis(data.trimmed));
 				this.#accelerated.set(Duration.millis(data.accelerated));
-				this.#silent.set(data.silent);
 				if (data.epoch === this.#epoch) {
 					this.#sendClock(heard);
 					// The clock as the ring played the reported playhead, on the ring's timeline.
@@ -670,9 +676,12 @@ export class AudioBuffer {
 		this.#worklet.port.postMessage(msg);
 	}
 
-	/** Flush buffered samples and re-stall, ready to anchor the next utterance (buffered mode). */
-	reset(): void {
-		this.#reset(false);
+	/**
+	 * Flush buffered samples and re-stall, ready to anchor the next utterance (buffered mode). `silent`
+	 * when nothing is due until it, so the wait is a silence as after a declared end, not a startup.
+	 */
+	reset(silent = false): void {
+		this.#reset(false, silent);
 	}
 
 	/**
@@ -684,16 +693,19 @@ export class AudioBuffer {
 		this.#reset(true);
 	}
 
-	#reset(next: boolean): void {
+	#reset(next: boolean, silent = false): void {
 		if (!next) {
 			this.#tail = undefined;
 			this.#started = undefined;
+			// The worklet only reports it later.
+			this.#silent.set(silent);
 		}
 		this.#epoch++;
 		const msg: Reset = {
 			type: "reset",
 			epoch: this.#epoch,
 			...(next && { next }),
+			...(silent && { silent }),
 			...(this.#playing && { playing: this.#playing.peek() }),
 		};
 		this.#worklet.port.postMessage(msg);

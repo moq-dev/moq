@@ -22,7 +22,7 @@ render ring, matching `main`'s fix and updated docs). Wire: none.
      updates (`js/watch/src/element.ts`, `js/watch/src/sync.ts`,
      `js/watch/src/audio/decoder.ts`, `doc/lib/js/watch.md`), any
      `js/watch/src/audio/buffer.test.ts` update, and its regression test from
-     [watch-audio-reset-drain.md](/quest/0/watch-audio-reset-drain.md) onto
+     watch-audio-reset-drain.md onto
      `origin/release`.
    - Do **not** pull `main`'s breaking `0.23` presentation-window / rendition
      changes (`#14726`, `#15011`) into `release`.
@@ -41,10 +41,6 @@ render ring, matching `main`'s fix and updated docs). Wire: none.
      [e2e-validation.md](/quest/0.22.0/release/pipecat/e2e-validation.md)
      ([#15223](https://github.com/moq-dev/moq/pull/15223)) to re-run paired
      Pipecat barge-in validation.
-
-## Required
-
-- [Drain queued audio on Watch.Player.reset()](/quest/0/watch-audio-reset-drain.md)
 
 ## Closes
 

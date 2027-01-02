@@ -754,9 +754,13 @@ export class Player {
 		return collect([this.video, this.audio], this.#rewind.playing.peek().path.peek());
 	}
 
-	/** Re-anchor buffered playback at a content boundary. */
+	/**
+	 * Interrupt playback, as on a user barge-in: re-anchor the clock and, in live mode, drop all audio
+	 * already received. See `Audio.Decoder.reset`.
+	 */
 	reset(): void {
 		this.sync.reset();
+		if (this.sync.mode.peek() === "live") this.#windows.interrupt(this.audio.cut());
 		this.audio.reset();
 	}
 

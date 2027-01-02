@@ -140,7 +140,10 @@ export class AudioRingBuffer {
 		return (this.#accelerated / this.rate) * 1000;
 	}
 
-	/** Whether playback is at a declared end, reached or announced before any audio, and nothing has played since. */
+	/**
+	 * Whether playback is at a declared end, reached or announced before any audio, or reset into a
+	 * silence, and nothing has played since.
+	 */
 	get silent(): boolean {
 		return this.#silent;
 	}
@@ -439,9 +442,7 @@ export class AudioRingBuffer {
 	 */
 	next(): void {
 		if (!this.#anchored || this.length <= 0) {
-			const silent = this.#silent;
-			this.reset();
-			this.#silent = silent;
+			this.reset(this.#silent);
 			return;
 		}
 		this.#previous = this.#end ?? this.#previous;
@@ -449,9 +450,10 @@ export class AudioRingBuffer {
 		this.#next = true;
 	}
 
-	// Flush all buffered samples and re-stall, ready to anchor the next utterance.
-	reset(): void {
-		this.#silent = false;
+	// Flush all buffered samples and re-stall, ready to anchor the next utterance. `silent` when nothing
+	// is due until it, which is silence as after a declared end.
+	reset(silent = false): void {
+		this.#silent = silent;
 		this.#readIndex = 0;
 		this.#writeIndex = 0;
 		this.#stalled = true;

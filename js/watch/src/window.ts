@@ -11,6 +11,8 @@ export type Playhead = {
 	now?: Duration;
 	/** The furthest position this timeline reached, kept while the clock is released between turns. */
 	played?: Duration;
+	/** Where the turn an audio reset cut off stood, until the clock is placed again. Only audio follows it. */
+	interrupted?: Duration;
 };
 
 /** The playhead before any clock. */
@@ -94,6 +96,8 @@ export class Openings {
 	readonly #begun = new Signal<ReadonlySet<number>>(new Set());
 	/** The openings known to carry media, in microseconds. */
 	readonly begun: Getter<ReadonlySet<number>> = this.#begun;
+	// The openings asked about since a reset whose tracks finished, leaving all their media behind.
+	readonly #finished = new Signal<ReadonlySet<number>>(new Set());
 	#broadcast?: Media;
 	#active?: Moq.Broadcast.Consumer;
 
@@ -107,7 +111,10 @@ export class Openings {
 			this.#broadcast = broadcast;
 			this.#active = active;
 			this.#begun.set(new Set());
+			this.#finished.set(new Set());
 		}
+		// Only the join after a reset asks for these, so they do not outlast it.
+		if (!playhead.interrupted && this.#finished.peek().size > 0) this.#finished.set(new Set());
 		if (!broadcast || playhead.now) return;
 
 		const picks = new Map<number, [string, Windowed]>();
@@ -119,8 +126,8 @@ export class Openings {
 		if (picks.size < 2) return;
 
 		for (const [start, [id, config]] of [...picks].sort(([a], [b]) => b - a).slice(0, MAX_PROBES)) {
-			// Older openings cannot change the answer.
-			if (this.#begun.peek().has(start)) break;
+			// Older openings cannot change the answer, except which comes first after a reset.
+			if (!playhead.interrupted && this.#begun.peek().has(start)) break;
 			effect.run((inner) => {
 				const media = broadcast.relativeBroadcast(inner, config.broadcast);
 				if (!media) return;
@@ -128,10 +135,13 @@ export class Openings {
 				const finished = track.finished();
 				const probe = track.ordered();
 				inner.cleanup(() => probe.close());
+				let carries = false;
 				let ended = false;
 				const settle = () => {
-					const live = !ended;
-					if (inner.abort.aborted || live === this.#begun.peek().has(start)) return;
+					if (inner.abort.aborted) return;
+					if (carries && ended) this.#finished.update((finished) => new Set(finished).add(start));
+					const live = carries && !ended;
+					if (live === this.#begun.peek().has(start)) return;
 					this.#begun.update((begun) => {
 						const next = new Set(begun);
 						if (live) next.add(start);
@@ -141,7 +151,9 @@ export class Openings {
 				};
 				inner.spawn(async () => {
 					// A track that failed or ended empty has nothing to join.
-					if (await probe.largest().catch(() => undefined)) settle();
+					if (!(await probe.largest().catch(() => undefined))) return;
+					carries = true;
+					settle();
 				});
 				// A finished track only left its media behind.
 				inner.spawn(async () => {
@@ -151,6 +163,21 @@ export class Openings {
 				});
 			});
 		}
+	}
+
+	/**
+	 * The openings of `renditions` to join at `playhead`: {@link begun}, or after a reset the first turn to
+	 * open past the one it cut off, finished or not, since none of it was heard.
+	 */
+	following(effect: Effect, renditions: Record<string, Windowed>, { interrupted }: Playhead): ReadonlySet<number> {
+		const begun = effect.get(this.#begun);
+		if (!interrupted) return begun;
+		const finished = effect.get(this.#finished);
+		const openings = Object.values(renditions).map(opening);
+		const next = Math.min(
+			...openings.filter((at) => at > interrupted.asMicros() && (begun.has(at) || finished.has(at))),
+		);
+		return Number.isFinite(next) ? new Set([next]) : begun;
 	}
 }
 
@@ -218,6 +245,16 @@ export class Tracker {
 				next = reach(boundary);
 			}
 		});
+	}
+
+	/**
+	 * A reset released the clock and dropped the audio received, `cut` being the latest rendition that
+	 * sent any.
+	 */
+	interrupt(cut: Windowed | undefined): void {
+		const { played, interrupted = played } = this.#playhead.peek();
+		const at = cut ? this.#reached.max(Duration.micros(opening(cut))) : interrupted;
+		this.#playhead.set({ ...(played && { played }), ...(at && { interrupted: at }) });
 	}
 
 	#release(): void {
