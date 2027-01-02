@@ -49,12 +49,8 @@ type Reset = {
 	broadcast: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
 	track: string;
 	discarded: Set<string>;
-	// DVR frames already fetched into the consumer at reset time. Their transport arrivals predate
-	// the boundary, so history uses a presentation-range snapshot instead of an arrival cutoff.
-	buffered: Container.BufferedRanges;
-	// Historical reads keep their cursor locally. Their next buffered frame is the reset opening even
-	// though its transport arrival predates the reset.
-	dvr?: boolean;
+	// DVR frames below this point were already fetched by the cancelled history cursor.
+	past?: Duration;
 	// The first frame was read with zero opening warmup. Restore the configured value before decoding it.
 	opening?: boolean;
 };
@@ -1189,12 +1185,10 @@ export class Decoder {
 					broadcast: attempt.streamIdentity,
 					track: attempt.track,
 					discarded: new Set(attempt.seen ?? []),
-					buffered: attempt.consumer?.buffered.peek() ?? [],
-					dvr: this.sync.mode.peek() === "dvr",
 				} satisfies Reset);
 			reset.after = after;
-			reset.pending.set(!reset.dvr);
-			if (reset.dvr) reset.opening = true;
+			reset.pending.set(true);
+			reset.opening = true;
 			attempt.reset = reset;
 			attempt.expected = undefined;
 			attempt.resample = undefined;
@@ -1228,10 +1222,12 @@ export class Decoder {
 				const reset = attempt.reset;
 				// Keep applying the arrival cutoff after the first new frame. A reordered frame that
 				// was already in flight when reset ran still belongs to the cancelled timeline.
-				const held = reset?.buffered.some(
-					(range) => next.frame.timestamp.ge(range.start) && next.frame.timestamp.lt(range.end),
-				);
-				if (reset && (reset.discarded.has(identity) || held || (!reset.dvr && next.frame.arrival.le(reset.after)))) {
+				if (
+					reset &&
+					(reset.discarded.has(identity) ||
+						next.frame.arrival.le(reset.after) ||
+						(reset.past !== undefined && next.frame.timestamp.lt(reset.past)))
+				) {
 					rememberResetIdentity(reset, identity);
 					continue;
 				}
@@ -1243,10 +1239,9 @@ export class Decoder {
 					reset.opening = true;
 				}
 			}
-			// A public reset starts a fresh live join at the latest group. Drain anything that was already
-			// received when reset was called, including frames replayed from the relay's cache, without
-			// handing it to the reorder queue or codec. Ends and gaps from that old burst carry no boundary
-			// for the new timeline either.
+			// A public reset drains anything that was already received, including frames replayed from a
+			// relay cache, without handing it to the reorder queue or codec. Ends and gaps from that old
+			// burst carry no boundary for the new timeline either.
 			if (next?.kind !== "frame") {
 				// The track ending, or a gap or end, cuts a held head short.
 				if (!(await play(order.flush()))) return;
@@ -1697,7 +1692,7 @@ export class Decoder {
 	// Count and place decoded audio, returning where the PCM written ends, in microseconds.
 	#emit(sample: AudioData, attempt: Attempt): number | undefined {
 		const { terminal, key } = attempt;
-		if (attempt.effect.abort.aborted || attempt.failure.peek()) return;
+		if (attempt.effect.abort.aborted || attempt.failure.peek() || attempt.reset?.pending.peek()) return;
 		// Whatever becomes of it, the output answers the frames it was decoded from, so the gate counts
 		// only what still decodes. Reported after any insert, so the gate always counts the frame as
 		// either decoding or in the ring.
@@ -1890,27 +1885,49 @@ export class Decoder {
 		const after = now();
 		const active = this.#active;
 		const pending = this.#pending.peek();
-		this.#flush(true);
-		this.#out.buffered.set([]);
 		const owner = active ?? pending;
 		if (!owner) {
+			this.#flush(true);
 			this.#resetting.set(false);
 			return;
 		}
+
+		// A history cursor cannot resume after its fetched window was discarded: its next refill waits
+		// for a playhead that the reset just cleared. Reopen every history cursor at the end of what this
+		// decoder had already received. Sync.seek() tears down both audio and video cursors together.
 		const dvr = this.sync.mode.peek() === "dvr";
+		let past: Duration | undefined;
+		let localPast: Duration | undefined;
+		let fetched = false;
+		if (dvr) {
+			const consider = (ranges: Container.BufferedRanges, transport: boolean) => {
+				for (const range of ranges) {
+					if (past === undefined || range.end.gt(past) || (range.end.eq(past) && transport)) {
+						past = range.end;
+						fetched = transport;
+					}
+					if (!transport && (localPast === undefined || range.end.gt(localPast))) localPast = range.end;
+				}
+			};
+			consider(this.#decodeBuffered.peek(), false);
+			consider(this.#queued.peek() ?? [], false);
+			consider(active?.consumer?.buffered.peek() ?? [], true);
+			consider(pending?.consumer?.buffered.peek() ?? [], true);
+		}
+		const reopen = past?.add(fetched && localPast?.eq(past) ? this.#frame.peek() ?? Duration.ZERO : Duration.ZERO);
+
 		const resets = new Map<Attempt, Reset>();
 		for (const attempt of [active, pending]) {
 			if (!attempt || resets.has(attempt)) continue;
 			const reset: Reset = {
 				after,
-				pending: new Signal(!dvr),
+				pending: new Signal(true),
 				path: attempt.path,
 				identity: attempt.identity,
 				broadcast: attempt.streamIdentity,
 				track: attempt.track,
 				discarded: new Set(attempt.seen ?? []),
-				buffered: attempt.consumer?.buffered.peek() ?? [],
-				dvr,
+				past: dvr ? past : undefined,
 			};
 			while (reset.discarded.size > RESET_IDENTITIES_MAX) {
 				const first = reset.discarded.values().next().value as string | undefined;
@@ -1924,9 +1941,13 @@ export class Decoder {
 			attempt.reset = reset;
 			attempt.interrupt?.(after);
 		}
+		this.#flush(true);
+		this.#out.buffered.set([]);
 		this.#track.reset();
-		for (const reset of resets.values()) if (reset.dvr) reset.opening = true;
-		this.#resetting.set(!dvr);
+		if (dvr) {
+			this.sync.seek(reopen ?? this.sync.origin.peek().start);
+		}
+		this.#resetting.set(true);
 	}
 
 	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a

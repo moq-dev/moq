@@ -933,6 +933,7 @@ it("drops already-read audio on a DVR reset without discarding the history curso
 		playback.decoder.reset();
 		// A history reader may have fetched this packet without the decoder reading it yet. It belongs to
 		// the cancelled cursor and must not be written after reset.
+		await clock.advance(Duration.millis(1));
 		playback.push(held);
 		await playback.caughtUp();
 		const next = frame();
@@ -2706,7 +2707,15 @@ async function livePlayback(
 		priority,
 		initial = "auto",
 		groupFrames = 1,
-	}: { priority?: Signal<number>; initial?: Delay; groupFrames?: number } = {},
+		mode = "live",
+		lookahead = Duration.ZERO,
+	}: {
+		priority?: Signal<number>;
+		initial?: Delay;
+		groupFrames?: number;
+		mode?: "live" | "dvr";
+		lookahead?: Duration;
+	} = {},
 ) {
 	const FRAME = 20;
 	const clock = manualAt(0);
@@ -2733,7 +2742,7 @@ async function livePlayback(
 	} as unknown as Broadcast);
 	const source = new Source({ broadcast });
 	const delay = new Signal<Delay>(initial);
-	const sync = new Sync({ delay });
+	const sync = new Sync({ delay, mode, lookahead: new Signal(lookahead) });
 	// Published before the decoder subscribes, since a broadcast with no request handler refuses
 	// an unknown track.
 	let track = defined(
@@ -2788,6 +2797,11 @@ async function livePlayback(
 			await clock.advance(FRAME * groupFrames);
 		},
 		counts,
+		inserted: () => insert.mock.calls.map(([timestamp]) => timestamp as number),
+		reset() {
+			sync.reset();
+			decoder.reset();
+		},
 		ring,
 		// The priority the publisher sees: the highest of the decoder's subscriptions to the track.
 		get priority() {
@@ -2881,6 +2895,31 @@ for (const same of [true, false]) {
 		}
 	});
 }
+
+it("reopens a DVR history cursor after reset past its fetched window", async () => {
+	const playback = await livePlayback(100, {
+		mode: "dvr",
+		initial: Duration.millis(80),
+		lookahead: Duration.secs(30),
+	});
+	try {
+		await playback.run(2000);
+		const before = playback.inserted().at(-1);
+		if (before === undefined) throw new Error("DVR playback did not insert audio before reset");
+		playback.reset();
+		await playback.run(3000);
+		const after = playback.inserted().slice(playback.inserted().indexOf(before) + 1);
+		expect(after).toEqual([]);
+		playback.burst = 1;
+		await playback.run(3020);
+		const next = playback.inserted().slice(playback.inserted().indexOf(before) + 1);
+		expect(next.length).toBeGreaterThan(0);
+		expect(next[0]).toBe(2_000_000);
+		expect(next.every((timestamp) => timestamp >= 2_000_000)).toBe(true);
+	} finally {
+		await playback.close();
+	}
+});
 
 it("exposes the measured arrival jitter while decoding", async () => {
 	const smooth = await livePlayback(1);
