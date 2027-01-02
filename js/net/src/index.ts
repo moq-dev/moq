@@ -43,6 +43,7 @@ export * as Time from "./time.ts";
 export type { Timed } from "./timed.ts";
 /** Track role handles. */
 export * as Track from "./track_api.ts";
+export { MAX_FRAME_BYTES } from "./util/limits.ts";
 /** QUIC varint encoding and decoding (RFC 9000 Section 16). */
 export * as Varint from "./varint_api.ts";
 /** Choose protocol versions by the capabilities a session needs. */

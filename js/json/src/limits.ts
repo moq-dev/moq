@@ -1,10 +1,3 @@
-/**
- * The largest frame a JSON encoder emits: the largest a peer receives, as moq-net's plain frame cap.
- * A compressed track's slice is held only to what DEFLATE makes of its plain size, so the cap is
- * the same compressed or not.
- */
-export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
-
 /** The live tail moq-net keeps of each group. A group's checkpoint must fit in it with every frame after it. */
 export const TAIL_BYTES = 32 * 1024 * 1024;
 

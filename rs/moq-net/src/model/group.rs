@@ -76,22 +76,21 @@ use std::time::Duration;
 
 use crate::{Error, Result, StreamError, Timestamp, TimestampError};
 
-/// Maximum size of a group copy's live tail, and of one frame.
+/// Maximum size of a group copy's live tail.
 ///
 /// A group has no size cap: a write that takes the frames held past this sheds whole
 /// frames from the copy's front until it fits, and a compressed group's inflated copy
 /// sheds the same way. A reader that reaches a shed frame rides a flight, or gets
-/// `Error::Stream(StreamError::Evicted)` when nothing serves one (see the module docs). A larger declared
-/// frame size is [`StreamError::FrameTooLarge`] before allocating.
-pub(crate) const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024; // 32 MB
+/// `Error::Stream(StreamError::Evicted)` when nothing serves one (see the module docs).
+pub(crate) const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Refuse a frame of `size` stored bytes that no copy holds, before allocating: a plain
-/// frame past [`MAX_CACHE_BYTES`], or a compressed slice, whose plain size `inflated`
+/// frame past [`frame::MAX_FRAME_BYTES`], or a compressed slice, whose plain size `inflated`
 /// declares, past it once inflated or larger than DEFLATE ever makes that size.
 fn check_size(size: u64, inflated: Option<u64>) -> Result<()> {
 	let fits = match inflated {
-		Some(inflated) => inflated <= MAX_CACHE_BYTES && size <= flate::bound(inflated),
-		None => size <= MAX_CACHE_BYTES,
+		Some(inflated) => inflated <= frame::MAX_FRAME_BYTES && size <= flate::bound(inflated),
+		None => size <= frame::MAX_FRAME_BYTES,
 	};
 	match fits {
 		true => Ok(()),

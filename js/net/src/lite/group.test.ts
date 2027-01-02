@@ -4,11 +4,11 @@ import { Manual } from "@moq/clock/test";
 import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError } from "../error.ts";
 import { Encoder } from "../flate/encoder.ts";
 import { Producer } from "../group.ts";
+import { MAX_FRAME_BYTES } from "../index.ts";
 import { hooks } from "../internal.ts";
 import { concat, encodeVarint, Reader, Writer } from "../stream.ts";
 import { Timestamp } from "../time.ts";
 import { RESERVED } from "../util/key.ts";
-import { MAX_FRAME_BYTES } from "../util/limits.ts";
 import * as Varint from "../varint.ts";
 import { frameDecoder, Group, readFrames, type WireFrame } from "./group.ts";
 import { frameHeader } from "./publisher.ts";
@@ -170,6 +170,7 @@ test.each([Version.DRAFT_06, Version.DRAFT_07])(
 		const lengthFirst = hasLengthFirst(version);
 		// A stream's own decoder, since lite-07's knows its frame 0 carries no delta.
 		const decode = () => frameDecoder({ scale: SCALE, lengthFirst });
+		expect(MAX_FRAME_BYTES).toBe(32 * 1024 * 1024);
 		// Only the header: the cap must not wait for any payload bytes.
 		const header = (size: number) =>
 			streamOf([frameHeader(version, 0n, undefined, size, lengthFirst, true)], version);

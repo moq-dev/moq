@@ -364,7 +364,7 @@ impl Producer {
 	/// Write the next frame's timestamp and exact plain byte length into a metadata copy.
 	/// A payload group refuses this with [`StreamError::NotSupported`].
 	pub fn write_header(&mut self, header: frame::Info) -> Result<()> {
-		if header.size > MAX_CACHE_BYTES {
+		if header.size > frame::MAX_FRAME_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		self.write_object_header(header.into())
@@ -393,7 +393,7 @@ impl Producer {
 		if declared.is_none() {
 			self.stats.opened(&self.timing, self.handle.info.start, timestamp);
 		}
-		if payload.len() as u64 > MAX_CACHE_BYTES {
+		if payload.len() as u64 > frame::MAX_FRAME_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 
@@ -532,7 +532,7 @@ impl Producer {
 				return Err(TimestampError::Frame { timestamp, latest }.into());
 			}
 			prev = Some(timestamp);
-			if frame.payload.len() as u64 > MAX_CACHE_BYTES {
+			if frame.payload.len() as u64 > frame::MAX_FRAME_BYTES {
 				return Err(Error::Stream(StreamError::FrameTooLarge));
 			}
 		}
@@ -644,7 +644,7 @@ impl Producer {
 	/// The `timestamp` is converted into the parent track's timescale, so the scale you
 	/// build it with doesn't have to match the track. A frame the group cannot take
 	/// aborts the group with the error: [`StreamError::FrameTooLarge`] if the declared size
-	/// exceeds 32 MiB, what a copy holds (refused before allocating),
+	/// exceeds [`frame::MAX_FRAME_BYTES`] (refused before allocating),
 	/// [`Error::Timestamp`] if the timestamp can't be converted, falls below the
 	/// previous frame's, or reaches the start of a group above this one, or [`Error::Closed`]
 	/// once the group finished.

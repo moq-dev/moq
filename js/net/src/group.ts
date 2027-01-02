@@ -37,6 +37,7 @@ import { rescaleIn } from "./rescale.ts";
 import { floorAt, type Timescale, type Timestamp } from "./time.ts";
 import type { Info as TrackInfo } from "./track.ts";
 import { checkKey, RESERVED } from "./util/key.ts";
+import { MAX_FRAME_BYTES } from "./util/limits.ts";
 import { watchVia } from "./util/watch.ts";
 
 // A live tail budget, including a conservative charge for each frame's object and queue slot.
@@ -2903,7 +2904,7 @@ export class Consumer {
 	}
 }
 
-/** The same per-frame cache bound as the Rust publisher. @internal */
+/** The same frame size limit as the Rust publisher. @internal */
 export function checkHeaderSize(size: number): void {
-	if (!Number.isSafeInteger(size) || size < 0 || size > 32 * 1024 * 1024) throw new RangeError("invalid frame size");
+	if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FRAME_BYTES) throw new RangeError("invalid frame size");
 }

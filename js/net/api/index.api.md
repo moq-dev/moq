@@ -40,6 +40,8 @@ export class Connection {
 	watch(token: string): Getter<Connection.TokenStatus>;
 }
 
+export const MAX_FRAME_BYTES: number;
+
 export const SessionCode: Readonly<{
 	readonly Cancel: SessionCode;
 	readonly Expired: SessionCode;

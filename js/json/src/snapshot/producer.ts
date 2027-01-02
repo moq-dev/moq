@@ -1,6 +1,5 @@
 import type { Time } from "@moq/net";
 import * as Moq from "@moq/net";
-import { MAX_FRAME_BYTES } from "../limits.ts";
 import { finishLast, frameTime, noteEdit, refreshTime } from "../time.ts";
 
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
@@ -142,7 +141,7 @@ export class Producer<T> {
 		// replacement before the frame is written, so discovering the limit inside `writeFrame` would
 		// leave an empty newest group behind: a snapshot consumer jumps to the newest, so the last
 		// good value would vanish even though this update reported an error.
-		if (encoded.payload.byteLength > MAX_FRAME_BYTES) throw new Moq.Errors.FrameTooLarge();
+		if (encoded.payload.byteLength > Moq.MAX_FRAME_BYTES) throw new Moq.Errors.FrameTooLarge();
 
 		if (encoded.keyframe) {
 			// Opened with its frame before the previous group finishes, so a key at or before the

@@ -1,5 +1,4 @@
-import { Errors as NetError } from "@moq/net";
-import { MAX_FRAME_BYTES } from "../limits.ts";
+import { MAX_FRAME_BYTES, Errors as NetError } from "@moq/net";
 import { stringify } from "../parse.ts";
 import type { Schema } from "../schema.ts";
 
