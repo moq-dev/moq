@@ -7,13 +7,15 @@ name = "rattle-live-cases"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-build = "../build.rs"
 
 [lib]
 name = "live_cases"
 test = false
 doctest = false
 bench = false
+
+[build-dependencies]
+rattle-harness-build = { path = "../harness-build" }
 
 [dev-dependencies]
 klaw = "0.8"

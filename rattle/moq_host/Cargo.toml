@@ -7,12 +7,14 @@ name = "rattle-moq-host"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-build = "../build.rs"
 
 [lib]
 name = "moq_host"
 test = false
 doctest = false
+
+[build-dependencies]
+rattle-harness-build = { path = "../harness-build" }
 
 [dev-dependencies]
 rattle-test-support = { path = "../test-support" }

@@ -399,19 +399,19 @@ paths = [
     "rattle/scope_view/",
     "rattle/slab_store/",
 ]
-inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/build.rs", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/harness-build/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
 run = "bash sh/local.sh just rattle-rust miri parity"
 
 [tests.rattle_miri_live_cases]
 tier = "weekly"
 paths = ["snek.toml", "rattle/kio/", "rattle/live_cases/", "rattle/live_datagrams/", "rattle/live_track/", "rattle/slab_store/", "rattle/waiters/"]
-inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/build.rs", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/harness-build/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
 run = "bash sh/local.sh just rattle-rust miri live_cases"
 
 [tests.rattle_miri_cache_cases]
 tier = "weekly"
 paths = ["snek.toml", "rattle/cache_cases/", "rattle/fetch_coalesce/", "rattle/group_cache/", "rattle/kio/", "rattle/rangemap/", "rattle/slab_store/"]
-inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/build.rs", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/harness-build/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
 run = "bash sh/local.sh just rattle-rust miri cache_cases"
 
 [tests.rattle_miri_route_cases]
@@ -429,7 +429,7 @@ paths = [
     "rattle/route_node/",
     "rattle/scope_view/",
 ]
-inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/build.rs", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/harness-build/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
 run = "bash sh/local.sh just rattle-rust miri route_cases"
 
 [tests.rattle_miri_bridge_cases]
@@ -455,7 +455,7 @@ paths = [
     "rattle/track_reader/",
     "rattle/waiters/",
 ]
-inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/build.rs", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/harness-build/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
 run = "bash sh/local.sh just rattle-rust miri bridge_cases"
 
 [tests.rattle_miri_ietf_cases]
@@ -489,7 +489,7 @@ paths = [
     "rattle/track_reader/",
     "rattle/waiters/",
 ]
-inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/build.rs", "sh/rattle-rust.sh", "sh/rs/nightly.sh", "vectors/protocol/"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/harness-build/", "sh/rattle-rust.sh", "sh/rs/nightly.sh", "vectors/protocol/"]
 run = "bash sh/local.sh just rattle-rust miri ietf_cases"
 
 [tests.rattle_miri_lite07_cases]
@@ -525,7 +525,7 @@ inputs = [
     "flake.nix",
     "flake.lock",
     ".cargo/",
-    "rattle/build.rs",
+    "rattle/harness-build/",
     "sh/rattle-rust.sh",
     "sh/rs/nightly.sh",
     "Cargo.toml",
@@ -567,7 +567,7 @@ paths = [
     "rattle/track_reader/",
     "rattle/waiters/",
 ]
-inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/build.rs", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/harness-build/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
 run = "bash sh/local.sh just rattle-rust miri lite08_cases"
 
 [tests.rattle_miri_moq_host]
@@ -607,7 +607,7 @@ paths = [
     "rattle/track_reader/",
     "rattle/waiters/",
 ]
-inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/build.rs", "sh/rattle-rust.sh", "sh/rs/nightly.sh", "vectors/protocol/lite08.json"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "rattle/harness-build/", "sh/rattle-rust.sh", "sh/rs/nightly.sh", "vectors/protocol/lite08.json"]
 run = "bash sh/local.sh just rattle-rust miri moq_host"
 
 # The formal proofs, one task per crate (sh/dispatch.d/proofs.sh): the crate, the workspace crates its

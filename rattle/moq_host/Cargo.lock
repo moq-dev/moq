@@ -457,6 +457,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
 
 [[package]]
+name = "rattle-harness-build"
+version = "0.0.0"
+
+[[package]]
 name = "rattle-moq-host"
 version = "0.0.0"
 dependencies = [
@@ -464,6 +468,7 @@ dependencies = [
  "flate2",
  "kio",
  "moq-net",
+ "rattle-harness-build",
  "rattle-test-support",
 ]
 

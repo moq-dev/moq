@@ -1,0 +1,7 @@
+# Shared build-dependency of the standalone Rust harnesses.
+[package]
+name = "rattle-harness-build"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+version = "0.0.0"

@@ -45,10 +45,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rattle-harness-build"
+version = "0.0.0"
+
+[[package]]
 name = "rattle-live-cases"
 version = "0.0.0"
 dependencies = [
  "klaw",
+ "rattle-harness-build",
  "swole",
 ]
 

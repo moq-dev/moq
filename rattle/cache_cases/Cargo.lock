@@ -22,4 +22,9 @@ name = "rattle-cache-cases"
 version = "0.0.0"
 dependencies = [
  "klaw",
+ "rattle-harness-build",
 ]
+
+[[package]]
+name = "rattle-harness-build"
+version = "0.0.0"

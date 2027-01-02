@@ -1,10 +1,13 @@
-//! Shared by the unpublished Rust harnesses. Like snek-v0.3.0's tests/consumer/build.rs,
-//! reject stale materializations. We always have snek, so it can check the full source
-//! ledger (including dependencies) and we always compile its output from OUT_DIR.
+//! Shared build logic for the unpublished Rust harnesses. Like snek-v0.3.0's
+//! tests/consumer/build.rs, reject stale materializations. We always have snek, so it
+//! can check the full source ledger (including dependencies) and we always compile its
+//! output from OUT_DIR.
 
 use std::{collections::BTreeSet, env, fs, path::Path, process::Command};
 
-fn main() {
+/// Emits the calling harness's generated Rust from its proven MIR into `OUT_DIR/generated`,
+/// rejecting stale materializations and registering rerun directives for watched inputs.
+pub fn emit() {
 	for cfg in ["mir2rs_scalar", "mir2rs_test_sets"] {
 		println!("cargo::rustc-check-cfg=cfg({cfg})");
 	}

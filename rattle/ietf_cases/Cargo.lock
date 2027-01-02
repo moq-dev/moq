@@ -50,11 +50,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rattle-harness-build"
+version = "0.0.0"
+
+[[package]]
 name = "rattle-ietf-cases"
 version = "0.0.0"
 dependencies = [
  "flate2",
  "klaw",
+ "rattle-harness-build",
  "rattle-test-support",
 ]
 
