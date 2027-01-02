@@ -221,11 +221,18 @@ export class Backpressure {
 		this.#decoding.push(timestamp);
 	}
 
-	/** The ring was flushed for a new timeline: its playhead is unknown until the next frame anchors it. */
-	reset(): void {
+	/**
+	 * The ring was flushed for a new timeline: its playhead is unknown until the next frame anchors it.
+	 * Ring-only transitions keep the encoded queue, while an interrupted playback drops it too.
+	 */
+	reset(dropQueued = false): void {
 		this.#playhead = undefined;
 		this.#clock = undefined;
 		this.#started = false;
+		if (dropQueued) {
+			this.#queued = undefined;
+			this.#complete = false;
+		}
 		this.#decoding = [];
 		this.#inserted = undefined;
 		this.#offset = 0;
@@ -670,9 +677,12 @@ export class AudioBuffer {
 		this.#worklet.port.postMessage(msg);
 	}
 
-	/** Flush buffered samples and re-stall, ready to anchor the next utterance (buffered mode). */
-	reset(): void {
-		this.#reset(false);
+	/**
+	 * Flush buffered samples and re-stall, ready to anchor the next utterance (buffered mode).
+	 * `dropQueued` also clears the encoded admission state for an interrupted playback.
+	 */
+	reset(dropQueued = false): void {
+		this.#reset(false, dropQueued);
 	}
 
 	/**
@@ -684,7 +694,7 @@ export class AudioBuffer {
 		this.#reset(true);
 	}
 
-	#reset(next: boolean): void {
+	#reset(next: boolean, dropQueued = false): void {
 		if (!next) {
 			this.#tail = undefined;
 			this.#started = undefined;
@@ -697,7 +707,7 @@ export class AudioBuffer {
 			...(this.#playing && { playing: this.#playing.peek() }),
 		};
 		this.#worklet.port.postMessage(msg);
-		this.#backpressure.reset();
+		this.#backpressure.reset(dropQueued);
 		this.#offset = undefined;
 		this.#rendered = [];
 	}

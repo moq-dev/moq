@@ -1,5 +1,5 @@
 import * as Browser from "@moq/browser";
-import { Duration, Instant, type Wall } from "@moq/clock";
+import { Duration, Instant, now, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
@@ -197,6 +197,9 @@ type Attempt = {
 	// milliseconds.
 	trail?: { since: number; latest: number; least: number };
 	refill?: Container.ConsumerProps["refill"];
+	// A public reset drops every frame received before this instant. The first later frame releases the
+	// subscription from its latest-only join and starts the new timeline.
+	reset?: { after: Instant; pending: Signal<boolean> };
 };
 
 type CodecControl = {
@@ -284,6 +287,10 @@ export class Decoder {
 	// Only the active attempt owns the shared clock, ring and admission accounting.
 	#active?: Attempt;
 	#pending = new Signal<Attempt | undefined>(undefined);
+	// Changes only for a public reset, which restarts the active attempt without making internal ring
+	// flushes resubscribe.
+	#resetGeneration = new Signal(0);
+	#resetBoundary?: Instant;
 
 	// The live observer's max delay: the shared budget, raised to the delay plus the estimator's ceiling.
 	#observeMaxDelay = new Signal<Duration>(Duration.ZERO);
@@ -726,7 +733,7 @@ export class Decoder {
 		const enabled = effect.get(this.in.enabled);
 		if (!enabled) return;
 		if (effect.get(this.sync.out.instant)) {
-			this.reset();
+			this.#flush();
 			return;
 		}
 
@@ -775,6 +782,8 @@ export class Decoder {
 	}
 
 	#runDecoder(effect: Effect): void {
+		// A public reset tears down the current attempt and makes this effect build a fresh subscription.
+		effect.get(this.#resetGeneration);
 		// The group order and the head hold belong to the playback mode, so a mode change subscribes
 		// and reads anew.
 		const order = mediaOrder(effect.get(this.sync.out.buffered));
@@ -817,7 +826,7 @@ export class Decoder {
 
 		if (broadcast && resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) {
 			// The ring holds the timeline a seek left.
-			this.reset();
+			this.#flush();
 			this.#retire();
 			return;
 		}
@@ -850,7 +859,7 @@ export class Decoder {
 			return;
 		// A seek leaves everything the ring holds behind.
 		const moved = !!current?.refill !== dvr || current?.origin !== origin;
-		if (current && moved) this.reset();
+		if (current && moved) this.#flush();
 		if (this.#stream?.closed !== active.closed || current?.order !== order || moved) this.#stopActive();
 
 		// Another broadcast (a new name, or a republish) brings its own timeline, which a ring and a
@@ -862,16 +871,23 @@ export class Decoder {
 		if (previous && (previous.path !== stream.path || previous.identity !== stream.identity)) {
 			// A seek onto another broadcast already reset the clock, which video may have anchored since.
 			if (previous.origin === stream.origin) this.sync.reset();
-			this.reset();
+			this.#flush();
 		} else if (previous && phase.kind === "stopped") {
 			// The picture returns at the live edge. Re-join audio to that clock immediately,
 			// rather than stretching the retained ring's lag back over several seconds. A
 			// running rendition swap keeps its seamless handover.
-			this.reset();
+			this.#flush();
 		}
 
 		const run = new Effect();
 		const failure = new Signal<Error | undefined>(undefined);
+		const resetAt = this.#resetBoundary;
+		const resetState = resetAt === undefined ? undefined : { after: resetAt, pending: new Signal(true) };
+		const delay = resetState
+			? new Derived([this.#upstream, resetState.pending], (upstream, pending) =>
+					pending ? { min: Duration.ZERO, max: Duration.ZERO } : upstream,
+				)
+			: this.#upstream;
 		const rendition: Key = { path: broadcast.path.peek(), id: track };
 		// Reselecting closes only a candidate. An active decoder lives until takeover or a stop.
 		effect.cleanup(() => {
@@ -907,8 +923,8 @@ export class Decoder {
 				subscribeMedia(run, {
 					...props,
 					place,
-					delay: this.#upstream,
-					warmup: priming,
+					delay,
+					warmup: resetState ? Duration.ZERO : priming,
 					order,
 				});
 			if (!read) {
@@ -946,8 +962,10 @@ export class Decoder {
 					const sub = subscribeMedia(obs, {
 						...props,
 						place: caught === undefined ? place : new Signal({ group: caught, settled: true }),
-						delay: new Derived([this.#delay, this.#observeMaxDelay], ({ min }, max) => ({ min, max })),
-						warmup: warmup(config),
+						delay: resetState
+							? delay
+							: new Derived([this.#delay, this.#observeMaxDelay], ({ min }, max) => ({ min, max })),
+						warmup: resetState ? Duration.ZERO : warmup(config),
 						order,
 					});
 					if (!sub) return;
@@ -975,6 +993,7 @@ export class Decoder {
 				identity: key,
 				order,
 				origin,
+				reset: resetState,
 			};
 			if (this.#active) this.#pending.set(attempt);
 			else this.#activate(attempt);
@@ -1118,6 +1137,23 @@ export class Decoder {
 		};
 		for (;;) {
 			const next = await nextMedia(consumer, effect.abort);
+			if (effect.abort.aborted) break;
+			// A public reset starts a fresh live join at the latest group. Drain anything that was already
+			// received when reset was called, including frames replayed from the relay's cache, without
+			// handing it to the reorder queue or codec. Ends and gaps from that old burst carry no boundary
+			// for the new timeline either.
+			if (attempt.reset?.pending.peek() && next?.kind === "frame") {
+				if (!next.frame.arrival.gt(attempt.reset.after)) continue;
+				attempt.reset.pending.set(false);
+				this.#resetBoundary = undefined;
+			}
+			if (attempt.reset?.pending.peek() && next && next.kind !== "frame") {
+				if (next.kind === "finish") {
+					await this.#onFinish(attempt, codec, () => written);
+					break;
+				}
+				continue;
+			}
 			if (next?.kind !== "frame") {
 				// The track ending, or a gap or end, cuts a held head short.
 				if (!(await play(order.flush()))) return;
@@ -1425,8 +1461,13 @@ export class Decoder {
 			effect.run((inner) => {
 				const network = inner.get(consumer.buffered);
 				const decode = inner.get(this.#decodeBuffered);
+				if (attempt.reset && inner.get(attempt.reset.pending)) {
+					this.#out.buffered.set([]);
+					return;
+				}
 				this.#out.buffered.update(() => Container.mergeBufferedRanges(network, decode));
 			});
+			effect.cleanup(() => this.#out.buffered.set([]));
 
 			// What has arrived but not been decoded is what covers the part of the target held encoded, so
 			// the decode loop's held frame is released once enough is queued behind it. That includes the
@@ -1437,6 +1478,11 @@ export class Decoder {
 				if (!ring) return;
 				const pending = inner.get(read);
 				const network = inner.get(consumer.buffered);
+				if (attempt.reset && inner.get(attempt.reset.pending)) {
+					inner.set(this.#queued, undefined);
+					ring.queued(undefined);
+					return;
+				}
 				let newest = pending.newest;
 				// What the consumer holds has arrived too, so its newest end is how far the received audio
 				// reaches, though the gate keeps it encoded.
@@ -1718,14 +1764,25 @@ export class Decoder {
 		});
 	}
 
-	/**
-	 * Flush the audio buffer and re-stall, re-anchoring playback to the next frame.
-	 * Use in buffered mode at an utterance boundary (see Sync.reset).
-	 */
-	reset(): void {
+	// Flush only the render and decode accounting. Internal source, seek, and mode transitions use this
+	// without restarting their subscription.
+	#flush(dropQueued = false): void {
 		this.#decodeBuffered.set([]);
 		this.#queued.set(undefined);
-		this.#ring.peek()?.reset();
+		this.#ring.peek()?.reset(dropQueued);
+	}
+
+	/**
+	 * Flush the audio buffer and re-stall, re-anchoring playback to the first frame received afterwards.
+	 * Every frame already received, including one still held by the active container consumer, is dropped.
+	 */
+	reset(): void {
+		this.#resetBoundary = now();
+		this.#retire();
+		this.#pending.peek()?.effect.close();
+		this.#pending.set(undefined);
+		this.#flush(true);
+		this.#resetGeneration.update((generation) => generation + 1);
 	}
 
 	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a

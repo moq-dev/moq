@@ -754,7 +754,7 @@ export class Player {
 		return collect([this.video, this.audio], this.#rewind.playing.peek().path.peek());
 	}
 
-	/** Re-anchor buffered playback at a content boundary. */
+	/** Interrupt buffered playback and re-anchor at the first frame received afterwards. */
 	reset(): void {
 		this.sync.reset();
 		this.audio.reset();

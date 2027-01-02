@@ -852,6 +852,39 @@ for (const cmaf of [false, true]) {
 	});
 }
 
+it("drops buffered audio already received on reset and starts the next burst", async () => {
+	const playback = await play(Duration.millis(80), true);
+	try {
+		for (let i = 0; i < 100; i++) {
+			playback.push(frame());
+			await playback.caughtUp();
+		}
+		await waitFor(playback.inserted, (value) => value.length > 0);
+
+		const before = playback.inserted().length;
+		const chunksBefore = audioInputs.length;
+		playback.sync.reset();
+		playback.decoder.reset();
+		expect(playback.buffered.peek()).toEqual([]);
+		await waitFor(playback.reading, Boolean);
+		expect(playback.inserted().slice(before)).toEqual([]);
+		await clock.advance(Duration.millis(1));
+		const firstNew = frameTimestamp + 20_000;
+		for (let i = 0; i < 8; i++) {
+			playback.push(frame());
+			await playback.caughtUp();
+		}
+		await waitFor(playback.inserted, (value) => value.some((timestamp) => timestamp >= firstNew));
+
+		const after = playback.inserted().slice(before);
+		expect(after.length).toBeGreaterThan(0);
+		expect(after.every((timestamp) => timestamp >= firstNew)).toBe(true);
+		expect(audioInputs.slice(chunksBefore).every((timestamp) => timestamp >= firstNew)).toBe(true);
+	} finally {
+		playback.close();
+	}
+});
+
 it("rejoins the clock after decoding returns from absence", async () => {
 	const playback = await play(Duration.millis(100));
 	const reanchor = spyOn(playback.sync, "reset");

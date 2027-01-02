@@ -537,14 +537,24 @@ describe("Backpressure", () => {
 		expect(Bun.peek.status(wait)).toBe("fulfilled");
 	});
 
-	// An utterance that arrived whole before the reset changes nothing queued, so nothing would
-	// report it again: forgetting it would hold its first frame until the next utterance.
-	it("keeps what is queued across a reset", () => {
+	// A ring-only reset leaves encoded media in the consumer, so the decoder can continue filling it.
+	it("keeps what is queued across a ring-only reset", () => {
 		const gate = new Backpressure(1000, true, Duration.millis(2000));
 		gate.queued(ms(5000));
 		gate.observe(ms(0), false);
 		gate.reset();
 		expect(Bun.peek.status(gate.wait(ms(0), new AbortController().signal))).toBe("fulfilled");
+	});
+
+	it("drops the encoded high-water mark on an interrupted reset", () => {
+		const gate = new Backpressure(1000, true, Duration.millis(2000));
+		gate.queued(ms(5000));
+		gate.observe(ms(0), false);
+		gate.reset(true);
+		const controller = new AbortController();
+		const wait = gate.wait(ms(0), controller.signal);
+		expect(Bun.peek.status(wait)).toBe("pending");
+		controller.abort();
 	});
 });
 

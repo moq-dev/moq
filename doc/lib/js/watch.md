@@ -249,7 +249,7 @@ For content emitted faster than real time (such as AI voice/TTS bursts with futu
 <moq-watch url="..." name="bot/tts.hang" delay="100ms" lookahead="30s"></moq-watch>
 ```
 
-Call `el.reset()` to flush and re-anchor immediately (for example, on a user barge-in). Keep `lookahead` at `0` for normal live streams.
+Call `el.reset()` to interrupt buffered playback and re-anchor at the first frame received afterwards, such as on a user barge-in. It drops every frame already received. Declared pauses preserve buffered audio and do not need reset. Keep `lookahead` at `0` for normal live streams.
 
 ## Rewinding
 
