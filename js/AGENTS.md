@@ -1,5 +1,4 @@
-Run recipes via `just js <recipe>`. Generic TS rules live in `quest context ts`.
-Read `signals/src/index.ts` before touching reactive code.
+Run recipes via `just js <recipe>`. Read `signals/src/index.ts` before touching reactive code.
 
 # Components & Checks
 

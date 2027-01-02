@@ -1,5 +1,3 @@
-Generic Rust rules live in `quest context rust`.
-
 # Crates
 
 - In public APIs, define our own types instead of re-exporting or naming types from third-party dependencies that often break compatibility (first-party workspace crates are exempt).
