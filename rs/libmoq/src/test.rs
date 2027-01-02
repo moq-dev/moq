@@ -476,13 +476,8 @@ fn last_error_protocol_captures_a_stream_app_code() {
 	extern "C" fn capture(user_data: *mut c_void, code: i32) {
 		assert!(code < 0, "expected a negative status, got {code}");
 		let slot = unsafe { &mut *(user_data as *mut Option<moq_protocol_error>) };
-		let mut out = moq_protocol_error {
-			scope: 0,
-			code: 0,
-			kind: 0,
-		};
-		assert_eq!(unsafe { moq_error_protocol(&mut out) }, 0);
-		*slot = Some(out);
+		// SAFETY: the callback has a protocol error and a successful call fills the record.
+		*slot = Some(unsafe { out_param::filled(0, |dst| moq_error_protocol(dst)) });
 	}
 
 	let mut captured: Option<moq_protocol_error> = None;
@@ -856,12 +851,12 @@ fn timestamps_round_trip_exactly() {
 			0
 		);
 		let datagram_id = id(datagrams.recv());
-		let mut datagram = moq_datagram {
-			payload: std::ptr::null(),
-			payload_size: 0,
-			timestamp: &tick,
-		};
-		assert_eq!(unsafe { moq_consume_datagram(datagram_id, &mut datagram) }, 0);
+		// SAFETY: the first datagram proves the subscription was answered. Both reads fill
+		// their whole destination, and the payload and timestamp still have a live owner.
+		let info = unsafe { out_param::filled(1, |dst| moq_consume_datagrams_info(datagram_consumer, dst)) };
+		assert_eq!((info.priority, info.timescale), (0, scale.unwrap_or_default()));
+		let datagram = unsafe { out_param::filled(0, |dst| moq_consume_datagram(datagram_id, dst)) };
+		assert_eq!(datagram.payload_size, payload.len());
 		assert_eq!(read_timestamp(datagram.timestamp), written, "{name} datagram");
 		assert_eq!(moq_consume_datagram_free(datagram_id), 0);
 
@@ -873,12 +868,9 @@ fn timestamps_round_trip_exactly() {
 		let mut json = moq_json::stream::Producer::<serde_json::Value>::new(producer, Default::default());
 		json.append(&serde_json::json!(1), written.try_into().unwrap()).unwrap();
 		let value_id = id(values.recv());
-		let mut value = moq_json_value {
-			json: std::ptr::null(),
-			json_len: 0,
-			timestamp: &tick,
-		};
-		assert_eq!(unsafe { moq_consume_json_value(value_id, &mut value) }, 0);
+		// SAFETY: a successful read fills the record, borrowing the live value.
+		let value = unsafe { out_param::filled(0, |dst| moq_consume_json_value(value_id, dst)) };
+		assert_eq!(borrowed_string(value.json, value.json_len).unwrap(), "1");
 		assert_eq!(read_timestamp(value.timestamp), written, "{name} JSON value");
 		assert_eq!(moq_consume_json_value_free(value_id), 0);
 
@@ -3565,6 +3557,17 @@ fn named_consumers_cancel_while_subscribing() {
 			request_cb.recv()
 		});
 
+		// SAFETY: each successful call fills the record and the request is still held.
+		let actual = unsafe {
+			out_param::filled(0, |dst| {
+				if datagrams {
+					moq_datagram_request_name(request, dst)
+				} else {
+					moq_track_request_name(request, dst)
+				}
+			})
+		};
+		assert_eq!(out_param::text(actual).as_bytes(), name);
 		assert_eq!(cancel(task), 0);
 		assert_eq!(cb.recv_terminal(), 0, "a cancelled subscribe ends cleanly");
 		assert_eq!(

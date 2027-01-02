@@ -758,15 +758,22 @@ impl Cluster {
 	/// cluster closes, or when the client can never reach it.
 	fn peer_client(&self, addrs: &moq_tokio::Addrs, target: &DialTarget) -> anyhow::Result<Option<PeerClient>> {
 		// LAN peers need their own fingerprint, even on a shared listener.
-		let shared_client = match &mut *self.shared.dialers.lock() {
-			DialersPhase::Open(state) if !target.lan && target.fingerprints.is_empty() => {
-				if state.shared_client.is_none() && self.shared.config.api.url.is_some() {
-					state.shared_client = Some(self.peer_config(false, None)?.init()?);
-				}
-				state.shared_client.clone()
+		let unpinned = !target.lan && target.fingerprints.is_empty();
+		let shared_client = if unpinned && self.shared.config.api.url.is_some() {
+			let Some(client) = self
+				.shared
+				.dialers
+				.shared_client(|| Ok(self.peer_config(false, None)?.init()?))?
+			else {
+				return Ok(None);
+			};
+			Some(client)
+		} else {
+			match &*self.shared.dialers.lock() {
+				DialersPhase::Open(state) if unpinned => state.shared_client.clone(),
+				DialersPhase::Open(_) => None,
+				DialersPhase::Closing(_) => return Ok(None),
 			}
-			DialersPhase::Open(_) => None,
-			DialersPhase::Closing(_) => return Ok(None),
 		};
 		let (client, held, leaf_pins) = match shared_client {
 			Some(shared) => (shared, None, None),

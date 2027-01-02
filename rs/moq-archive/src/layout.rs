@@ -373,6 +373,34 @@ pub(crate) struct Table {
 }
 
 impl Table {
+	/// Check the summary reader's one blind spot independently of validation.
+	#[cfg(any(test, feature = "_fuzz"))]
+	pub(crate) fn skips_only_interior_entries(prefix: &[u8], timed: bool) -> bool {
+		let mut reader = Reader {
+			prefix,
+			at: 0,
+			size: prefix.len() as u64,
+		};
+		let Ok(table) = Self::parse(&mut reader, timed) else {
+			return false;
+		};
+		let [first, middle @ .., last] = table.entries.as_slice() else {
+			return false;
+		};
+		let mut overlap = false;
+		for run in table.skips.into_iter().flatten() {
+			if run.contains(&first.sequence)
+				|| run.end > last.sequence
+				|| (table.frame_start > 0 && run.start <= first.sequence)
+			{
+				return false;
+			}
+			let index = middle.partition_point(|entry| entry.sequence < run.start);
+			overlap |= middle.get(index).is_some_and(|entry| run.contains(&entry.sequence));
+		}
+		overlap
+	}
+
 	/// Decode the table an object of `size` bytes leads with from `prefix`, its first bytes, or
 	/// `None` when the table goes on past them. `timed` is as for [`Object::decode`].
 	pub(crate) fn decode(prefix: &[u8], size: u64, timed: bool) -> Result<Option<Self>> {

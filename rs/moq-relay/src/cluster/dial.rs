@@ -592,6 +592,8 @@ impl Drop for Dial {
 #[derive(Clone)]
 pub(super) struct Dialers {
 	state: Arc<Mutex<DialersPhase>>,
+	/// Only simultaneous first users of the shared socket serialize on its bind.
+	opening: Arc<Mutex<()>>,
 	pub(super) peers: kio::Producer<Registrations>,
 	/// Set on close. Each dial task holds a receiver, so [`watch::Sender::closed`]
 	/// waits for every one of them to end.
@@ -647,6 +649,7 @@ impl Dialers {
 	pub(super) fn new() -> Self {
 		Self {
 			peers: kio::Producer::new(HashMap::new()),
+			opening: Default::default(),
 			state: Arc::new(Mutex::new(DialersPhase::Open(Box::new(DialersState::new())))),
 			stop: Arc::new(tokio::sync::watch::Sender::new(false)),
 		}
@@ -654,6 +657,32 @@ impl Dialers {
 
 	pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, DialersPhase> {
 		self.state.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	pub(super) fn shared_client(
+		&self,
+		init: impl FnOnce() -> anyhow::Result<moq_tokio::Client>,
+	) -> anyhow::Result<Option<moq_tokio::Client>> {
+		let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+		let _opening_guard = {
+			let phase = self.lock();
+			let DialersPhase::Open(state) = &*phase else {
+				return Ok(None);
+			};
+			if let Some(client) = &state.shared_client {
+				return Ok(Some(client.clone()));
+			}
+			self.stop.subscribe()
+		};
+		// TLS files and the socket bind may block. Close and unrelated registrations
+		// must be able to proceed, so check the phase again before publishing.
+		let client = init()?;
+		let mut phase = self.lock();
+		let DialersPhase::Open(state) = &mut *phase else {
+			return Ok(None);
+		};
+		state.shared_client.get_or_insert(client);
+		Ok(state.shared_client.clone())
 	}
 
 	/// Keep `client`, which dials `peer`, until [`Self::close`] or until the guard drops, which queues its
@@ -834,7 +863,19 @@ impl Cluster {
 		// Dialability depends on the listener's QUIC endpoint still running.
 		config.dialable(&target.url).map_err(ConnectError::failed)?;
 		if bind && state.shared_client.is_none() {
-			state.shared_client = Some(config.init().map_err(ConnectError::failed)?);
+			drop(phase);
+			self.shared
+				.dialers
+				.shared_client(|| Ok(config.init()?))
+				.map_err(ConnectError::failed)?
+				.ok_or(ConnectError::Closed)?;
+			phase = self.shared.dialers.lock();
+			if matches!(*phase, DialersPhase::Closing(_)) {
+				return Err(ConnectError::Closed);
+			}
+			if self.shared.shutdown.deadline().is_some() {
+				return Err(ConnectError::Draining);
+			}
 		}
 		let peers = &self.shared.dialers.peers;
 		peers
@@ -914,3 +955,6 @@ impl Cluster {
 		))
 	}
 }
+
+#[cfg(test)]
+mod test;

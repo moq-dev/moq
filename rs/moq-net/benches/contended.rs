@@ -23,14 +23,14 @@ use track_setup::{CACHE_CAPACITY, PAYLOAD, at, timed};
 const WRITERS: [usize; 4] = [1, 2, 4, 8];
 
 /// Write `iterations` single-frame groups across independent tracks sharing one pool.
-fn parallel_write(pool: &cache::Pool, writers: usize, iterations: u64) -> Duration {
+fn parallel_write(pool: &cache::Pool, writers: usize, iterations: Iterations) -> Duration {
 	let barrier = Arc::new(Barrier::new(writers + 1));
 	std::thread::scope(|scope| {
-		let handles: Vec<_> = (0..writers)
-			.map(|writer| {
+		let handles: Vec<_> = iterations
+			.split(writers)
+			.map(|share| {
 				let pool = pool.clone();
 				let barrier = barrier.clone();
-				let iterations = iterations / writers as u64 + u64::from((writer as u64) < iterations % writers as u64);
 				scope.spawn(move || {
 					let mut info = broadcast::Info::default();
 					info.pool = pool;
@@ -40,7 +40,7 @@ fn parallel_write(pool: &cache::Pool, writers: usize, iterations: u64) -> Durati
 					// Arrive once setup is done, then park until the main thread has stamped the clock.
 					barrier.wait();
 					barrier.wait();
-					for key in 0..iterations {
+					for (key, _) in (0u64..).zip(share) {
 						let group = track.append_group(Frame::new(at(key), payload.clone())).unwrap();
 						group.finish().unwrap();
 					}
@@ -69,10 +69,10 @@ fn shared_pool(writers: usize) -> (cache::Pool, usize) {
 
 /// Each iteration is one frame write, wherever it landed, so the per-iteration time is already
 /// the number to compare across writer counts. Timed by the writers' span, without their setup.
-#[bench(args = WRITERS, setup = shared_pool)]
+#[bench(self_timed, args = WRITERS, setup = shared_pool)]
 fn track_parallel_write(input: &(cache::Pool, usize), iterations: Iterations) -> Duration {
 	let (pool, writers) = input;
-	parallel_write(pool, *writers, iterations.get())
+	parallel_write(pool, *writers, iterations)
 }
 
 fn main() {

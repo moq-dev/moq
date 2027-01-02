@@ -138,8 +138,8 @@ pub extern "C" fn moq_allocator_reserve(allocator: u32, track: u32, max_bps: u64
 pub unsafe extern "C" fn moq_reservation_rate(reservation: u32, bps: *mut u64, present: *mut bool) -> i32 {
 	ffi::enter(move || {
 		let reservation = ffi::parse_id(reservation)?;
-		let bps = unsafe { ffi::out_ptr(bps)? };
-		let present = unsafe { ffi::out_ptr(present)? };
+		let bps = ffi::out_ptr(bps)?;
+		let present = ffi::out_ptr(present)?;
 		match State::lock()
 			.bandwidth
 			.reservation(reservation)?
@@ -262,8 +262,8 @@ pub extern "C" fn moq_viewers_set_target(viewers: u32, target_bps: u64, present:
 pub unsafe extern "C" fn moq_viewer_rate(viewer: u32, bps: *mut u64, present: *mut bool) -> i32 {
 	ffi::enter(move || {
 		let viewer = ffi::parse_id(viewer)?;
-		let bps = unsafe { ffi::out_ptr(bps)? };
-		let present = unsafe { ffi::out_ptr(present)? };
+		let bps = ffi::out_ptr(bps)?;
+		let present = ffi::out_ptr(present)?;
 		let rate = State::lock()
 			.bandwidth
 			.viewer
@@ -345,8 +345,8 @@ pub extern "C" fn moq_session_recv_bandwidth(session: u32) -> i32 {
 pub unsafe extern "C" fn moq_bandwidth_consumer_peek(consumer: u32, bps: *mut u64, present: *mut bool) -> i32 {
 	ffi::enter(move || {
 		let consumer = ffi::parse_id(consumer)?;
-		let bps = unsafe { ffi::out_ptr(bps)? };
-		let present = unsafe { ffi::out_ptr(present)? };
+		let bps = ffi::out_ptr(bps)?;
+		let present = ffi::out_ptr(present)?;
 		let consumer = State::lock()
 			.bandwidth
 			.consumers
@@ -525,8 +525,7 @@ pub extern "C" fn moq_rate_control_create(reservation: u32, policy: moq_rate_pol
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_rate_control_target(control: u32, target: *mut moq_rate_target) -> i32 {
 	ffi::enter(move || {
-		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
-		let target = unsafe { ffi::out_ptr(target)? };
+		let target = ffi::out_ptr(target)?;
 		let current = State::lock()
 			.bandwidth
 			.controls
@@ -554,8 +553,7 @@ pub unsafe extern "C" fn moq_rate_control_target(control: u32, target: *mut moq_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_rate_control_update(control: u32, target: *mut moq_rate_target) -> i32 {
 	ffi::enter(move || {
-		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
-		let target = unsafe { ffi::out_ptr(target)? };
+		let target = ffi::out_ptr(target)?;
 		let mut state = State::lock();
 		let control = state
 			.bandwidth

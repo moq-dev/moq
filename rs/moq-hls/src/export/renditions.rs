@@ -947,7 +947,9 @@ impl Producer {
 			.video
 			.renditions
 			.iter()
-			.filter(move |(_, config)| !skip_windowed(config.start, config.end, live_video, false))
+			.filter(move |(name, config)| {
+				master::is_path_segment(name) && !skip_windowed(config.start, config.end, live_video, false)
+			})
 			.map(|(name, config)| {
 				let reference = (config.broadcast.clone(), config.track(name).to_string());
 				((Kind::Video, name.clone()), reference)
@@ -956,7 +958,11 @@ impl Producer {
 			.audio
 			.renditions
 			.iter()
-			.filter(move |(_, config)| config.autoselect && !skip_windowed(config.start, config.end, live_audio, false))
+			.filter(move |(name, config)| {
+				master::is_path_segment(name)
+					&& config.autoselect
+					&& !skip_windowed(config.start, config.end, live_audio, false)
+			})
 			.map(|(name, config)| {
 				let reference = (config.broadcast.clone(), config.track(name).to_string());
 				((Kind::Audio, name.clone()), reference)
@@ -965,7 +971,9 @@ impl Producer {
 			.text
 			.renditions
 			.iter()
-			.filter(move |(_, config)| !skip_windowed(config.start, config.end, live_text, false))
+			.filter(move |(name, config)| {
+				master::is_path_segment(name) && !skip_windowed(config.start, config.end, live_text, false)
+			})
 			.map(|(name, config)| {
 				let reference = (config.broadcast.clone(), config.track(name).to_string());
 				((Kind::Text, name.clone()), reference)
@@ -1136,9 +1144,6 @@ impl Producer {
 			let existing = current.renditions.contains_key(&key);
 			if skip_windowed(video.start, video.end, live_video, existing) {
 				warn_windowed(&mut current.warned_windows, &key, video.start, video.end);
-				if let Some(rendition) = current.renditions.get(&key) {
-					rendition.refresh(Metadata::from(video).current(false));
-				}
 				continue;
 			}
 			if let Some(rendition) = current.renditions.get(&key) {
@@ -1169,9 +1174,6 @@ impl Producer {
 			let existing = current.renditions.contains_key(&key);
 			if skip_windowed(audio.start, audio.end, live_audio, existing) {
 				warn_windowed(&mut current.warned_windows, &key, audio.start, audio.end);
-				if let Some(rendition) = current.renditions.get(&key) {
-					rendition.refresh(Metadata::from(audio).current(false));
-				}
 				continue;
 			}
 			if let Some(rendition) = current.renditions.get(&key) {
@@ -1204,9 +1206,6 @@ impl Producer {
 			let existing = current.renditions.contains_key(&key);
 			if skip_windowed(text.start, text.end, live_text, existing) {
 				warn_windowed(&mut current.warned_windows, &key, text.start, text.end);
-				if let Some(rendition) = current.renditions.get(&key) {
-					rendition.refresh(Metadata::from(text).current(false));
-				}
 				continue;
 			}
 			if let Some(rendition) = current.renditions.get(&key) {

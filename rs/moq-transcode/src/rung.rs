@@ -140,8 +140,9 @@ pub(crate) trait Media: Clone + Send + Sync + Sized + 'static {
 	fn fetch(
 		rung: &Rung<Self>,
 		fill: &moq_net::track::FillGroups,
-		source: moq_net::group::Consumer,
+		source: &mut moq_net::group::Consumer,
 		sequence: u64,
+		output: &mut Writing,
 	) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
@@ -737,9 +738,8 @@ fn spawn_fill<M: Media>(
 			};
 			let Some(sequence) = sequence else { break };
 			last = Some(sequence);
-			if let Err(err) = fetch(&rung, &fill, sequence, &limit).await {
-				tracing::warn!(%err, sequence, "transcode fetch failed");
-			}
+			// fetch reports failures before releasing its readers.
+			let _ = fetch(&rung, &fill, sequence, &limit).await;
 		}
 	});
 }
@@ -782,6 +782,7 @@ pub(crate) async fn fetch<M: Media>(
 	let track = match rung.broadcast.track(&rung.source) {
 		Ok(track) => track,
 		Err(err) => {
+			tracing::warn!(%err, sequence, "transcode fetch failed");
 			refuse(err.clone());
 			return Err(err.into());
 		}
@@ -811,15 +812,20 @@ pub(crate) async fn fetch<M: Media>(
 	};
 	// The output group has its source group's key. The read placing a time stays held until
 	// the group is transcoded, as the interest its group arrived on.
-	let (_, source, _placing) = match located {
+	let (_, mut source, _placing) = match located {
 		Ok(Some(found)) => found,
 		// No group starts from the floor through the time.
 		Ok(None) if time => {
 			fill.drop_groups(sequence..sequence + 1);
 			return Ok(());
 		}
-		Ok(None) => return drop_gap(rung, &track, fill, sequence).await,
+		Ok(None) => {
+			return drop_gap(rung, &track, fill, sequence)
+				.await
+				.inspect_err(|err| tracing::warn!(%err, sequence, "transcode gap lookup failed"));
+		}
 		Err(err) => {
+			tracing::warn!(%err, sequence, "transcode fetch failed");
 			refuse(err.clone());
 			return Err(err.into());
 		}
@@ -831,13 +837,20 @@ pub(crate) async fn fetch<M: Media>(
 		permit = limit.acquire() => permit.expect("the semaphore stays open"),
 	};
 
-	let result = M::fetch(rung, fill, source, sequence).await;
-	if result.is_err() {
-		// Before acceptance this releases the waiting readers. After it, the group's
-		// own abort is authoritative and this fill no longer owes the key.
-		refuse(moq_net::Error::Stream(moq_net::StreamError::Internal));
+	// Own the writer here: a codec error after acceptance must be logged before
+	// dropping the writer wakes the reader, just as before an explicit refusal.
+	let mut output = Writing(None, source.start);
+	if let Err(err) = M::fetch(rung, fill, &mut source, sequence, &mut output).await {
+		tracing::warn!(%err, sequence, "transcode fetch failed");
+		if output.0.is_none() {
+			refuse(moq_net::Error::Stream(moq_net::StreamError::Internal));
+		}
+		return Err(err);
 	}
-	result
+	output
+		.close(source.end())
+		.inspect_err(|err| tracing::warn!(%err, sequence, "transcode fetch failed"))?;
+	Ok(())
 }
 
 /// The source group fill key `sequence` names, its start, and for a `time` start the read that
@@ -1115,8 +1128,9 @@ impl Media for Video {
 	async fn fetch(
 		rung: &Rung,
 		fill: &moq_net::track::FillGroups,
-		mut source: moq_net::group::Consumer,
+		source: &mut moq_net::group::Consumer,
 		sequence: u64,
+		output: &mut Writing,
 	) -> Result<(), Error> {
 		// A fresh pipeline per fetched group: groups are independently decodable,
 		// so the encoder starts clean at the group's keyframe. The open is not
@@ -1141,22 +1155,22 @@ impl Media for Video {
 		}
 
 		// Already written, as by the live path: nothing left to serve.
-		let Some(output) = fill.accept(key, None)? else {
+		let Some(group) = fill.accept(key, None)? else {
 			return Ok(());
 		};
 		// A fetch builds its own pipeline, so it is billable work even when the
 		// live path is idle. Reference counted, so overlapping the live session
 		// bills the rendition once rather than twice.
 		let active = rung.media.active.attach(&rung.media.rendition);
-		let demand = output.demand();
-		let mut output = Writing(Some(output), key);
+		let demand = group.demand();
+		output.0 = Some(group);
 		let mut first = true;
 		loop {
-			let wire = match fetch_frame(&mut source, &demand).await? {
+			let wire = match fetch_frame(source, &demand).await? {
 				Fetched::Frame(wire) => wire,
 				Fetched::End => break,
 				Fetched::Stalled => {
-					output.abort();
+					output.0 = None;
 					return Ok(());
 				}
 			};
@@ -1179,10 +1193,10 @@ impl Media for Video {
 
 				pipeline.process(frame.payload, timestamp, keyframe).await?;
 				if pipeline.dropped(key) {
-					output.abort();
+					output.0 = None;
 					return Ok(());
 				}
-				drain(&mut output, &active, &mut pipeline.encoder)?;
+				drain(output, &active, &mut pipeline.encoder)?;
 			}
 		}
 
@@ -1190,11 +1204,11 @@ impl Media for Video {
 		// the frame it was encoded from, so the tail stays in step.
 		pipeline.flush().await?;
 		if pipeline.dropped(key) {
-			output.abort();
+			output.0 = None;
 			return Ok(());
 		}
-		drain(&mut output, &active, &mut pipeline.encoder)?;
-		Ok(output.close(source.end())?)
+		drain(output, &active, &mut pipeline.encoder)?;
+		Ok(())
 	}
 }
 

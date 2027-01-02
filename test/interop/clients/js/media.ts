@@ -219,7 +219,7 @@ const REPLACEMENT_DELAY_MS = 50;
  * `origin::DEFAULT_UPDATE_HOLD`; lite-07 and the JS origin hold none), and the announcement plus
  * the catalog and track subscriptions take five loopback round trips, each charged at QUIC's 1 ms
  * timer granularity. Presentation: a keyframe interval of codec cadence, one frame to decode, and
- * the player's delay. Observation: one page sample and one driver poll.
+ * the player's delay. Observation: retain the existing sample and driver budget.
  */
 const SWITCH_MS = Math.ceil(
 	300 + 5 + KEYFRAME_INTERVAL_MS + 1000 / Pattern.FPS + REPLACEMENT_DELAY_MS + SAMPLE_MS + POLL_INTERVAL_MS,
@@ -1136,7 +1136,7 @@ async function subscriber(
 		label,
 		trace,
 	);
-	await waitForWatch(page);
+	await waitForWatch(page, errors);
 	return [page, errors];
 }
 
@@ -1741,7 +1741,7 @@ try {
 					description: "the replacement catalog and clock",
 					predicate: (s) => s.ready && s.frameId > 0,
 				});
-				// The page shares the host clock, so timing from its own readiness skips the driver's poll lag.
+				// The page shares the host clock, so timing from its own readiness excludes report delivery time.
 				if (ready === undefined) throw new Error("a ready fixture reports when it became ready");
 				const switched = await waitForState(watch, watchErrors, {
 					deadline: ready + SWITCH_MS,

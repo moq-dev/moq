@@ -13,7 +13,9 @@ The public QUIC listener defaults to `listen.bind = "[::]:443"`. To serve only T
 
 For a relay that only dials peers or accepts them on `cluster.listen`, set `listen.enabled = false` (`--listen-enabled=false` or `MOQ_LISTEN_ENABLED=false`). This disables public QUIC, TCP and Unix sockets. Omit public binds, TLS and routing settings. Leave `runtime.workers` on `"auto"` or `"shared"`. LAN discovery needs a public QUIC port.
 
-Cluster and web listeners remain independent. Supply their own certificates for cluster mTLS or HTTPS. A cluster listener still uses `listen.version`, `listen.timeout` and the optional `listen.reset.secret`.
+Cluster and web listeners remain independent. Supply their own certificates for cluster mTLS or HTTPS. A cluster listener still uses the optional `listen.reset.secret`.
+
+When the public listener is disabled, omit `listen.version` unless a cluster listener or a web listener with WebSockets enabled uses it. Omit `listen.timeout` unless a cluster, web or internal HTTP listener uses it. The relay rejects unused settings at startup. Only listeners configured on the relay count, even if an application later serves `relay.web().routes()` on its own socket.
 
 ```toml
 [listen]

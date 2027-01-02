@@ -122,10 +122,18 @@ side samples first in each pair. A change is the median of the pairs' ratios
 (head/base) with a 95% interval from the order statistics around it. A
 benchmark whose whole interval is more than 10% slower is a regression and
 fails its job after the upload, so the Alert workflow reports the failed Weekly run;
-one whose whole interval is more than 10% faster is listed as faster, and the
-rest as unchanged. Coarse or mixed timing windows can withhold a directional verdict as
-`unresolved`, with a reason such as `mixed_window` or `short_per_call_window`. Such a row is
-reported for visibility and does not fail the gate. A benchmark only one side has is reported as new or
+one whose whole interval is more than 10% faster is listed as faster. Only
+`regression` (`slower` in swole) and `faster` indicate direction: an interval
+wholly inside ±10% is `unchanged`, and an interval crossing ±10% is listed
+separately as `inconclusive` (distinct from `unchanged`, and never failing the
+gate). When the two sides cannot be compared fairly, swole withholds a
+directional verdict as `unresolved` with a reason: `mixed_window` (one side
+timed per sample and the other per call), `short_per_call_window` (per-call
+timing where `clock_resolution_ns / 0.02` or `clock_overhead_ns / 0.10` reaches
+either side's median), `timer_changed` (one side switched between wall time and
+`self_timed`, emitting no ratio or 95% interval), or `throughput_changed` (both
+sides declared different work per call, keeping diagnostic ratio/interval
+bounds). Unresolved rows are reported for visibility and never fail the gate. A benchmark only one side has is reported as new or
 removed, as is every benchmark of a base target from before swole's harness
 written with Criterion, which swole times as none. A base target that runs
 neither harness, such as one with a plain `main`, fails its pair. When a pair

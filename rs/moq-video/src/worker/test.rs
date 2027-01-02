@@ -78,3 +78,19 @@ fn a_failed_open_taken_on_the_codec_thread_does_not_join_itself() {
 	let taken = taken_rx.recv().expect("the codec thread panicked");
 	assert!(matches!(taken, Poll::Ready(Some(Error::UnsupportedCodec(_)))));
 }
+
+#[tokio::test]
+async fn codec_thread_uses_the_callers_dispatcher() {
+	use tracing::{dispatcher, subscriber::NoSubscriber};
+	let subscriber = dispatcher::Dispatch::new(NoSubscriber::default());
+	let _guard = dispatcher::set_default(&subscriber);
+	let worker = Worker::<(), _>::open("test-codec", Teardown::Join, |ready, _| {
+		assert!(ready.ok(dispatcher::get_default(Clone::clone)));
+	})
+	.await
+	.unwrap();
+	assert!(std::ptr::eq(
+		subscriber.downcast_ref::<NoSubscriber>().unwrap(),
+		worker.info.downcast_ref::<NoSubscriber>().unwrap()
+	));
+}

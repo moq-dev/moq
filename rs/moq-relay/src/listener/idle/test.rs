@@ -622,3 +622,151 @@ async fn an_unread_response_keeps_what_it_holds() {
 		serving.abort();
 	}
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_accept_needs_actual_http_bytes_to_hold_drain() {
+	let (trigger, shutdown) = Observer::new(TIMEOUT);
+	let (server, _client) = tokio::io::duplex(1024);
+	let acceptor = Acceptor {
+		inner: axum_server::accept::DefaultAcceptor::new(),
+		timeout: Some(TIMEOUT),
+		shutdown: Some(shutdown),
+	};
+	let accepting = acceptor.accept(server, ());
+	trigger.start();
+	let (mut io, _) = accepting.await.unwrap();
+	assert!(futures_util::poll!(std::pin::pin!(io.read_u8())).is_pending());
+	assert!(futures_util::poll!(std::pin::pin!(io.closable())).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_after_chunked_body_preserves_a_pipelined_request() {
+	for suffix in ["", "G", "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"] {
+		let (trigger, shutdown) = Observer::new(TIMEOUT);
+		let (server, mut client) = tokio::io::duplex(1024);
+		let acceptor = Acceptor {
+			inner: axum_server::accept::DefaultAcceptor::new(),
+			timeout: None,
+			shutdown: Some(shutdown),
+		};
+		let (io, requests) = acceptor.accept(server, ()).await.unwrap();
+		let state = requests.state;
+		let mut idle = std::pin::pin!(io.closable());
+		let (release, wait) = tokio::sync::oneshot::channel();
+		let wait = Arc::new(Mutex::new(Some(wait)));
+		let router = Router::new().route(
+			"/",
+			post(move |body: Bytes| {
+				let wait = wait.lock().unwrap().take().unwrap();
+				async move {
+					assert_eq!(body, "x");
+					wait.await.unwrap();
+					StatusCode::NO_CONTENT
+				}
+			})
+			.get(|| async { std::future::pending::<StatusCode>().await }),
+		);
+		let service = Requests { inner: router, state };
+		let builder = builder(None);
+		let mut connection = std::pin::pin!(builder.serve_connection(
+			hyper_util::rt::TokioIo::new(io),
+			hyper_util::service::TowerToHyperService::new(service),
+		));
+		client
+			.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n")
+			.await
+			.unwrap();
+		assert!(futures_util::poll!(&mut connection).is_pending());
+		client.write_all(format!("0\r\n\r\n{suffix}").as_bytes()).await.unwrap();
+		assert!(futures_util::poll!(&mut connection).is_pending());
+		trigger.start();
+		release.send(()).unwrap();
+		let served = futures_util::poll!(&mut connection);
+		if suffix.is_empty() {
+			assert!(served.is_ready());
+		} else {
+			assert!(served.is_pending(), "closed before dispatching {suffix:?}");
+		}
+		assert_eq!(
+			futures_util::poll!(&mut idle).is_pending(),
+			!suffix.is_empty(),
+			"{suffix:?}"
+		);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_after_rejection_does_not_treat_an_unread_body_as_a_head() {
+	let (mut io, mut client, state) = pair(None).await;
+	let mut idle = std::pin::pin!(io.closable());
+	let router = Router::new().route("/", post(|| async { StatusCode::FORBIDDEN }));
+	let mut service = Requests { inner: router, state };
+	// A one-byte body still on the socket, not queued in Hyper.
+	struct Delayed;
+	impl http_body::Body for Delayed {
+		type Data = Bytes;
+		type Error = std::convert::Infallible;
+		fn poll_frame(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+			Poll::Pending
+		}
+		fn size_hint(&self) -> SizeHint {
+			SizeHint::with_exact(1)
+		}
+	}
+	let request = Request::post("/").body(Delayed).unwrap();
+	assert_eq!(service.call(request).await.unwrap().status(), StatusCode::FORBIDDEN);
+	client.write_all(b"x").await.unwrap();
+	io.read_u8().await.unwrap();
+	assert!(futures_util::poll!(&mut idle).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_after_a_coalesced_post_distinguishes_the_next_head() {
+	for (body, reject) in [
+		("Content-Length: 2\r\n\r\nxx", false),
+		("Transfer-Encoding: chunked\r\n\r\n2\r\nxx\r\n0\r\n\r\n", false),
+		("Content-Length: 2\r\n\r\nxx", true),
+	] {
+		let (io, mut client, state) = pair(None).await;
+		let mut idle = std::pin::pin!(io.closable());
+		let mut next = std::pin::pin!(io.closable());
+		let route = if reject {
+			post(|| async { StatusCode::FORBIDDEN })
+		} else {
+			post(|body: Bytes| async move {
+				assert_eq!(body, "xx");
+				StatusCode::NO_CONTENT
+			})
+		};
+		let service = Requests {
+			inner: Router::new().route("/", route),
+			state,
+		};
+		let builder = builder(None);
+		let mut connection = std::pin::pin!(builder.serve_connection(
+			hyper_util::rt::TokioIo::new(io),
+			hyper_util::service::TowerToHyperService::new(service),
+		));
+		client
+			.write_all(format!("POST / HTTP/1.1\r\nHost: localhost\r\n{body}").as_bytes())
+			.await
+			.unwrap();
+		let mut response = [0; 12];
+		tokio::select! {
+			biased;
+			end = &mut connection => panic!("unexpected close: {end:?}"),
+			read = client.read_exact(&mut response) => read.unwrap(),
+		};
+		assert_eq!(&response, if reject { b"HTTP/1.1 403" } else { b"HTTP/1.1 204" });
+		assert!(
+			futures_util::poll!(&mut idle).is_ready(),
+			"held an empty connection after {body:?}, reject={reject}"
+		);
+		client.write_all(b"G").await.unwrap();
+		assert!(futures_util::poll!(&mut connection).is_pending());
+		assert!(
+			futures_util::poll!(&mut next).is_pending(),
+			"lost a head after {body:?}, reject={reject}"
+		);
+	}
+}

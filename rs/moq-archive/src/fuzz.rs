@@ -63,7 +63,7 @@ pub fn archive(data: &[u8]) -> bool {
 
 /// A summary of an object read in small chunks is what its whole table says, and only a skip run
 /// over an entry tells the two apart.
-fn summary(data: &[u8], timed: bool) {
+pub(crate) fn summary(data: &[u8], timed: bool) {
 	let size = data.len() as u64;
 	let chunks = data
 		.chunks(1 + data.len() % 13)
@@ -82,7 +82,8 @@ fn summary(data: &[u8], timed: bool) {
 	// scan:allow(error-branch, test): the one refusal a summary may miss is a skip over an entry
 	match (summary, table) {
 		(Ok(summary), Ok(table)) => assert_eq!(summary, table, "{data:?}"),
-		(Err(_), Err(_)) | (Ok(_), Err(Error::Sequence)) => {}
+		(Err(_), Err(_)) => {}
+		(Ok(_), Err(Error::Sequence)) if Table::skips_only_interior_entries(data, timed) => {}
 		(summary, table) => panic!("{summary:?} is not {table:?}: {data:?}"),
 	}
 }

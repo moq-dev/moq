@@ -321,16 +321,7 @@ impl Cluster {
 					// Only the scheme matters here, including on scoped IPv6 listeners.
 					config.dialable(&"moqt://localhost".parse()?)?;
 				}
-				config.quic.validate()?;
-				config.connect.websocket.validate()?;
-				anyhow::ensure!(
-					!config.healthy.is_some_and(|value| value.is_zero()),
-					moq_tokio::Error::BackoffHealthy
-				);
-				anyhow::ensure!(
-					!config.connect.resolve().timeout.is_some_and(|value| value.is_zero()),
-					moq_tokio::Error::ZeroBound("connect.timeout")
-				);
+				config.validate()?;
 				if api.is_some() || lan {
 					config.resolve_tls()?.build()?;
 				}

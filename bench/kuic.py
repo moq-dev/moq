@@ -16,6 +16,7 @@ refuses to stand behind.
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -643,6 +644,17 @@ def side_figure(row, metric, sets, medians, judged, watch):
     return figure
 
 
+SWOLE_BENCH_SCHEMAS = (2, 3, 4, 5, 6)
+SWOLE_VERDICTS = {"unchanged", "inconclusive", "slower", "faster", "unresolved"}
+SWOLE_UNRESOLVED_REASONS = {"mixed_window", "short_per_call_window", "timer_changed", "throughput_changed"}
+
+
+def finite_non_negative(number, label):
+    if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(number) or number < 0:
+        raise Refused(f"swole bench returned an invalid number for {label}: {number!r}")
+    return float(number)
+
+
 @dataclass
 class Timed:
     """One row's time per call, `swole bench`'s paired change, flagged past 2%."""
@@ -650,10 +662,10 @@ class Timed:
     row: str
     base: float  # median nanoseconds per call
     head: float
-    change: float  # head/base
-    lower: float
-    upper: float
-    verdict: str  # swole's: unchanged, slower, or faster
+    change: float | None  # head/base, absent for timer_changed
+    lower: float | None
+    upper: float | None
+    verdict: str  # swole's: unchanged, inconclusive, slower, faster, or unresolved
     reason: str | None = None
     windows: dict = field(default_factory=dict)
 
@@ -678,25 +690,75 @@ def timing(sides, env, scratch):
 
 
 def timed(report):
+    if not isinstance(report, dict):
+        raise Refused("swole bench report is not a JSON object")
+    schema = report.get("schema_version")
+    if isinstance(schema, bool) or schema not in SWOLE_BENCH_SCHEMAS:
+        raise Refused(f"swole bench report has unsupported schema_version: {schema!r}")
+    if "mode" in report and report["mode"] != "bench":
+        raise Refused(f"swole bench report has unexpected mode: {report['mode']!r}")
+    for field_name in ("clock_resolution_ns", "clock_overhead_ns"):
+        if field_name in report:
+            finite_non_negative(report[field_name], field_name)
+    benchmarks = report.get("benchmarks")
+    if not isinstance(benchmarks, dict):
+        raise Refused("swole bench report has no benchmarks map")
     figures = []
     for name in TIMING_ROWS:
-        benchmark = report["benchmarks"].get(name)
-        change = (benchmark or {}).get("change")
-        if change is None or "verdict" not in change:
+        benchmark = benchmarks.get(name)
+        if not isinstance(benchmark, dict):
+            raise Refused(f"swole bench reported no benchmark for {name}")
+        change = benchmark.get("change")
+        if not isinstance(change, dict) or "verdict" not in change:
             raise Refused(f"swole bench paired no change with a verdict for {name}")
-        if change["verdict"] not in {"unchanged", "slower", "faster", "unresolved"}:
-            raise Refused(f"swole bench returned an unknown verdict for {name}: {change['verdict']!r}")
+        verdict = change["verdict"]
+        if verdict not in SWOLE_VERDICTS:
+            raise Refused(f"swole bench returned an unknown verdict for {name}: {verdict!r}")
+        reason = change.get("reason")
+        if verdict == "unresolved":
+            if reason not in SWOLE_UNRESOLVED_REASONS:
+                raise Refused(f"swole bench returned an unknown unresolved reason for {name}: {reason!r}")
+        elif reason is not None:
+            raise Refused(f"swole bench returned unexpected reason for {name} ({verdict!r}): {reason!r}")
+
+        bound_keys = ("value", "lower", "upper")
+        present = [key for key in bound_keys if key in change]
+        if verdict == "unresolved" and reason == "timer_changed" and not present:
+            val = low = high = None
+        else:
+            if len(present) != len(bound_keys):
+                raise Refused(f"swole bench returned incomplete change bounds for {name}")
+            val = finite_non_negative(change["value"], f"{name}.change.value")
+            low = finite_non_negative(change["lower"], f"{name}.change.lower")
+            high = finite_non_negative(change["upper"], f"{name}.change.upper")
+            if low > high:
+                raise Refused(f"swole bench returned inverted change bounds for {name}: {low} > {high}")
+
+        sides = {}
+        for side in ("base", "head"):
+            side_data = benchmark.get(side)
+            time_data = side_data.get("time") if isinstance(side_data, dict) else None
+            if not isinstance(time_data, dict) or "value" not in time_data:
+                raise Refused(f"swole bench reported no {side} time for {name}")
+            if "unit" in time_data and time_data["unit"] != "ns":
+                raise Refused(f"swole bench reported unexpected {side} time unit for {name}: {time_data['unit']!r}")
+            sides[side] = finite_non_negative(time_data["value"], f"{name}.{side}.time")
+
+        windows = benchmark.get("windows", {})
+        if not isinstance(windows, dict):
+            raise Refused(f"swole bench returned malformed windows for {name}: {windows!r}")
+
         figures.append(
             Timed(
                 row_id(name),
-                benchmark["base"]["time"]["value"],
-                benchmark["head"]["time"]["value"],
-                change["value"],
-                change["lower"],
-                change["upper"],
-                change["verdict"],
-                change.get("reason"),
-                benchmark.get("windows", []),
+                sides["base"],
+                sides["head"],
+                val,
+                low,
+                high,
+                verdict,
+                reason,
+                windows,
             )
         )
     return figures
@@ -865,10 +927,9 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
                 verdict += f" [{summary}]"
             if t.miss:
                 verdict = f"**{verdict}**"
-            lines.append(
-                f"| {t.row} | {t.base:.4g} | {t.head:.4g} | {pct(t.change - 1)} | "
-                f"{pct(t.lower - 1)} to {pct(t.upper - 1)} | {verdict} |"
-            )
+            change_text = "-" if t.change is None else pct(t.change - 1)
+            interval_text = "-" if t.lower is None or t.upper is None else f"{pct(t.lower - 1)} to {pct(t.upper - 1)}"
+            lines.append(f"| {t.row} | {t.base:.4g} | {t.head:.4g} | {change_text} | {interval_text} | {verdict} |")
     elif sizes:
         lines += ["", "Hardware: skipped, since no count and no `.text` moved."]
     if relays:
