@@ -523,9 +523,9 @@ export class Source {
 		// playing rendition reset the ABR context, matching Rust's `turned_away`. Ordinary viewport
 		// resizes and failed intermediate candidates do not.
 		const sameContext = sameStream && steering && (running === undefined || runningAllowed);
-		// Keep the full-rate allowance on an opening through estimate noise. A target change
-		// excluding it or a failed opening hands it back to the rendition still playing.
-		const hold = sameContext && context.steering && oldAllowed ? old : (running ?? old);
+		// Keep the full-rate allowance on an opening through estimate noise, including during a
+		// forced viewport turn whose replacement is still opening (`runningAllowed === false`).
+		const hold = sameStream && steering && context.steering && oldAllowed ? old : (running ?? old);
 		// With nothing left to try, stay on the rendition whose failure shows.
 		const held = failed && old !== undefined && Object.hasOwn(showing, old);
 		const chosen = held ? old : choose(catalog, candidates, target, rate, observed, hold);

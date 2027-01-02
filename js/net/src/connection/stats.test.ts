@@ -8,7 +8,7 @@ import { createMockTransportPair, type MockTransport } from "../mock.ts";
 import { connect } from "./connect.test-util.ts";
 import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Reload } from "./reload.ts";
-import { canEstimate, estimates, sampling, type TransportStats, transportStats } from "./stats.ts";
+import { canEstimate, estimates, inspect, sampling, statsOf, type TransportStats, transportStats } from "./stats.ts";
 
 const manual = useManualClock();
 
@@ -74,19 +74,26 @@ test("transportStats returns an empty snapshot without getStats or when it rejec
 
 test("transportStats ignores non-finite and negative smoothedRtt without dropping other counters", async () => {
 	for (const smoothedRtt of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1]) {
-		const stats = await transportStats(
-			fakeQuic({
-				smoothedRtt,
-				estimatedSendRate: 2_000_000,
-				creditStalls: 3,
-				bytesSent: 512,
-			}),
-		);
+		const raw = {
+			smoothedRtt,
+			estimatedSendRate: 2_000_000,
+			creditStalls: 3,
+			bytesSent: 512,
+		};
+		const stats = await transportStats(fakeQuic(raw));
 		expect(stats.rtt).toBeUndefined();
 		expect(stats.minRtt).toBeUndefined();
 		expect(stats.estimatedSendRate).toBe(2_000_000);
 		expect(stats.creditStalls).toBe(3);
 		expect(stats.bytesSent).toBe(512);
+
+		// Raw readers (such as PROBE senders) also see invalid smoothedRtt stripped.
+		const observed = await statsOf(fakeQuic(raw))?.();
+		expect(observed?.smoothedRtt).toBeUndefined();
+		expect(observed?.estimatedSendRate).toBe(2_000_000);
+		const inspected = await inspect(fakeQuic(raw));
+		expect(inspected?.smoothedRtt).toBeUndefined();
+		expect(inspected?.estimatedSendRate).toBe(2_000_000);
 	}
 });
 

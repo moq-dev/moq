@@ -44,7 +44,7 @@ export class PlaybackHealth {
 			sample.at.since(last.at).asMicros() >= gap ||
 			step <= 0 ||
 			step >= gap ||
-			(this.#declared !== undefined && this.#observed === undefined && step > maxInterval) ||
+			(this.#declared !== undefined && this.#observed === undefined && step > 1.5 * maxInterval) ||
 			interval >= Math.max(BUFFERING.asMicros(), 2 * step, 2 * (this.#declared ?? 0))
 		) {
 			this.#start = sample;

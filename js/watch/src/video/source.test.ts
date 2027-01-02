@@ -1197,6 +1197,34 @@ describe("Source viewer ceiling", () => {
 		}
 	});
 
+	it("keeps opening hysteresis on a forced viewport turn through estimate noise", async () => {
+		const renditions = {
+			wide: config("avc1.640028", { codedWidth: 1920, codedHeight: 1080, bitrate: 4_000_000 }),
+			tall: config("avc1.640028", { codedWidth: 1080, codedHeight: 1920, bitrate: 4_000_000 }),
+			"tall/360p": config("avc1.640028", { codedWidth: 360, codedHeight: 640, bitrate: 600_000 }),
+		};
+		const rate = new Signal<number | undefined>(5_000_000);
+		const target = new Signal<Target | undefined>({ width: 1920, height: 1080 });
+		const source = new Source({ broadcast: mockBroadcast(renditions), rate, target });
+		try {
+			await waitFor(source.out.track, (value) => value === "wide");
+			source.promoted("wide");
+
+			// Rotate to portrait: `tall` starts opening while `wide` still plays.
+			target.set({ width: 1080, height: 1920 });
+			await waitFor(source.out.track, (value) => value === "tall");
+			source.opening("tall");
+
+			// Estimate dips inside the margin (0.8 * 4.9M = 3.92M < 4.0M <= 4.9M): `tall` must keep
+			// its full-rate opening allowance instead of flapping down to `tall/360p`.
+			rate.set(4_900_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("tall");
+		} finally {
+			source.close();
+		}
+	});
+
 	it("holds the last rate while it is unknown, and ranks alone before the first", async () => {
 		const rate = new Signal<number | undefined>(undefined);
 		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });

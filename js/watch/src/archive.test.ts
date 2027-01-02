@@ -42,6 +42,8 @@ type Options = {
 	recorded?: [number, number][];
 	/** End the archive after what it recorded. */
 	ended?: boolean;
+	/** An initial catalog update before the recorded spans. */
+	firstCatalog?: { at: number; catalog: Catalog.Root };
 	/** A final catalog update at the end of the recorded media. */
 	lastCatalog?: Catalog.Root;
 	/** Publish no live broadcast. */
@@ -121,6 +123,11 @@ async function rewind(
 			: record(relay, { name: ARCHIVE, maxAge: null, sync: options.bare ? undefined : sync(shift) });
 		scope.defer(() => archive?.close());
 		const spans = options.recorded ?? [[0, EDGE - GOP]];
+		if (options.firstCatalog)
+			archive?.catalog.update(
+				options.firstCatalog.catalog,
+				Time.Timestamp.fromMillis(options.firstCatalog.at + shift),
+			);
 		archive?.session(RECORDED, spans[0][0] + shift);
 		for (const [i, [from, to]] of spans.entries()) {
 			archive?.write(from + shift, to + shift);
@@ -340,6 +347,23 @@ test("a seek into earlier readable history plays from an archive whose latest ca
 		const { pictures } = await watch(SAMPLE);
 		expect(publishers(since(pictures, RECORDED, 0))).toEqual([RECORDED]);
 	});
+});
+
+test("a seek into an unreadable stretch before later readable history still plays the archive", async () => {
+	const next = { version: 6, ...Catalog.VideoConfigSchema.parse({ codec: "vp8" }) };
+	const skipped = { video: { renditions: { next } } };
+	await rewind(
+		{
+			firstCatalog: { at: 0, catalog: skipped },
+			recorded: [[3 * GOP, 5 * GOP]],
+			ended: false,
+		},
+		async ({ player, watch }) => {
+			player.seek(Duration.millis(GOP));
+			const { pictures } = await watch(GOP);
+			expect(publishers(since(pictures, RECORDED, 3 * GOP))).toEqual([RECORDED]);
+		},
+	);
 });
 
 test("the end of the archive splices onto the live broadcast", async () => {

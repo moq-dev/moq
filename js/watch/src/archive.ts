@@ -301,12 +301,14 @@ export class Rewind {
 		const { sync, mode, ended, starved, tail } = this.#props;
 		if (effect.get(mode) !== "dvr" || effect.get(this.#side) !== "archive") return;
 		const origin = effect.get(sync.origin);
-		// Once the archive resolved this origin to an all-skipped catalog with no media playing,
-		// fall back to live even if the archive track is still open. Earlier readable history at
-		// another origin is still reachable because origin.id matches only after history resolves.
+		// Once the archive reached its catalog edge on this origin and resolved to an all-skipped
+		// catalog with no media playing, fall back to live even if the archive track is still open.
+		// Gating on origin.id and atEdge preserves seeks into earlier readable history as well as
+		// unreadable stretches that precede a later readable catalog snapshot.
 		const unsupported =
 			!origin.pending &&
 			effect.get(this.archive.origin)?.id === origin.id &&
+			effect.get(this.archive.atEdge) &&
 			effect.get(this.archive.out.status) === "unsupported" &&
 			!effect.get(tail);
 		// Media that never started has nothing to end, unless there was nothing to start.

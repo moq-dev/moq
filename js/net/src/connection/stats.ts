@@ -156,7 +156,11 @@ function validRtt(rtt: number | undefined): rtt is number {
 }
 
 function observeRtt(quic: WebTransportLike, stats: TransportStats): TransportStats {
-	if (!validRtt(stats.smoothedRtt)) return stats;
+	if (!validRtt(stats.smoothedRtt)) {
+		if (stats.smoothedRtt === undefined) return stats;
+		const { smoothedRtt: _, ...rest } = stats;
+		return rest;
+	}
 	let window = windows.get(quic);
 	if (!window) {
 		window = new RttWindow();

@@ -203,6 +203,14 @@ test("PlaybackHealth(30) rejects multi-second stalls and clears observed cadence
 		expect(health.advance(5_533_000)).toBe(false);
 		await clock.advance(Duration.millis(2_500));
 		expect(health.advance(8_033_000)).toBe(false);
+
+		// Undeclared ~1 fps video with slight timestamp jitter (1.001 s) still recovers after 5 s.
+		const slow = new PlaybackHealth("auto");
+		expect(slow.advance(0)).toBe(false);
+		for (let i = 1; i <= 5; i++) {
+			await clock.advance(Duration.millis(1_001));
+			expect(slow.advance(i * 1_001_000)).toBe(i === 5);
+		}
 	} finally {
 		installed.close();
 	}
