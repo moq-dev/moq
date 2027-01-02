@@ -247,6 +247,13 @@ mesh-replay *args:
 ts *args:
     ./ts/run.sh "$@"
 
+# Run the independent MPEG-TS validation cases concurrently. Each case gets a
+# private harness root and the script waits for every case before reporting
+# failures.
+[positional-arguments]
+ts-parallel *args:
+    ./ts/parallel.sh {{ args }}
+
 # Carry a hardware encoder's capture, which the T-STD model passes, whole through the round-trip.
 [positional-arguments]
 ts-passthrough-capture *args:
