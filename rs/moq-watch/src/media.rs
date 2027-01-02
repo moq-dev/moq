@@ -88,6 +88,10 @@ struct BroadcastEnd {
 type BroadcastFuture<'a> =
 	std::pin::Pin<Box<dyn std::future::Future<Output = Result<BroadcastEnd, crate::Error>> + Send + 'a>>;
 
+/// Type-erased reconnected catalog subscription future polled as its own `select!` arm so mute
+/// and pause stay responsive while the relay answers.
+type CatalogOpenFuture = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<catalog::Consumer>> + Send>>;
+
 /// Everything the media task needs to fill the picture queue and the speaker.
 #[derive(Clone)]
 pub(crate) struct Media<O: Output> {
@@ -183,13 +187,39 @@ impl<O: Output> Media<O> {
 				}
 				result = async { playing.as_mut().expect("guarded").await }, if playing.is_some() => {
 					playing = None;
-					reconnect = None;
+					let leftover = reconnect.take().and_then(|slot| slot.lock().take());
 					let end = result?;
 					if end.finished {
 						active_identity = None;
 						resumed_audio = None;
 					} else {
 						resumed_audio = end.audio_resume;
+					}
+					if let Some(broadcast) = leftover {
+						let identity = broadcast.info().identity.clone();
+						let same_identity = identity.is_some() && identity == active_identity;
+						let (reconnected, resume) = if same_identity {
+							(true, resumed_audio.take())
+						} else {
+							active_identity = identity;
+							resumed_audio = None;
+							self.presentation = self.presentation.reset(self.config.min_delay());
+							self.playhead = self.playhead.clone().reset();
+							{
+								let mut video = self.video.lock();
+								video.pictures.clear();
+								video.wake();
+							}
+							self.output.send(Event::Wake);
+							(false, None)
+						};
+						let slot = kio::Shared::new(None);
+						reconnect = Some(slot.clone());
+						let media = self.clone();
+						let device = &device;
+						playing = Some(Box::pin(async move {
+							media.play_broadcast(broadcast, device, slot, reconnected, resume).await
+						}));
 					}
 				}
 			}
@@ -239,7 +269,7 @@ impl<O: Output> Media<O> {
 		broadcast: moq_net::broadcast::Consumer,
 		device: &kio::Shared<Option<O::Speaker>>,
 		reconnect: kio::Shared<Option<moq_net::broadcast::Consumer>>,
-		mut reconnected: bool,
+		reconnected: bool,
 		audio_resume: &mut Option<(Track, Duration)>,
 	) -> anyhow::Result<bool> {
 		// The follower hands out each identity, so the source never moves off this one. The
@@ -251,10 +281,16 @@ impl<O: Output> Media<O> {
 				.await
 				.context("failed to subscribe to the catalog")?,
 		);
+		// Reconnected catalog subscription in flight, polled beside tasks, tails, and controls.
+		let mut opening_catalog: Option<CatalogOpenFuture> = None;
 		// Set when the broadcast closes while buffered lookahead is still draining.
 		let mut catalog_lost: Option<anyhow::Error> = None;
 		// Counts same-identity session reconnects handled inside this run.
 		let mut session = 0u64;
+		// Scoped per-half so only the reconnect pick itself reaches back by lookahead, not later
+		// ABR switches or viewport turns.
+		let mut video_reconnecting = reconnected;
+		let mut audio_reconnecting = reconnected;
 		// Applied by hand rather than with `select`, which drops disabled renditions: a disabled
 		// rendition stops now, while one that leaves the catalog plays out its tail.
 		let selection = &self.config.select;
@@ -379,7 +415,7 @@ impl<O: Output> Media<O> {
 			}
 
 			// Buffered lookahead finished draining while the session stayed down.
-			if catalog_lost.is_some() && tasks.is_empty() && tails.is_empty() {
+			if catalog_lost.is_some() && opening_catalog.is_none() && tasks.is_empty() && tails.is_empty() {
 				if let Some(at) = self.playhead.at(kio::clock::now()).or_else(|| self.position())
 					&& let Some((_, prev)) = audio_resume.as_mut()
 				{
@@ -404,7 +440,8 @@ impl<O: Output> Media<O> {
 			// the half it stops reads it after the fact, by which time the catalog
 			// may have ended and the task set emptied: both branches disarmed, with
 			// a replacement still on offer.
-			let has_pending = catalog_lost.is_none() && playback.pending(&video, &audio).is_some();
+			let has_pending =
+				catalog_lost.is_none() && opening_catalog.is_none() && playback.pending(&video, &audio).is_some();
 			if !has_pending {
 				let evaluate_at = match reevaluate {
 					true => Some(evaluated),
@@ -471,11 +508,20 @@ impl<O: Output> Media<O> {
 								Kind::Audio => audio.running().filter(|_| current)?.data.control.end(),
 							})
 							.flatten();
+						let stale_session = match kind {
+							Kind::Video => video.running().is_some_and(|running| running.data.session < session),
+							Kind::Audio => audio.running().is_some_and(|running| running.data.session < session),
+						};
+						let outcome_error = if stale_session || catalog_lost.is_some() {
+							None
+						} else {
+							error
+						};
 						match kind {
-							Kind::Video => video_outcome.ended(&mut playback, &mut video, task, finished, error, |data| {
+							Kind::Video => video_outcome.ended(&mut playback, &mut video, task, finished, outcome_error, |data| {
 								("video", &data.demand.name)
 							}),
-							Kind::Audio => audio_outcome.ended(&mut playback, &mut audio, task, finished, error, |data| {
+							Kind::Audio => audio_outcome.ended(&mut playback, &mut audio, task, finished, outcome_error, |data| {
 								("audio", &data.demand.name)
 							}),
 						}
@@ -587,6 +633,7 @@ impl<O: Output> Media<O> {
 								// Stops the rendition it replaces, which played until now.
 								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape, control, session };
 								playback.started(&mut video, Running { task, track: ready.reference, data: showing });
+								video_reconnecting = false;
 								if let Some(outgoing) = outgoing {
 									match steered_away {
 										true => backoff.leave(&outgoing),
@@ -688,7 +735,7 @@ impl<O: Output> Media<O> {
 								let task = spawned;
 								let demand = Demand { name: ready.name, delay: kio::Producer::new(None) };
 								let stopped = demand.delay.consume();
-								let floor = self.position().filter(|_| reconnected);
+								let floor = self.position().filter(|_| audio_reconnecting);
 								let player = AudioPlayback {
 									report: Some(source.received(&demand.name)),
 									delay: stopped.clone(),
@@ -702,7 +749,7 @@ impl<O: Output> Media<O> {
 									start: ready.start,
 									resume: resume
 										.take()
-										.or_else(|| audio_resume.clone().filter(|_| reconnected))
+										.or_else(|| audio_resume.clone().filter(|_| audio_reconnecting))
 										.filter(|(track, _)| track.same_broadcast(&ready.reference))
 										.map(|(track, at)| {
 											// An end tightened since cut what that rendition had already written.
@@ -737,6 +784,7 @@ impl<O: Output> Media<O> {
 								});
 								let listening = Listening { demand, decoder: decoder_name, control, session };
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
+								audio_reconnecting = false;
 								audio_outcome = Outcome { outranked, ..Default::default() };
 							}
 							None => {
@@ -806,7 +854,8 @@ impl<O: Output> Media<O> {
 						}
 					}
 					// Same broadcast identity returned on a new session: swap in the fresh source
-					// while already-buffered audio and video keep draining seamlessly.
+					// while already-buffered audio and video keep draining seamlessly, and poll the
+					// catalog subscription as its own arm so mute/pause stay immediate.
 					next_broadcast = async {
 						reconnect
 							.wait(|slot| if slot.is_some() { Poll::Ready(()) } else { Poll::Pending })
@@ -815,24 +864,26 @@ impl<O: Output> Media<O> {
 							.expect("guarded")
 					} => {
 						session += 1;
-						reconnected = true;
 						source = Arc::new(moq_mux::Source::pinned(self.origin.clone(), next_broadcast.clone()));
 						self.output.send(Event::Online(source.clone()));
 						reported = (None, None);
 						offline = false;
-						let open_catalog = std::pin::pin!(catalog::Consumer::new(
-							&next_broadcast,
-							self.config.catalog_format(&self.path),
-						));
-						match beside(open_catalog, |waiter| {
-							tasks.drive(waiter);
-							tails.drive(waiter);
-						})
-						.await
-						{
+						catalogs = None;
+						let format = self.config.catalog_format(&self.path);
+						opening_catalog = Some(Box::pin(async move {
+							catalog::Consumer::new(&next_broadcast, format)
+								.await
+								.map_err(Into::into)
+						}));
+					}
+					opened = async { opening_catalog.as_mut().expect("guarded").await }, if opening_catalog.is_some() => {
+						opening_catalog = None;
+						match opened {
 							Ok(next_catalogs) => {
 								catalogs = Some(next_catalogs);
 								catalog_lost = None;
+								video_reconnecting = true;
+								audio_reconnecting = true;
 								playback.reconnected();
 								video_outcome.failure = None;
 								audio_outcome.failure = None;
@@ -854,7 +905,7 @@ impl<O: Output> Media<O> {
 							}
 							Err(err) => {
 								catalogs = None;
-								catalog_lost = Some(err.into());
+								catalog_lost = Some(err);
 							}
 						}
 					}
@@ -1204,13 +1255,13 @@ impl<O: Output> Media<O> {
 			// Start whatever isn't playing from the newest snapshot, which is not
 			// necessarily the one that just arrived: the half that a retirement
 			// stopped reads the snapshot naming its replacement afterwards.
-			let Some(snapshot) = catalog_lost
-				.is_none()
+			let Some(snapshot) = (catalog_lost.is_none() && opening_catalog.is_none())
 				.then(|| playback.pending(&video, &audio).cloned())
 				.flatten()
 			else {
 				unplayable(
 					catalog_lost.is_none()
+						&& opening_catalog.is_none()
 						&& !playback.played
 						&& tasks.is_empty()
 						&& video.opening().is_none()
@@ -1289,7 +1340,7 @@ impl<O: Output> Media<O> {
 							candidates.clone(),
 							previous_video.clone(),
 							video.join(),
-							reconnected,
+							video_reconnecting,
 						);
 						video.open(Opening {
 							candidates: Arc::new(Mutex::new(candidates)),

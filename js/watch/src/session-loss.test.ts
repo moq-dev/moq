@@ -32,7 +32,17 @@ function publish(
 		name = NAME,
 		maxAge = Duration.secs(40),
 		join = JOIN,
-	}: { name?: Path.Valid; maxAge?: Duration; join?: Duration } = {},
+		rotation,
+		flip,
+		catalogDelay,
+	}: {
+		name?: Path.Valid;
+		maxAge?: Duration;
+		join?: Duration;
+		rotation?: number;
+		flip?: boolean;
+		catalogDelay?: number;
+	} = {},
 ) {
 	const route = server.route(name, { identity: { id: Identity.parse(`feed-${publisher}`), epoch: 0n } });
 	const { broadcast } = route;
@@ -49,6 +59,8 @@ function publish(
 	catalog.update(
 		{
 			video: {
+				...(rotation !== undefined ? { rotation } : {}),
+				...(flip !== undefined ? { flip } : {}),
 				renditions: {
 					sd: Catalog.VideoConfigSchema.parse({
 						codec: "avc1.640028",
@@ -58,6 +70,7 @@ function publish(
 						bitrate: VIDEO_BITRATE,
 						framerate: 1000 / FRAME,
 						jitter: FRAME,
+						...(catalogDelay !== undefined ? { delay: catalogDelay } : {}),
 					}),
 				},
 			},
@@ -69,6 +82,7 @@ function publish(
 						sampleRate: RATE,
 						numberOfChannels: 1,
 						bitrate: AUDIO_BITRATE,
+						...(catalogDelay !== undefined ? { delay: catalogDelay } : {}),
 					}),
 				},
 			},
@@ -107,6 +121,7 @@ interface SessionHarness {
 	muted: Signal<boolean>;
 	visible: Signal<Visible>;
 	mode: Signal<Mode>;
+	name: Signal<Path.Valid>;
 	published: Set<string>;
 	suspendCount: () => number;
 	setOnline: (online: boolean) => void;
@@ -131,11 +146,13 @@ function createHarness(
 		alpn = ALPN_07,
 		lookahead = Duration.secs(15),
 		delay = Duration.millis(DELAY),
+		mode: initialMode = "live",
 		publishAlong = false,
 	}: {
 		alpn?: string;
 		lookahead?: Duration;
-		delay?: Duration;
+		delay?: Duration | "auto";
+		mode?: Mode;
 		publishAlong?: boolean;
 	} = {},
 ): SessionHarness {
@@ -207,10 +224,11 @@ function createHarness(
 
 	const muted = new Signal(false);
 	const visible = new Signal<Visible>("always");
-	const mode = new Signal<Mode>("live");
+	const mode = new Signal<Mode>(initialMode);
+	const name = new Signal<Path.Valid>(NAME);
 	const player = new Player({
 		origin,
-		name: NAME,
+		name,
 		catalogFormat: "hang",
 		mode,
 		delay,
@@ -313,6 +331,7 @@ function createHarness(
 		muted,
 		visible,
 		mode,
+		name,
 		published,
 		suspendCount: () => suspends,
 		setOnline: (value: boolean) => {
@@ -739,4 +758,187 @@ test("close() tears down immediately during connecting without leaking audio or 
 	expect(h.device.draws.length).toBe(drawsBefore);
 	expect(context?.state).toBe("closed");
 	await during(yieldNow());
+});
+
+test("keeps rotation, flip, and display dimensions while draining video during connecting", async () => {
+	const { scope, clock } = fixture();
+	const h = createHarness(scope, clock, { lookahead: Duration.secs(6) });
+	const pub = publish(h.server, 1, { rotation: 90, flip: true });
+	scope.defer(() => pub.close());
+	for (let pts = 0; pts < 8000; pts += PACKET) pub.write(pts);
+
+	await h.runFor(1000);
+	expect(h.player.video.catalog.peek()?.rotation).toBe(90);
+	expect(h.player.video.catalog.peek()?.flip).toBe(true);
+	expect(h.player.video.out.display.peek()).toEqual({ width: 360, height: 640 });
+
+	h.setOnline(false);
+	h.dropSession();
+	const outage = await h.runFor(1500);
+	expect(h.player.broadcast.out.status.peek()).toBe("connecting");
+	expect(outage.pictures.length).toBeGreaterThan(20);
+	expect(h.player.video.catalog.peek()?.rotation).toBe(90);
+	expect(h.player.video.catalog.peek()?.flip).toBe(true);
+	expect(h.player.video.out.display.peek()).toEqual({ width: 360, height: 640 });
+});
+
+test("DVR same-identity reconnect resumes from current playhead without rewinding to origin.start", async () => {
+	const { scope, clock } = fixture();
+	const h = createHarness(scope, clock, { mode: "dvr", lookahead: Duration.secs(2) });
+	const pub = publish(h.server, 1);
+	scope.defer(() => pub.close());
+	for (let pts = 0; pts < 10_000; pts += PACKET) pub.write(pts);
+	pub.finish();
+
+	const before = await h.runFor(2500);
+	expect(h.player.broadcast.out.status.peek()).toBe("live");
+	const playheadBefore = defined(h.player.sync.now()).asMillis();
+	expect(playheadBefore).toBeGreaterThan(1500);
+	expect(before.pictures.length).toBeGreaterThan(20);
+
+	// Drop and reconnect with the same identity.
+	h.setOnline(false);
+	h.dropSession();
+	const outage = await h.runFor(1000);
+	expect(h.player.broadcast.out.status.peek()).toBe("connecting");
+	expect(outage.silent).toEqual([]);
+
+	h.setOnline(true);
+	const after = await h.runFor(2000);
+	expect(h.player.broadcast.out.status.peek()).toBe("live");
+	const playheadAfter = defined(h.player.sync.now()).asMillis();
+	expect(playheadAfter).toBeGreaterThan(playheadBefore + 1500);
+	expectMonotonicVideo([...outage.pictures, ...after.pictures]);
+	expect(h.player.audio.out.error.peek()).toBeUndefined();
+	expect(h.player.video.out.error.peek()).toBeUndefined();
+});
+
+test("switching channel name during connecting stops draining the previous broadcast immediately", async () => {
+	const { scope, clock, during } = fixture();
+	const h = createHarness(scope, clock, { lookahead: Duration.secs(6) });
+	const pub = publish(h.server, 1);
+	scope.defer(() => pub.close());
+	for (let pts = 0; pts < 8000; pts += PACKET) pub.write(pts);
+	await h.runFor(1000);
+
+	h.setOnline(false);
+	h.dropSession();
+	await h.runFor(500);
+	expect(h.player.broadcast.out.status.peek()).toBe("connecting");
+	const drawsBefore = h.device.draws.length;
+
+	h.name.set(Path.from("other.hang"));
+	await during(yieldNow());
+	// The first quantum after flush only carries the renderer's 2ms (96-sample) de-click fade-out.
+	const fadeOut = h.device.quantum();
+	expect(fadeOut?.slice(96).every((s) => s === 0)).toBe(true);
+	expect(h.player.audio.out.buffered.peek()).toEqual([]);
+	expect(h.player.video.out.frame.peek()).toBeUndefined();
+	const afterSwitch = await h.runFor(500);
+	expect(afterSwitch.audible).toEqual([]);
+	expect(h.device.draws.length).toBe(drawsBefore);
+});
+
+test("auto delay holds declared catalog delay while draining during connecting", async () => {
+	const { scope, clock } = fixture();
+	const h = createHarness(scope, clock, { delay: "auto", lookahead: Duration.secs(6) });
+	const pub = publish(h.server, 1, { catalogDelay: 400 });
+	scope.defer(() => pub.close());
+	for (let pts = 0; pts < 9000; pts += PACKET) pub.write(pts);
+	let nextPts = 9000;
+	const liveStream = (elapsedMs: number) => {
+		const target = 9000 + elapsedMs;
+		while (nextPts <= target) {
+			pub.write(nextPts);
+			nextPts += PACKET;
+		}
+	};
+
+	await h.runFor(1000, { onTick: liveStream });
+	const delayBefore = h.player.sync.out.delay.peek().asMillis();
+	expect(delayBefore).toBeGreaterThanOrEqual(400);
+
+	h.setOnline(false);
+	h.dropSession();
+	const outage = await h.runFor(1500, { onTick: liveStream });
+	expect(h.player.broadcast.out.status.peek()).toBe("connecting");
+	expect(outage.silent).toEqual([]);
+	expect(h.player.sync.out.delay.peek().asMillis()).toBeGreaterThanOrEqual(400);
+	expect(h.player.audio.out.stats.peek()?.skips ?? 0).toBe(0);
+});
+
+test("manual-catalog broadcast retires audio and clears video when going offline", async () => {
+	const { scope, clock } = fixture();
+	clock.jump(Duration.secs(1));
+	const origin = new Origin.Producer();
+	scope.defer(() => origin.close());
+	const route = origin.route(NAME, { identity: { id: Identity.parse("manual-1"), epoch: 0n } });
+	const mic = defined(
+		route.broadcast.createTrack("mic", { timescale: Time.Timescale.MICRO, maxAge: Duration.secs(10) }),
+	);
+	const cam = defined(
+		route.broadcast.createTrack("sd", { timescale: Time.Timescale.MICRO, maxAge: Duration.secs(10) }),
+	);
+	const audio = new Legacy.Producer(mic, new Legacy.Format("audio"));
+	const video = new Legacy.Producer(cam, new Legacy.Format("video"));
+	scope.defer(() => {
+		route.close();
+		audio.close();
+		video.close();
+	});
+	for (let pts = 0; pts < 4000; pts += PACKET) {
+		audio.encode(new Uint8Array([0xf8]), Duration.millis(pts), pts % JOIN.asMillis() === 0);
+		if (pts % FRAME === 0)
+			video.encode(new Uint8Array([36, 1, Number(pts % GOP === 0)]), Duration.millis(pts), pts % GOP === 0);
+	}
+	const device = scope.use(browser(undefined));
+	const player = new Player({
+		origin,
+		name: NAME,
+		catalogFormat: "manual",
+		catalog: {
+			video: {
+				renditions: {
+					sd: Catalog.VideoConfigSchema.parse({
+						codec: "avc1.640028",
+						container: { kind: "legacy" },
+						codedHeight: 360,
+						codedWidth: 640,
+						bitrate: VIDEO_BITRATE,
+						framerate: 1000 / FRAME,
+					}),
+				},
+			},
+			audio: {
+				renditions: {
+					mic: Catalog.AudioConfigSchema.parse({
+						codec: "opus",
+						container: { kind: "legacy" },
+						sampleRate: RATE,
+						numberOfChannels: 1,
+						bitrate: AUDIO_BITRATE,
+					}),
+				},
+			},
+		},
+		delay: Duration.millis(DELAY),
+		lookahead: Duration.secs(3),
+		video: { canvas: device.canvas, visible: "always", backend: "2d" },
+	});
+	scope.defer(() => player.close());
+
+	for (let i = 0; i < 40; i++) {
+		await clock.advance(Duration.millis(FRAME));
+		device.quantum();
+		device.refresh();
+	}
+	expect(player.video.out.frame.peek()).toBeDefined();
+
+	// Take the broadcast offline; manual-catalog mode must not stay stuck draining.
+	route.close();
+	audio.close();
+	video.close();
+	await clock.advance(Duration.millis(200));
+	expect(player.video.out.frame.peek()).toBeUndefined();
+	expect(player.audio.out.jitter.peek()).toBeUndefined();
 });

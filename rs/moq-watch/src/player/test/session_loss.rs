@@ -699,3 +699,81 @@ async fn mute_pause_and_drop_stop_draining_immediately_during_outage() {
 		.expect("dropping player during outage leaked driver or handles");
 	}
 }
+
+/// When the old session's draining tracks exhaust and return their deferred transport error while
+/// the same-identity reconnect's replacement tracks are still opening, the stale error must not
+/// poison `playback.failed` or prevent the replacement tracks from taking over.
+#[tokio::test(start_paused = true)]
+async fn old_session_exhausting_while_replacement_opens_does_not_poison_reconnect() {
+	let origin = moq_tokio::origin::spawn();
+	let identity: moq_net::Identity = "feed-overlap".parse().unwrap();
+	let max_age = Duration::from_secs(30);
+	let lookahead_secs = 2u64;
+	let prefill_packets = (lookahead_secs + 1) * 50; // 3 s
+
+	let (route1, catalog1) = publish_with_identity(&origin, identity.clone(), 0);
+	let (mut vid1, mut aud1) = media_with_retention(&route1, &catalog1, max_age);
+	write_range(&mut vid1, &mut aud1, 0, prefill_packets);
+
+	let mut settings = config(Duration::from_millis(80));
+	settings.lookahead = Duration::from_secs(lookahead_secs);
+	let player = play(&origin, settings);
+	let mut frames = player.frames();
+	let mut pcm = player.pcm().expect("pulled PCM");
+	let mut last_packet = None;
+
+	collect(&mut frames, &mut pcm, &mut last_packet, Duration::from_secs(1), |_| {}).await;
+
+	// Drop session 1 and drain nearly all of its remaining 2 s lookahead.
+	drop(vid1);
+	drop(aud1);
+	drop(catalog1);
+	drop(route1);
+	collect(
+		&mut frames,
+		&mut pcm,
+		&mut last_packet,
+		Duration::from_millis(1600),
+		|_| {},
+	)
+	.await;
+
+	// Reconnect with the same identity, announcing the catalog before the new tracks emit any
+	// frames so the old draining tasks exhaust and exit with their deferred error while the
+	// replacement tracks are still opening.
+	let (route2, catalog2) = publish_with_identity(&origin, identity.clone(), 1);
+	let (mut vid2, mut aud2) = media_with_retention(&route2, &catalog2, max_age);
+
+	// Wait past the old buffer's exhaustion while the replacement tracks are still waiting for
+	// their first frame.
+	let (drain_v, drain_a, _) = collect(
+		&mut frames,
+		&mut pcm,
+		&mut last_packet,
+		Duration::from_millis(1200),
+		|_| {},
+	)
+	.await;
+	let last_v = drain_v.last().copied().unwrap_or(Duration::from_secs(2));
+	let last_a = drain_a.last().copied().unwrap_or(100);
+
+	// Now the reconnected tracks deliver live frames past the old buffer, starting on a GOP keyframe.
+	let start_packet = 200;
+	write_range(&mut vid2, &mut aud2, start_packet, start_packet + 160);
+
+	let (rec_v, rec_a, _) = collect(&mut frames, &mut pcm, &mut last_packet, Duration::from_secs(2), |_| {}).await;
+	assert_eq!(player.failure(), None);
+	assert!(matches!(player.status(), Status::Online(_)));
+	assert!(
+		rec_v.len() >= 20,
+		"video stayed dead after overlapping drain error: {}",
+		rec_v.len()
+	);
+	assert!(
+		rec_a.len() >= 40,
+		"audio stayed dead after overlapping drain error: {}",
+		rec_a.len()
+	);
+	assert!(rec_v[0] > last_v);
+	assert!(rec_a[0] > last_a);
+}

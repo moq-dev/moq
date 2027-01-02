@@ -1139,11 +1139,33 @@ impl<O: Output> Playout<O> {
 		if let Some(err) = receive_err
 			&& !control.0.read().retired
 		{
-			if !sink.buffered().is_zero() {
-				let _ = kio::clock::timeout(sink.buffered() + Duration::from_secs(1), sink.finish()).await;
+			let buffered = sink.buffered();
+			if !buffered.is_zero() {
+				let mut sleep = std::pin::pin!(kio::clock::sleep(buffered));
+				let mut retired = std::pin::pin!(control.0.wait(|control| {
+					if control.retired {
+						Poll::Ready(())
+					} else {
+						Poll::Pending
+					}
+				}));
+				kio::wait(|waiter| {
+					if waiter.poll_future(sleep.as_mut()).is_ready() || waiter.poll_future(retired.as_mut()).is_ready()
+					{
+						Poll::Ready(())
+					} else {
+						Poll::Pending
+					}
+				})
+				.await;
 			}
-			drop(hold);
-			return Err(err);
+			if !control.0.read().retired {
+				if !sink.buffered().is_zero() {
+					let _ = kio::clock::timeout(sink.buffered() + Duration::from_secs(1), sink.finish()).await;
+				}
+				drop(hold);
+				return Err(err);
+			}
 		}
 		// A replacement that wrote nothing hands on the switch point it inherited.
 		let end = end.or(unpassed.unwrap_or(resume));

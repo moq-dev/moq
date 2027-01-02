@@ -192,6 +192,9 @@ type Attempt = {
 	resume?: number;
 	// Set once the transport ended after draining all buffered media.
 	exhausted?: boolean;
+	// Catalog delay and jitter held while this attempt drains across a transient session loss.
+	catalogDelay?: number;
+	catalogJitter?: Duration;
 	frame?: Duration;
 	priming: Signal<Duration>;
 
@@ -367,6 +370,8 @@ export class Decoder {
 	// #runDecoder.
 	#stream?: {
 		broadcast: BroadcastReader;
+		requestedPath: Moq.Path.Valid;
+		requestedOrigin?: Moq.Origin.Reader;
 		path: Moq.Path.Valid;
 		routeIdentity?: Moq.Identity.Valid;
 		catalogIdentity?: Moq.Identity.Valid;
@@ -422,11 +427,12 @@ export class Decoder {
 		const playout = this.#signals.computed((effect) => {
 			const measured = effect.get(this.#out.jitter);
 			if (measured === undefined) return undefined;
-			const delay = effect.get(this.source.out.config)?.delay;
+			const active = !effect.get(this.source.out.catalog) && effect.get(this.#running) ? this.#active : undefined;
+			const delay = effect.get(this.source.out.config)?.delay ?? active?.catalogDelay;
 			const ring = effect.get(this.#ring);
 			return playoutDelay({
 				measured,
-				advertised: effect.get(this.source.out.jitter),
+				advertised: effect.get(this.source.out.jitter) ?? active?.catalogJitter,
 				frame: effect.get(this.#frame),
 				delay: delay !== undefined ? Duration.millis(delay) : undefined,
 				// Audio is placed on the clock where it is heard, so video waits for the output too.
@@ -892,12 +898,16 @@ export class Decoder {
 		}
 
 		const current = this.#active;
+		const requestedPath = broadcast?.path ? effect.get(broadcast.path) : undefined;
+		const requestedOrigin = broadcast?.in?.origin ? effect.get(broadcast.in.origin) : undefined;
 		const sameTimeline =
 			running &&
 			broadcast !== undefined &&
 			current !== undefined &&
 			this.#phase.peek().kind === "running" &&
 			this.#stream?.broadcast === broadcast &&
+			this.#stream.requestedPath === requestedPath &&
+			this.#stream.requestedOrigin === requestedOrigin &&
 			!!current.refill === dvr &&
 			current.origin === origin &&
 			current.order === order;
@@ -935,8 +945,10 @@ export class Decoder {
 					catalogActive?.closed && typeof catalogActive.closed.peek === "function"
 						? effect.get(catalogActive.closed) !== undefined
 						: false;
-				// BroadcastReader updates status in a sibling effect after active clears/closes.
-				if (status === "live" && (!catalogActive || catalogClosed)) return;
+				const manual = broadcast.manual ? effect.get(broadcast.manual) : false;
+				// BroadcastReader updates status in a sibling effect after active clears/closes,
+				// except in manual-catalog mode where status stays "live" even when offline.
+				if (!manual && status === "live" && (!catalogActive || catalogClosed)) return;
 				const sameCatalog =
 					this.#stream?.catalogIdentity !== undefined &&
 					catalogActive?.identity !== undefined &&
@@ -951,6 +963,12 @@ export class Decoder {
 				}
 				if (catalogActive && catalogActive.closed !== this.#stream?.catalogClosed && !sameCatalog)
 					this.#flush();
+			} else if (
+				broadcast !== undefined &&
+				this.#stream?.broadcast === broadcast &&
+				(this.#stream.requestedPath !== requestedPath || this.#stream.requestedOrigin !== requestedOrigin)
+			) {
+				this.#flush();
 			}
 			this.#retire();
 			return;
@@ -969,6 +987,8 @@ export class Decoder {
 		const catalogActive = broadcast.out.active.peek();
 		const stream = {
 			broadcast,
+			requestedPath: broadcast.path.peek(),
+			requestedOrigin: broadcast.in?.origin?.peek(),
 			path: active.path,
 			routeIdentity: active.identity,
 			catalogIdentity: catalogActive?.identity,
@@ -989,7 +1009,7 @@ export class Decoder {
 		// A seek leaves everything the ring holds behind.
 		const moved = !!current?.refill !== dvr || current?.origin !== origin;
 		let resumeAt: Duration | undefined;
-		if (sameIdentity && !dvr && !moved && this.#played) {
+		if (sameIdentity && phase.kind === "running" && !dvr && !moved && this.#played) {
 			const playhead = this.sync.now();
 			const heard = this.#out.timestamp.peek();
 			const written = this.#written !== undefined ? Duration.micros(this.#written) : undefined;
@@ -1117,8 +1137,11 @@ export class Decoder {
 					obs.set(observer, sub);
 				});
 
+			const sourceConfig = this.source.out.config.peek();
 			const attempt: Attempt = {
 				config,
+				catalogDelay: sourceConfig?.delay,
+				catalogJitter: this.source.out.jitter.peek(),
 				failure,
 				escalate: (error) => {
 					counted = error;
@@ -1141,7 +1164,7 @@ export class Decoder {
 				order,
 				origin,
 			};
-			if (this.#active) this.#pending.set(attempt);
+			if (this.#active && !this.#active.exhausted) this.#pending.set(attempt);
 			else this.#activate(attempt);
 			await this.#decodeTrack(attempt);
 		});
@@ -2060,6 +2083,7 @@ export class Decoder {
 		this.#written = undefined;
 		this.#decodeBuffered.set([]);
 		this.#queued.set(undefined);
+		this.#out.buffered.set([]);
 		this.#ring.peek()?.reset(this.#quiet());
 	}
 

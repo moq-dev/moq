@@ -54,10 +54,13 @@ function startupSpan(ranges: Container.BufferedRanges, first: Duration): { start
 // One timeline: renditions sharing it can be compared by timestamp.
 type Stream = {
 	broadcast?: BroadcastReader;
+	requestedPath?: Moq.Path.Valid;
+	requestedOrigin?: Moq.Origin.Reader;
 	origin?: number;
 	path: Moq.Path.Valid;
 	routeIdentity?: Moq.Identity.Valid;
 	catalogIdentity?: Moq.Identity.Valid;
+	closed?: Moq.Broadcast.Consumer["closed"];
 	identity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
 };
 
@@ -371,6 +374,12 @@ export class Decoder {
 		active.close();
 	}
 
+	/**
+	 * The active video catalog metadata, retained while a rendition drains across a transient
+	 * session loss so rotation, flip, and display dimensions do not snap back mid-drain. @internal
+	 */
+	readonly catalog: Getter<Catalog.Video | undefined>;
+
 	constructor(props: DecoderProps) {
 		this.in = {
 			enabled: getter(props?.enabled ?? true),
@@ -379,6 +388,12 @@ export class Decoder {
 
 		this.source = props.source;
 		this.sync = props.sync;
+		this.catalog = this.#signals.computed((effect) => {
+			const live = effect.get(this.source.out.catalog);
+			if (live) return live;
+			const active = effect.get(this.#active);
+			return active ? effect.get(active.videoCatalog) : undefined;
+		});
 		const startup = this.#signals.computed((effect) => {
 			if (!effect.get(this.in.enabled)) return undefined;
 			if (effect.get(this.source.pending)) return null;
@@ -471,15 +486,17 @@ export class Decoder {
 	// shared catalog already describes the next broadcast, and the same track name there is a
 	// different rendition.
 	#runJitter(effect: Effect): void {
-		const floor = (track: string | undefined, catalog: Getter<Catalog.Root | undefined> | undefined) => {
-			if (track === undefined || catalog === undefined) return undefined;
-			const config = effect.get(catalog)?.video?.renditions?.[track];
-			return config && renditionDelay(config);
+		const floor = (rendition: Rendition | undefined) => {
+			if (!rendition) return undefined;
+			const root = effect.get(rendition.catalog);
+			if (!root) return rendition.lastDelay;
+			const config = root.video?.renditions?.[rendition.track];
+			return rendition.rememberDelay(config ? renditionDelay(config) : undefined);
 		};
 		const activeTrack = effect.get(this.#active);
-		const active = floor(activeTrack?.track, activeTrack?.catalog);
+		const active = floor(activeTrack);
 		const pendingTrack = this.#pending(effect.get(this.#selection), activeTrack);
-		const pending = floor(pendingTrack?.track, pendingTrack?.catalog);
+		const pending = floor(pendingTrack);
 		const delay = switchDelay({ active, pending });
 		effect.set(this.#out.jitter, delay?.network.add(delay.extra));
 		// Only the active rendition owns the measured spread and its catalog offset.
@@ -546,6 +563,14 @@ export class Decoder {
 			this.#clock.reset();
 		};
 
+		const requestedPath = broadcast?.path ? effect.get(broadcast.path) : undefined;
+		const requestedOrigin = broadcast?.in?.origin ? effect.get(broadcast.in.origin) : undefined;
+		const sameTarget =
+			this.#stream?.broadcast === broadcast &&
+			this.#stream?.requestedPath === requestedPath &&
+			this.#stream?.requestedOrigin === requestedOrigin &&
+			this.#stream?.origin === origin?.id;
+
 		if (broadcast && resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) {
 			const playing = this.#active.peek();
 			const catalogActive = effect.get(broadcast.out.active);
@@ -554,8 +579,7 @@ export class Decoder {
 				playing !== undefined &&
 				!playing.fault.peek() &&
 				this.#selection.peek().kind !== "failed" &&
-				this.#stream?.broadcast === broadcast &&
-				this.#stream?.origin === origin?.id &&
+				sameTarget &&
 				this.#stream?.catalogIdentity !== undefined &&
 				catalogActive?.identity !== undefined &&
 				catalogActive.identity === this.#stream.catalogIdentity;
@@ -582,8 +606,7 @@ export class Decoder {
 				playing !== undefined &&
 				!playing.fault.peek() &&
 				this.#selection.peek().kind !== "failed" &&
-				this.#stream?.broadcast === broadcast &&
-				this.#stream?.origin === origin?.id;
+				sameTarget;
 			if (sameTimeline) {
 				const status = broadcast.out.status ? effect.get(broadcast.out.status) : undefined;
 				if (status === "connecting") return;
@@ -592,8 +615,10 @@ export class Decoder {
 					catalogActive?.closed && typeof catalogActive.closed.peek === "function"
 						? effect.get(catalogActive.closed) !== undefined
 						: false;
-				// BroadcastReader updates status in a sibling effect after active clears/closes.
-				if (status === "live" && (!catalogActive || catalogClosed)) return;
+				const manual = broadcast.manual ? effect.get(broadcast.manual) : false;
+				// BroadcastReader updates status in a sibling effect after active clears/closes,
+				// except in manual-catalog mode where status stays "live" even when offline.
+				if (!manual && status === "live" && (!catalogActive || catalogClosed)) return;
 				const sameCatalog =
 					this.#stream?.catalogIdentity !== undefined &&
 					catalogActive?.identity !== undefined &&
@@ -624,7 +649,9 @@ export class Decoder {
 		const catalogActive = broadcast.out.active.peek();
 		const identity = active.identity ?? active.closed;
 		const previousStream = this.#stream;
+		const sameHandle = previousStream?.closed === active.closed;
 		const sameIdentity =
+			!sameHandle &&
 			previousStream !== undefined &&
 			previousStream.path === active.path &&
 			previousStream.routeIdentity !== undefined &&
@@ -637,9 +664,12 @@ export class Decoder {
 		const moved = previousStream !== undefined && previousStream.origin !== origin?.id;
 		const stream: Stream = {
 			broadcast,
+			requestedPath: broadcast.path.peek(),
+			requestedOrigin: broadcast.in?.origin?.peek(),
 			path: active.path,
 			routeIdentity: active.identity,
 			catalogIdentity: catalogActive?.identity,
+			closed: active.closed,
 			identity,
 			origin: origin?.id,
 		};
@@ -845,7 +875,7 @@ export class Decoder {
 	}
 
 	#runDisplay(effect: Effect): void {
-		const catalog = effect.get(this.source.out.catalog);
+		const catalog = effect.get(this.catalog);
 		if (!catalog) return;
 
 		const display = catalog.display;
@@ -1052,6 +1082,15 @@ class Rendition {
 	readonly finish = new Signal<Finish | undefined>(undefined);
 	// Set once the transport ended and the codec drained all queued frames without a clean finish.
 	readonly exhausted = new Signal(false);
+	// Last observed video catalog metadata, retained while draining across a transient session loss.
+	readonly videoCatalog = new Signal<Catalog.Video | undefined>(undefined);
+	// Last observed rendition jitter/delay, retained while draining across a transient session loss.
+	lastDelay?: TrackDelay;
+
+	rememberDelay(delay: TrackDelay | undefined): TrackDelay | undefined {
+		this.lastDelay = delay;
+		return delay;
+	}
 	// Startup cannot buffer more once the track ends or both the reader and read-ahead are blocked.
 	readonly complete = new Signal(false);
 	// Whether the media due next aged out, until a picture shows past the loss: the frames read after it
@@ -1133,7 +1172,9 @@ class Rendition {
 		const playhead = props.playhead;
 		this.#signals.run((effect) => this.#spawn(effect, () => this.#run(effect, playhead)));
 		this.#signals.run((effect) => {
-			const config = effect.get(this.catalog)?.video?.renditions?.[this.track];
+			const video = effect.get(this.catalog)?.video;
+			if (video) this.videoCatalog.set(video);
+			const config = video?.renditions?.[this.track];
 			const end = config?.end === undefined ? undefined : Catalog.micros(config.end, config.timescale);
 			if (end === undefined || (this.#windowEnd !== undefined && end >= this.#windowEnd)) return;
 			this.#windowEnd = end;
