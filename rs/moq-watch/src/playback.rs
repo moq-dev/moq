@@ -221,6 +221,16 @@ impl<D, O> Half<D, O> {
 		matches!(self.phase, Phase::Playing { .. })
 	}
 
+	/// Whether a new budget can change the rendition picked now, rather than after a turn or the
+	/// end of the rendition playing.
+	pub(super) fn steerable(&self) -> bool {
+		match &self.phase {
+			Phase::Idle { .. } | Phase::Playing { .. } | Phase::Stopping { .. } => true,
+			Phase::Switching { switch, .. } => *switch != Switch::Turn,
+			Phase::Retiring { .. } => false,
+		}
+	}
+
 	/// Whether `task` drives this half, rather than being one a replacement already stopped.
 	pub(super) fn is_current(&self, task: u64) -> bool {
 		match &self.phase {

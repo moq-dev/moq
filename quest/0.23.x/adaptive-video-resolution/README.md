@@ -67,5 +67,5 @@ Both [js.md](/quest/0.23.x/adaptive-video-resolution/js.md) and [rs.md](/quest/0
 - [Adapt publisher encoder bitrate over a configured target latency](/quest/0.23.x/encoder-target-latency.md) - coordinates grant cuts over `targetLatency` so short dips inside the latency window do not prematurely downscale resolution
 - [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23.x/feedback-bitrate-adaptation.md) - sole-viewer feedback caps flow through the same bandwidth `Allocator` grant and naturally drive adaptive resolution on the lowest/sole rendition
 - [#15155](https://github.com/moq-dev/moq/issues/15155) - `moq-mux::rate::Policy` headroom and lower bitrate floor (planned separately; complements downscaled bitrates on sub-400 kbps links)
-- [#15156](https://github.com/moq-dev/moq/issues/15156) - watch-side ABR upgrade backoff and IDR burst control (planned in `/quest/0.22.0/watch-abr-upgrade-backoff.md`)
+- [#15156](https://github.com/moq-dev/moq/issues/15156) - watch-side ABR upgrade backoff and IDR burst control (implemented in [PR #15191](https://github.com/moq-dev/moq/pull/15191))
 - [#15159](https://github.com/moq-dev/moq/issues/15159) - source issue (closed by [rs.md](/quest/0.23.x/adaptive-video-resolution/rs.md))

@@ -715,7 +715,8 @@ it("promoting from no active track holds its picture and timestamp until a frame
 		expect(held).toBeDefined();
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(1));
 		playback.enabled.set(false);
-		await waitFor(playback.decoder.out.stalled, (value) => value === false);
+		// Let the decoder release its rendition, which a toggle it never saw would leave playing.
+		await yieldNow();
 		playback.enabled.set(true);
 		await waitFor(playback.codecs, (value) => value === 2);
 		expect(playback.decoder.out.frame.peek()).toBe(held);
@@ -1259,6 +1260,41 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		}
 	});
 }
+
+it("keeps the rendition on screen when a switch away from it is taken back", async () => {
+	using _clock = manualAt(1000);
+	const feeds = new Feeds();
+	feeds.push(0, sample(1n, 100_000));
+	const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, backup: Promise.resolve(true) });
+	try {
+		const { decoder, source } = playback;
+		const shown = (ms: number) =>
+			waitFor(decoder.out.timestamp, (value) => value?.eq(Duration.millis(ms)) === true);
+		await shown(100);
+		const opening = spyOn(source, "opening");
+		const promoted = spyOn(source, "promoted");
+
+		// The replacement never has a picture, so the outgoing rendition still plays each time.
+		for (let attempt = 0; attempt < 3; attempt++) {
+			playback.target.set({ name: "backup" });
+			await waitFor(source.out.track, (track) => track === "backup");
+			await yieldNow();
+			playback.target.set({ name: "video" });
+			await waitFor(source.out.track, (track) => track === "video");
+			await yieldNow();
+		}
+		expect(opening.mock.calls.map(([id]) => id)).toEqual(["backup", "backup", "backup"]);
+		// The source is told what plays each time, as it forgets across a broadcast switch.
+		expect(promoted.mock.calls.map(([id]) => id)).toEqual(["video", "video", "video"]);
+
+		// Its first subscription and codec carry on.
+		feeds.push(0, sample(2n, 200_000));
+		await shown(200);
+		expect(playback.decoded[0]).toEqual([100_000, 200_000]);
+	} finally {
+		playback.close();
+	}
+});
 
 describe("Decoder failure recovery", () => {
 	const failure = new DOMException("invalid encoded video", "EncodingError");

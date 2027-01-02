@@ -52,6 +52,25 @@ fn video(
 	catalog.video(track, Wire::legacy(Kind::Video), config).unwrap()
 }
 
+/// A 9:16 rendition `width` pixels wide.
+fn portrait(
+	route: &moq_net::origin::Route,
+	catalog: &catalog::Producer,
+	name: &str,
+	width: u32,
+	bitrate: u64,
+) -> moq_mux::container::Producer<Wire, VideoConfig> {
+	let track = route
+		.broadcast()
+		.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let mut config = VideoConfig::new(VideoCodec::VP8);
+	config.coded_width = Some(width);
+	config.coded_height = Some(width * 16 / 9);
+	config.bitrate = Some(bitrate);
+	catalog.video(track, Wire::legacy(Kind::Video), config).unwrap()
+}
+
 fn audio(
 	route: &moq_net::origin::Route,
 	catalog: &catalog::Producer,
@@ -729,6 +748,352 @@ async fn a_switch_taken_back_switches_down_again() {
 	let dropped = Instant::now();
 	until(&mut player, playing("sd")).await;
 	assert!(dropped.elapsed() <= Duration::from_secs(2), "{:?}", dropped.elapsed());
+	writer.abort();
+	presenter.abort();
+}
+
+/// An aborted bandwidth upgrade waits for continuous headroom before retrying.
+#[tokio::test(start_paused = true)]
+async fn an_aborted_bandwidth_upgrade_backs_off() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+	let mut sd = video(&route, &catalog, "sd", 360, Some(500_000));
+	let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let writer = tokio::spawn({
+		let gate = gate.clone();
+		async move {
+			let start = Instant::now();
+			for index in 0u64..=u64::MAX {
+				kio::clock::sleep_until(start.saturating_add(FRAME_DURATION * index as u32)).await;
+				sd.write(picture(index)).unwrap();
+				if gate.load(std::sync::atomic::Ordering::Relaxed) && index.is_multiple_of(GOP) {
+					hd.write(picture(index)).unwrap();
+				}
+			}
+		}
+	});
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("sd")).await;
+
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(FRAME_DURATION).await;
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	kio::clock::sleep(FRAME_DURATION).await;
+	assert!(playing("sd")(&player));
+
+	gate.store(true, std::sync::atomic::Ordering::Relaxed);
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(playing("sd")(&player));
+	until(&mut player, playing("hd")).await;
+
+	writer.abort();
+	presenter.abort();
+}
+
+/// A promoted upgrade that immediately loses its grant is held back before retrying.
+#[tokio::test(start_paused = true)]
+async fn a_rapid_promotion_downswitch_backs_off() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+	let sd = video(&route, &catalog, "sd", 360, Some(500_000));
+	let writer = tokio::spawn(stream(vec![hd, sd], None, Duration::from_secs(60)));
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("sd")).await;
+
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	until(&mut player, playing("hd")).await;
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	until(&mut player, playing("sd")).await;
+
+	// The rapid descent records a failed HD promotion, so the exact ceiling does not reopen it yet.
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(playing("sd")(&player));
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	until(&mut player, playing("hd")).await;
+
+	writer.abort();
+	presenter.abort();
+}
+
+/// A dip that ends before the lower rendition answers charges nothing to the one still playing.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_down_switch_does_not_back_off() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let high = video(&route, &catalog, "high", 1080, Some(4_000_000));
+	let _mid = video(&route, &catalog, "mid", 720, Some(2_400_000));
+	let low = video(&route, &catalog, "low", 360, Some(800_000));
+	let writer = tokio::spawn(stream(vec![high, low], None, Duration::from_secs(60)));
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("low")).await;
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	until(&mut player, playing("high")).await;
+
+	// The middle rung never answers, so the switch down is still waiting when the grant recovers.
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	estimate.set(Some(Rate::from_mbps(3))).unwrap();
+	kio::clock::sleep(Duration::from_millis(200)).await;
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(Duration::from_secs(6)).await;
+	assert!(playing("high")(&player));
+
+	// A real drop long after the promotion recovers without a cooldown.
+	estimate.set(Some(Rate::from_mbps(1))).unwrap();
+	until(&mut player, playing("low")).await;
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let recovered = Instant::now();
+	until(&mut player, playing("high")).await;
+	assert!(
+		recovered.elapsed() <= Duration::from_secs(1),
+		"{:?}",
+		recovered.elapsed()
+	);
+
+	writer.abort();
+	presenter.abort();
+}
+
+/// A cooldown that ends while the viewport turns is acted on once the turn is over, rather than
+/// lost until the exponent resets.
+#[tokio::test(start_paused = true)]
+async fn a_cooldown_ending_during_a_turn_still_retries() {
+	use hang::catalog::Orientation;
+
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+	let mut sd = video(&route, &catalog, "sd", 360, Some(500_000));
+	// Never writes a picture, so a turn to it stays under way.
+	let _tall = portrait(&route, &catalog, "tall", 720, 2_000_000);
+	let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let writer = tokio::spawn({
+		let gate = gate.clone();
+		async move {
+			let start = Instant::now();
+			let mut open = false;
+			for index in 0u64..=u64::MAX {
+				kio::clock::sleep_until(start.saturating_add(FRAME_DURATION * index as u32)).await;
+				sd.write(picture(index)).unwrap();
+				open |= gate.load(std::sync::atomic::Ordering::Relaxed) && index.is_multiple_of(GOP);
+				if open {
+					hd.write(picture(index)).unwrap();
+				}
+			}
+		}
+	});
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("sd")).await;
+
+	// An aborted upgrade, then headroom that holds from here on.
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(FRAME_DURATION).await;
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	kio::clock::sleep(FRAME_DURATION).await;
+	gate.store(true, std::sync::atomic::Ordering::Relaxed);
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+
+	// The two-second cooldown ends while the turn is under way.
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Portrait)));
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	assert!(playing("sd")(&player));
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
+	let turned = Instant::now();
+	until(&mut player, playing("hd")).await;
+	assert!(turned.elapsed() <= Duration::from_secs(1), "{:?}", turned.elapsed());
+
+	writer.abort();
+	presenter.abort();
+}
+
+/// A turn taken back leaves no mark on the rendition that played through it, though the turn
+/// shrank the budget within the stability window.
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_turn_does_not_back_off() {
+	use hang::catalog::Orientation;
+
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let high = video(&route, &catalog, "high", 1080, Some(4_000_000));
+	let low = video(&route, &catalog, "low", 360, Some(800_000));
+	// Never writes a picture, so a turn to it stays under way.
+	let _tall = portrait(&route, &catalog, "tall", 720, 1_000_000);
+	let writer = tokio::spawn(stream(vec![high, low], None, Duration::from_secs(60)));
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("low")).await;
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	until(&mut player, playing("high")).await;
+
+	// The budget falls while the turn is under way, and recovers only after it is taken back.
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Portrait)));
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	estimate.set(Some(Rate::from_mbps(1))).unwrap();
+	kio::clock::sleep(Duration::from_secs(6)).await;
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
+	kio::clock::sleep(FRAME_DURATION).await;
+	assert!(playing("high")(&player));
+	estimate.set(Some(Rate::from_kbps(900))).unwrap();
+	until(&mut player, playing("low")).await;
+
+	// The high rendition played past the window, so leaving it charged nothing.
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let recovered = Instant::now();
+	until(&mut player, playing("high")).await;
+	assert!(
+		recovered.elapsed() <= Duration::from_secs(1),
+		"{:?}",
+		recovered.elapsed()
+	);
+
+	writer.abort();
+	presenter.abort();
+}
+
+/// A two-step congestion descent never marks the intermediate rendition as a promotion.
+#[tokio::test(start_paused = true)]
+async fn a_congestion_descent_does_not_backoff_the_intermediate_rung() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let high = video(&route, &catalog, "high", 1080, Some(4_000_000));
+	let mid = video(&route, &catalog, "mid", 720, Some(2_400_000));
+	let low = video(&route, &catalog, "low", 360, Some(800_000));
+	let writer = tokio::spawn(stream(vec![high, mid, low], None, Duration::from_secs(60)));
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("high")).await;
+
+	// Two congestion descents happen within the promotion-stability window.
+	estimate.set(Some(Rate::from_mbps(3))).unwrap();
+	until(&mut player, playing("mid")).await;
+	estimate.set(Some(Rate::from_mbps(1))).unwrap();
+	until(&mut player, playing("low")).await;
+
+	// The middle rung was reached by a descent, so it has no cooldown on recovery.
+	estimate.set(Some(Rate::from_mbps(3))).unwrap();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	assert!(playing("mid")(&player));
+
+	writer.abort();
+	presenter.abort();
+}
+
+/// Repicking from an unavailable top rung fails that rung and holds it back on recovery.
+#[tokio::test(start_paused = true)]
+async fn a_repicked_bandwidth_upgrade_backs_off_the_top_rung() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut high = video(&route, &catalog, "high", 1080, Some(4_000_000));
+	let mut mid = video(&route, &catalog, "mid", 720, Some(2_400_000));
+	let mut low = video(&route, &catalog, "low", 360, Some(800_000));
+	let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let writer = tokio::spawn({
+		let gate = gate.clone();
+		async move {
+			let start = Instant::now();
+			let mut open = false;
+			for index in 0u64..=u64::MAX {
+				kio::clock::sleep_until(start.saturating_add(FRAME_DURATION * index as u32)).await;
+				low.write(picture(index)).unwrap();
+				mid.write(picture(index)).unwrap();
+				open |= gate.load(std::sync::atomic::Ordering::Relaxed) && index.is_multiple_of(GOP);
+				if open {
+					high.write(picture(index)).unwrap();
+				}
+			}
+		}
+	});
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("low")).await;
+
+	// The top rung is selected but cannot answer, then the grant only funds the middle rung.
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	estimate.set(Some(Rate::from_mbps(3))).unwrap();
+	until(&mut player, playing("mid")).await;
+
+	gate.store(true, std::sync::atomic::Ordering::Relaxed);
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(playing("mid")(&player));
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	until(&mut player, playing("high")).await;
+
+	writer.abort();
+	presenter.abort();
+}
+
+/// A pending higher upgrade does not hide a rapid descent of the promoted rendition below it.
+#[tokio::test(start_paused = true)]
+async fn a_pending_upgrade_keeps_the_promoted_rung_backed_off() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let _high = video(&route, &catalog, "high", 1080, Some(4_000_000));
+	let mut mid = video(&route, &catalog, "mid", 720, Some(2_400_000));
+	let mut low = video(&route, &catalog, "low", 360, Some(800_000));
+	let writer = tokio::spawn(async move {
+		let start = Instant::now();
+		for index in 0u64..=u64::MAX {
+			kio::clock::sleep_until(start.saturating_add(FRAME_DURATION * index as u32)).await;
+			low.write(picture(index)).unwrap();
+			mid.write(picture(index)).unwrap();
+		}
+	});
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("low")).await;
+
+	// Promote the middle rung, then start a top-rung opening that cannot answer.
+	estimate.set(Some(Rate::from_mbps(3))).unwrap();
+	until(&mut player, playing("mid")).await;
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	estimate.set(Some(Rate::from_mbps(1))).unwrap();
+	until(&mut player, playing("low")).await;
+
+	// The promoted middle rung is held back when the grant recovers, despite the pending top opening.
+	estimate.set(Some(Rate::from_mbps(3))).unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(playing("low")(&player));
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	until(&mut player, playing("mid")).await;
+
 	writer.abort();
 	presenter.abort();
 }

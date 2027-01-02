@@ -537,6 +537,7 @@ export class Decoder {
 		const deselect = () => {
 			if (this.#selection.peek().kind === "selected") this.#selection.set({ kind: "none" });
 			this.#deactivate();
+			this.source.stopped();
 			this.#clock.reset();
 		};
 
@@ -585,6 +586,27 @@ export class Decoder {
 		const picture = this.#picture;
 		if (republished) this.sync.reset();
 		const fresh = republished || moved;
+		const catalogActive = broadcast.out.active.peek();
+
+		// A switch taken back before its replacement was ready keeps the rendition still playing, rather
+		// than opening it again beside itself.
+		const playing = this.#active.peek();
+		if (
+			playing &&
+			!fresh &&
+			playing.track === track &&
+			playing.identity === key &&
+			playing.broadcast === active &&
+			playing.catalog === broadcast.out.catalog &&
+			playing.catalogActive === catalogActive &&
+			!playing.fault.peek() &&
+			!playing.finish.peek()
+		) {
+			this.#selection.set({ kind: "selected", rendition: playing });
+			// The source forgets what plays across a broadcast switch, even one taken back.
+			this.source.promoted(track);
+			return;
+		}
 
 		// Only a rendition read from the same path continues the outgoing arrival estimate, or the one
 		// released last when none is active: another path's arrivals have nothing to do with what this
@@ -594,7 +616,6 @@ export class Decoder {
 		const predecessor = previous?.path === active.path ? previous.consumer : undefined;
 
 		const feedback: Key = { path: broadcast.path.peek(), id: track };
-		const catalogActive = broadcast.out.active.peek();
 		const rendition = new Rendition({
 			onFrame: (track, frame) => {
 				if (track === this.#active.peek()) this.#publish(track, frame);
@@ -616,6 +637,7 @@ export class Decoder {
 			observe: (rate) => this.source.observe(feedback, playback, rate, catalogActive),
 			fail: () => this.source.fail(feedback, playback, active.closed, catalogActive),
 			catalog: broadcast.out.catalog,
+			catalogActive,
 			priority: this.in.priority,
 			predecessor,
 			stream,
@@ -632,6 +654,7 @@ export class Decoder {
 					: undefined,
 		});
 		this.#selection.set({ kind: "selected", rendition });
+		this.source.opening(rendition.track);
 		// Whether the rendition is still waiting to replace the active one: neither promoted nor failed.
 		const pending = () => this.#pending(this.#selection.peek(), this.#active.peek()) === rendition;
 
@@ -675,6 +698,7 @@ export class Decoder {
 			// Release the outgoing rendition before promoting its replacement.
 			this.#deactivate();
 			this.#active.set(rendition);
+			this.source.promoted(rendition.track);
 			// A replacement has already played its handoff picture while it was pending.
 			const frame = rendition.frame.peek();
 			if (frame && rendition.timestamp.peek() !== undefined) this.#publish(rendition, frame);
@@ -697,6 +721,7 @@ export class Decoder {
 			if (!fault || active !== this.#active.peek()) return;
 			const recovering = this.#recordFault(active, fault);
 			this.#deactivate();
+			this.source.stopped();
 			// A pending replacement carries video's timeline on; its parked frames must stay.
 			if (!this.#pending(this.#selection.peek(), undefined)) this.#clock.reset();
 			// Another rendition of the same stream takes over from this picture.
@@ -838,6 +863,7 @@ export class Decoder {
 		this.#frames.close();
 		this.#signals.close();
 		this.#deactivate();
+		this.source.stopped();
 	}
 }
 
@@ -858,6 +884,8 @@ interface RenditionProps {
 	// The broadcast catalog this subscription started from. Updates on that broadcast still apply;
 	// a later source does not.
 	catalog: Getter<Catalog.Root | undefined>;
+	// The publisher of that catalog, whose measurements and failures these are.
+	catalogActive: Moq.Broadcast.Consumer | undefined;
 	// The consumer of the rendition on screen when this one was selected from the same path, whose
 	// arrival estimate it continues.
 	predecessor?: Container.Consumer;
@@ -901,6 +929,7 @@ class Rendition {
 	config: DecoderConfig;
 	identity: string;
 	catalog: Getter<Catalog.Root | undefined>;
+	catalogActive: Moq.Broadcast.Consumer | undefined;
 	stats: Signal<Stats | undefined>;
 	tally: Tally;
 	key: Key;
@@ -1025,6 +1054,7 @@ class Rendition {
 		this.config = props.config;
 		this.identity = props.identity;
 		this.catalog = props.catalog;
+		this.catalogActive = props.catalogActive;
 		this.stats = props.stats;
 		this.tally = props.tally;
 		this.key = props.key;
