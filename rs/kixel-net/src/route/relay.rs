@@ -4873,7 +4873,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		};
 		// Each claim carries whether it crossed a marked link on its way here, which
 		// `exported` still reads for the debounced claim below.
-		let (origin, from, claim) = match self.resolve(identity, tier, shown, Some(open)) {
+		let (origin, from, mut claim) = match self.resolve(identity, tier, shown, Some(open)) {
 			Some((origin, from, _)) if source(origin, from) => return None,
 			Some((origin, from, claim)) if self.is_self(origin) => (origin, from, claim.clone()),
 			Some((origin, from, claim)) => (origin, from, claim.over(&self.best[&origin].offer)),
@@ -4915,6 +4915,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				}
 			}
 		};
+		// Without a usable route, a remote claim describes only the origin's part of the path.
+		if claim.unavailable && !self.is_self(origin) {
+			claim.hops = None;
+			claim.min_rtt = None;
+		}
 		if claim.hops.is_some_and(|n| usize::from(n) > MAX_HOPS) {
 			return None;
 		}

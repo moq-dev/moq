@@ -2171,6 +2171,15 @@ fn remote_trunk_restates_rtt_and_equal_cost_detours() {
 	// Same cost, mark and baseline. Only the number of physical links changes.
 	edge.recv(2, Msg::Route { origin, offer: None }).unwrap();
 	check(&mut edge, 3, 3, Some(97));
+
+	// While the last route is gone, the ingest's 7 ms is only a partial path.
+	edge.recv(3, Msg::Route { origin, offer: None }).unwrap();
+	let changes = told(&edge.drain(), 4);
+	let [(_, Change::Live(offline))] = &changes[..] else {
+		panic!("expected an unavailable claim, got {changes:?}")
+	};
+	assert!(offline.unavailable);
+	assert_eq!((offline.hops, offline.min_rtt), (None, None));
 }
 
 #[test]

@@ -313,6 +313,7 @@ A receiver adds a route's physical length and `Min RTT` to those of each claim r
 On a link without routes the sender gives the resulting totals and the receiver adds one hop and the link's minimum RTT.
 An unknown hop count stays unknown. A received claim with `Hops` above 32 is a `PROTOCOL_VIOLATION`.
 A node discards a claim that would exceed 32 hops on extension.
+When a route becomes unusable, a node that still advertises the remote claim as unavailable reports both totals as unknown.
 A change to either total updates a claim in place. Live smoothed RTT is never advertised in a route or claim.
 
 `Chain` ends loops through links that exchange no routes.
