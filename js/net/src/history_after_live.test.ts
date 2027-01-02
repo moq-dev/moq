@@ -2,7 +2,7 @@
 // each hop speaks: the feed that served the live edge has ended, so only a fill brings what it left out.
 // Mirrors rs/moq-net/tests/integration/history_after_live.rs.
 
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import type { Consumer as BroadcastConsumer } from "./broadcast.ts";
 import { accept, connect } from "./connection/index.ts";
@@ -57,7 +57,7 @@ interface Options {
 
 /** A finished track read over `hops`, its catalog still open. */
 async function chain({ hops, groups, passthrough = false, maxAge = null, empty = false }: Options) {
-	const { scope, during, advance, drive: driveFor } = fixture();
+	const { scope, clock, during, advance, drive: driveFor } = fixture();
 	function hold<T extends { close(): void }>(resource: T) {
 		return scope.adopt(resource, (value) => value.close());
 	}
@@ -115,6 +115,7 @@ async function chain({ hops, groups, passthrough = false, maxAge = null, empty =
 		origin = next;
 	}
 	return {
+		clock,
 		advance,
 		drive,
 		hold,
@@ -178,9 +179,10 @@ for (const [name, hops, prewarmed] of [
 ] as [string, Alpn[], boolean][]) {
 	for (const passthrough of [false, true]) {
 		test(`history after a finished live-edge read, ${name}, passthrough=${passthrough}`, async () => {
-			// A lite-07 viewer over lite-06 opens a recovery per run. Even 100 groups before the
-			// live edge span multiple FILL_WORK batches in #driveFills on both cold and warm relays.
-			const groups = hops[0] === L6 && hops[1] === L7 ? 101 : 200;
+			// Only relays with a lite-06 hop accumulate runs in #driveFills. Keep 100 groups
+			// before the live edge there for multiple FILL_WORK batches. Lite-07 reopens its
+			// feed, so extra groups just make both hops re-rank more streams on every open and close.
+			const groups = hops.length === 1 ? 200 : hops.includes(L6) ? 101 : 25;
 			const { remotes, transports, hold, drive, read } = await chain({ hops, groups, passthrough });
 			if (prewarmed) {
 				// Held open, so the relay keeps the copy it filled.
@@ -201,6 +203,30 @@ for (const [name, hops, prewarmed] of [
 			if (prewarmed && hops[0] !== L7) expect(transports[0].sendStreams.uni.length).toBe(filled);
 		});
 	}
+}
+
+// Simulate Bun ending the test while its clock is still driving, without a wall-clock timeout.
+for (const driver of ["drive", "advance"] as const) {
+	test(`teardown stops a pending ${driver} and closes both relay hops`, async () => {
+		const { clock, drive, advance, hold, remotes, viewers, publishers } = await chain({
+			hops: [L7, L7],
+			groups: 4,
+		});
+		const reader = hold(remotes[1].track("video").subscribe(ALL).ordered());
+		await drive(reader.info());
+		const before = clock.now();
+		// Work can outlive the scope. Teardown must not run timers through its deadline.
+		const pending = driver === "drive" ? drive(new Promise<never>(() => {})) : advance(STALL);
+		let resumed = false;
+		void pending.finally(() => {
+			resumed = true;
+		});
+		onTestFinished(() => {
+			expect(clock.now()).toEqual(before);
+			expect(resumed).toBeFalse();
+			for (const session of [...viewers, ...publishers]) expect(session.closed.peek()).toBeDefined();
+		});
+	});
 }
 
 // A reader may take its time between subscribing and its first read, by which point the track ended: the

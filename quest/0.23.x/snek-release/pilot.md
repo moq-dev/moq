@@ -30,10 +30,6 @@ Non-goals: publishing or tagging crates with `snek release publish`; changing `.
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Bump snek toolchain pin to snek-v0.3.0 and refresh mir/ records](/quest/0.23/bump-snek-v0-3-0.md) - updates the synchronized `snek` pin, kebab-case `snek.toml` schema, and `mir/` records that `[release]` builds on
-
 ## Related
 
 - [#15066](https://github.com/moq-dev/moq/issues/15066) - tracking issue (closed by [cutover.md](/quest/0.23.x/snek-release/cutover.md))

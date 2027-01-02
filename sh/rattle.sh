@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Check the Rattle crates under rattle/ with the pinned `snek`, without credentials: that
 # the Rust they port is what their ported.txt pins, that the public store has the MIR each commits the hash of, and, where `snek` proves (x86-64 and
-# ARM64 Linux), that the crates prove and their committed records match.
+# ARM64 Linux and ARM64 macOS), that the crates prove and their committed records match.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

@@ -24,6 +24,8 @@ deps = [
 
 # The Rust that `snek rs` makes of its MIR.
 [rs]
+no-interp-reason = "Rust tests drive Net between peers and compare codecs with the IETF vectors."
+
 # What safe Rust can call.
 exports = [
     "ietf_cases::codec::again",

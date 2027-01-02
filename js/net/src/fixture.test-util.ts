@@ -9,6 +9,8 @@ import { manual } from "./mock.ts";
 export function fixture() {
 	const scope = new DisposableStack();
 	const clock = manual();
+	// Don't run the rest of an advance or a stalled read's deadline after a test ends.
+	scope.defer(() => clock.interrupt());
 	const advance = clock.advance.bind(clock);
 	let advancing: Promise<unknown> | undefined;
 	onTestFinished(async () => {
@@ -28,7 +30,6 @@ export function fixture() {
 		advancing = Promise.allSettled([work]);
 		return during(work);
 	}
-	// Teardown waits for the driver, so even work that outlives the scope needs a deadline.
 	function drive<T>(limit: Duration, work: PromiseLike<T>): Promise<T> {
 		return track(clock.drive(timeout(limit, work)));
 	}

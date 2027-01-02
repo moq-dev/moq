@@ -17,6 +17,8 @@ deps = [
 
 # The Rust that `snek rs` makes of its MIR.
 [rs]
+no-interp-reason = "Rust tests drive World across relays, including failover and streaming schedules."
+
 # What safe Rust can call.
 exports = [
     "bridge_cases::relay_cases",

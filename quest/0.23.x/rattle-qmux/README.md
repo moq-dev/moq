@@ -8,7 +8,7 @@ Non-goals: breaking frozen `qmux-00`/`01`/`02` wire compatibility (including leg
 
 ## Plan
 
-Decided 2026-12-31 (maintainer, `/quest-plan` bug-hunt audit & PR review): ✅ supersede the 2026-11-26 "no WASM compilation of `js/qmux`" boundary in retired `qmux-consolidation` (predating `snek`'s `wasm32` target) and plan a truly single-source `rattle/qmux` consolidation across independently landable `[M]` quests, aligned with `VISION.md` ("One proven Rattle stack, zero hand-maintained mirrors") and building on `snek` `wasm32` output from [bump-snek-v0-3-0.md](/quest/0.23/bump-snek-v0-3-0.md) (rejected: keeping hand-written `js/qmux` alongside `kuic::connection::mux`; porting only `js/qmux` to Rattle while leaving `kuic::connection::mux` as a second Rust implementation).
+Decided 2026-12-31 (maintainer, `/quest-plan` bug-hunt audit & PR review): ✅ supersede the 2026-11-26 "no WASM compilation of `js/qmux`" boundary in retired `qmux-consolidation` (predating `snek`'s `wasm32` target) and plan a truly single-source `rattle/qmux` consolidation across independently landable `[M]` quests, aligned with `VISION.md` ("One proven Rattle stack, zero hand-maintained mirrors") and building on `snek` `wasm32` output from [the Snek 0.3.0 bump](https://github.com/moq-dev/moq/pull/15179) (rejected: keeping hand-written `js/qmux` alongside `kuic::connection::mux`; porting only `js/qmux` to Rattle while leaving `kuic::connection::mux` as a second Rust implementation).
 
 Updated 2027-01-01 (maintainer, `/quest-plan` vision backlog audit): ✅ promote `rattle-qmux/` from `0.24` to `0.23.x` (keeping `0.23.x` strictly additive by deprecating `kuic::connection::mux` in `rs-cutover.md` and deleting it in `0.24`'s [kuic-delete-deprecated-mux.md](/quest/0.24/kuic-delete-deprecated-mux.md)), drop superseded `qmux-kuic-core.md`, and fold `qmux-consolidation/verify.md` into [verify.md](/quest/0.23.x/rattle-qmux/verify.md) so `rs/kuic/src/connection/mux/*` is retired directly rather than refactored first.
 
@@ -21,5 +21,4 @@ Split into:
 ## Related
 
 - [Spike: unified sans-IO QUIC and HTTP/3 WebTransport engine in kuic](/quest/0.23.x/quic-sansio-driver.md) - QUIC/WebTransport side of transport consolidation
-- [Bump snek toolchain pin to snek-v0.3.0 and refresh mir/ records](/quest/0.23/bump-snek-v0-3-0.md) - delivers `mir2llvm` `wasm32` codegen
 - [Cut @moq/net (js/net) over to Rattle wasm32 or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - establishes the Rattle `wasm32` npm packaging pattern

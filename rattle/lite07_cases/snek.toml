@@ -21,6 +21,8 @@ deps = [
 
 # The Rust that `snek rs` makes of its MIR.
 [rs]
+no-interp-reason = "Rust tests drive World against moq-net and reencode the wire corpus."
+
 # What safe Rust can call.
 exports = [
     "lite07_cases::codec::reencode",

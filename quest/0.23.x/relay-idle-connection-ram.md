@@ -24,7 +24,7 @@ Decided 2027-01-01 (maintainer, `/quest-import` of `#10327`): ✅ fold `#10327` 
 2. **Pool drained `qmux::Stream` buffers**: Release or return empty `Stream::write` and `Stream::read` buffers to a small bounded worker/thread pool once drained (shrinking idle capacity to 0 B per idle stream instead of permanently pinning 16–80 KiB/connection).
 3. **Slim `kuic::Conn<One>`**: Move handshake-only fields into `Option<Box<Handshake>>` freed once the handshake completes (mirroring `PacketSpaces::end_handshake`), and move cold/opt-in fields (`QlogSink` + `RecoveryMetrics`, `receive_timestamps`, migration/MTUD extras) into `Option<Box<Cold>>` allocated only when enabled. Verify zero hot-path instruction regression on `kuic` landing-count benches (`just bench-kuic`).
 4. **Compact `moq-relay::session::Registry`**: Intern/compact stored auth filter fields instead of retaining a full cloned `moq_auth::Request`, replace per-session `Arc<Notify>` + `Arc<AtomicU64>` with a sharded wait-free generation/slab registry, and avoid holding one global mutex across full-table scans.
-5. **Verify**: Record before/after KiB/idle-connection across QUIC, TLS/TCP, and WSS, check `just bench-kuic` and `just check`.
+5. **Physics floor & verification**: Theoretical idle-connection state floor is **~4–16 KiB/connection** (`kuic` established connection state + TLS session keys + compact registry entry, down ~16–60× from `.github/release-perf.md`'s ~260 KiB RSS/connection at 2,001 connections). Record before/after KiB/idle-connection by layer across QUIC, TLS/TCP, and WSS (iterating on the largest remaining non-tungstenite holder until near that floor), check `just bench-kuic` and `just check`.
 
 Public API: none. Wire: none.
 
