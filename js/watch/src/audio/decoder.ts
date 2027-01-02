@@ -1541,9 +1541,8 @@ export class Decoder {
 		});
 		effect.run((inner) => attempt.place.set(inner.get(consumer.place)));
 		const read = new Signal<Queued>({ newest: undefined, buffered: [] });
-		// Nothing received plays until a frame arrives after a reset, `none` of what either one holds.
-		const held = <T>(inner: Effect, from: Getter<T>, none: T) =>
-			inner.get(this.#interrupted) ? none : inner.get(from);
+		// What the consumer holds that will play: nothing until a frame arrives after a reset.
+		const held = (inner: Effect) => (inner.get(this.#interrupted) ? [] : inner.get(consumer.buffered));
 		effect.run((effect) => {
 			if (!effect.get(attempt.active)) return;
 			this.#phase.set({ kind: "running", key: attempt.key, consumer: { path, codec: config.codec, consumer } });
@@ -1555,7 +1554,7 @@ export class Decoder {
 
 			// Combine network jitter buffer with decode buffer
 			effect.run((inner) => {
-				const network = held(inner, consumer.buffered, []);
+				const network = held(inner);
 				const decode = inner.get(this.#decodeBuffered);
 				this.#out.buffered.update(() => Container.mergeBufferedRanges(network, decode));
 			});
@@ -1567,8 +1566,8 @@ export class Decoder {
 			effect.run((inner) => {
 				const ring = inner.get(this.#ring);
 				if (!ring) return;
-				const pending = held<Queued>(inner, read, { newest: undefined, buffered: [] });
-				const network = held(inner, consumer.buffered, []);
+				const pending = inner.get(this.#interrupted) ? { newest: undefined, buffered: [] } : inner.get(read);
+				const network = held(inner);
 				let newest = pending.newest;
 				// What the consumer holds has arrived too, so its newest end is how far the received audio
 				// reaches, though the gate keeps it encoded.
