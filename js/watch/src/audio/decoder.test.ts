@@ -371,7 +371,14 @@ function feed() {
 	};
 }
 
-async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Container.MAX_AGE, timeline?: Timeline) {
+async function play(
+	initial: Delay,
+	buffered = false,
+	cmaf = false,
+	maxAge = Container.MAX_AGE,
+	timeline?: Timeline,
+	mode: "live" | "dvr" = "live",
+) {
 	// These cases test timeline handover after the optional decoder has loaded.
 	if (cmaf) await import("@moq/hang/cmaf");
 	const { push, finish, reading, buffered: queued } = feed();
@@ -394,7 +401,8 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 	const relativeBroadcast = mock(() => consumer);
 	// Published, so finishing it declares the subscription's end as a publisher's FIN does. The
 	// reads themselves come from `feed`.
-	const publish = () => defined(producer.createTrack("audio", { timescale: Moq.Time.Timescale.MILLI, maxAge }));
+	const publish = (name = "audio") =>
+		defined(producer.createTrack(name, { timescale: Moq.Time.Timescale.MILLI, maxAge }));
 	let track = publish();
 	let audio = Catalog.AudioConfigSchema.parse({
 		codec: "opus",
@@ -435,6 +443,7 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 		lookahead,
 		stretch,
 		timeline,
+		mode,
 		clock: timeline && Catalog.ClockSchema.parse({ wall: 0 }),
 	});
 	// The decoder's own switch, which a mute or pause turns off.
@@ -503,12 +512,13 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 		restore: (patch: Record<string, unknown> = {}) =>
 			catalog.set({ audio: { renditions: { audio: Catalog.AudioConfigSchema.parse({ ...audio, ...patch }) } } }),
 		// Serve another broadcast from the next subscription, its timeline starting over.
-		replace: () => {
+		replace: (name = "audio") => {
 			consumer.close();
 			producer.close();
 			producer = new Moq.Broadcast.Producer();
 			consumer = producer.consume();
-			track = publish();
+			track = publish(name);
+			catalog.set({ audio: { renditions: { [name]: audio } } });
 			frameTimestamp = 0;
 		},
 		// The resolved playout target.
@@ -883,6 +893,49 @@ it("drops buffered audio already received on reset and starts the next burst", a
 		const newInputs = audioInputs.slice(chunksBefore);
 		expect(newInputs[0]).toBe(firstNew);
 		expect(newInputs.every((timestamp) => timestamp >= firstNew)).toBe(true);
+	} finally {
+		playback.close();
+	}
+});
+
+it("does not inherit a reset cutoff across a republish or a new track", async () => {
+	const playback = await play(Duration.millis(80), true);
+	try {
+		await playback.play(8);
+		playback.sync.reset();
+		playback.decoder.reset();
+		playback.replace("voice");
+		await waitFor(playback.reading, Boolean);
+		for (let i = 0; i < 8; i++) {
+			playback.push(frame());
+			await playback.caughtUp();
+		}
+		await waitFor(playback.inserted, (value) => value.some((timestamp) => timestamp >= 20_000));
+		expect(playback.inserted().at(-1)).toBe(160_000);
+	} finally {
+		playback.close();
+	}
+});
+
+it("drops already-read audio on a DVR reset without discarding the history cursor", async () => {
+	const playback = await play(Duration.millis(80), true, false, Container.MAX_AGE, undefined, "dvr");
+	try {
+		const old = frame();
+		playback.push(old);
+		await playback.caughtUp();
+		await waitFor(playback.inserted, (value) => value.includes(old.frame.timestamp.asMicros()));
+		const before = playback.inserted().length;
+		playback.sync.reset();
+		playback.decoder.reset();
+		// A history reader may replay the already-read packet after reset. It belongs to the cancelled
+		// cursor and must not be written again.
+		playback.push(old);
+		await playback.caughtUp();
+		const next = frame();
+		playback.push(next);
+		await playback.caughtUp();
+		await waitFor(playback.inserted, (value) => value.includes(next.frame.timestamp.asMicros()));
+		expect(playback.inserted().slice(before)).toEqual([next.frame.timestamp.asMicros()]);
 	} finally {
 		playback.close();
 	}

@@ -46,6 +46,8 @@ type Reset = {
 	pending: Signal<boolean>;
 	path: Moq.Path.Valid;
 	identity: string;
+	broadcast: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
+	track: string;
 	discarded: Set<string>;
 	// Historical reads keep their cursor locally. Their next buffered frame is the reset opening even
 	// though its transport arrival predates the reset.
@@ -214,6 +216,8 @@ type Attempt = {
 	escalate: (error: Error) => void;
 	path: Moq.Path.Valid;
 	key: Key;
+	streamIdentity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
+	track: string;
 	// A live observer can come and go while the ordered delivery subscription stays open.
 	observer?: Getter<Moq.Track.Subscriber | undefined>;
 	read: Moq.Track.Subscriber;
@@ -318,8 +322,9 @@ export class Decoder {
 	#pending = new Signal<Attempt | undefined>(undefined);
 	// Audio does not hold the shared startup gate while a public reset waits for its next frame.
 	#resetting = new Signal(false);
-	// The ingress cutoff remains available to a same-rendition attempt opened after a reconnect.
-	#resetBoundary?: Reset;
+	// Ingress cutoffs remain available to same-rendition attempts opened after a reconnect. At most
+	// the active and pending attempts need a boundary, so this stays bounded across source churn.
+	#resetBoundaries: Reset[] = [];
 
 	// The live observer's max delay: the shared budget, raised to the delay plus the estimator's ceiling.
 	#observeMaxDelay = new Signal<Duration>(Duration.ZERO);
@@ -875,6 +880,7 @@ export class Decoder {
 		}
 
 		const config = playback.decoder;
+		const mediaTrack = Catalog.track(playback, track);
 		const current = this.#active;
 		// Switching back while a replacement warms simply cancels the pending selection.
 		if (
@@ -934,7 +940,7 @@ export class Decoder {
 			});
 		};
 		spawnFatal(run, failure, async () => {
-			const props = { broadcast: active, track: Catalog.track(playback, track), priority: this.in.priority };
+			const props = { broadcast: active, track: mediaTrack, priority: this.in.priority };
 			const history = dvr ? await subscribeDvr(run, this.sync, { ...props, preroll: warmup(config) }) : undefined;
 			if (run.abort.aborted) return;
 			const priming = new Signal(warmup(config));
@@ -1000,6 +1006,8 @@ export class Decoder {
 				},
 				path: active.path,
 				key: rendition,
+				streamIdentity: stream.identity,
+				track: mediaTrack,
 				observer: history ? undefined : observer,
 				read,
 				place,
@@ -1012,10 +1020,13 @@ export class Decoder {
 				identity: key,
 				order,
 				origin,
-				reset:
-					this.#resetBoundary?.path === active.path && this.#resetBoundary.identity === key
-						? this.#resetBoundary
-						: undefined,
+				reset: this.#resetBoundaries.find(
+					(boundary) =>
+						boundary.path === active.path &&
+						boundary.broadcast === stream.identity &&
+						boundary.track === mediaTrack &&
+						boundary.identity === key,
+				),
 			};
 			if (this.#active) this.#pending.set(attempt);
 			else this.#activate(attempt);
@@ -1040,6 +1051,12 @@ export class Decoder {
 		this.#stopActive();
 		this.#active = attempt;
 		this.#pending.set(undefined);
+		if (attempt.reset) {
+			this.#resetBoundaries = [
+				attempt.reset,
+				...this.#resetBoundaries.filter((boundary) => boundary !== attempt.reset),
+			].slice(0, 2);
+		}
 		this.#resetting.set(attempt.reset?.pending.peek() === true);
 		this.#phase.set({
 			kind: "running",
@@ -1164,7 +1181,10 @@ export class Decoder {
 					pending: new Signal(true),
 					path: attempt.path,
 					identity: attempt.identity,
+					broadcast: attempt.streamIdentity,
+					track: attempt.track,
 					discarded: new Set(attempt.seen ?? []),
+					dvr: this.sync.mode.peek() === "dvr",
 				} satisfies Reset);
 			reset.after = after;
 			reset.pending.set(!reset.dvr);
@@ -1202,7 +1222,7 @@ export class Decoder {
 				const reset = attempt.reset;
 				// Keep applying the arrival cutoff after the first new frame. A reordered frame that
 				// was already in flight when reset ran still belongs to the cancelled timeline.
-				if (reset && !reset.dvr && (next.frame.arrival.le(reset.after) || reset.discarded.has(identity))) {
+				if (reset && (reset.discarded.has(identity) || (!reset.dvr && next.frame.arrival.le(reset.after)))) {
 					rememberResetIdentity(reset, identity);
 					continue;
 				}
@@ -1868,32 +1888,35 @@ export class Decoder {
 			this.#resetting.set(false);
 			return;
 		}
-		const reset: Reset = {
-			after,
-			pending: new Signal(this.sync.mode.peek() !== "dvr"),
-			path: owner.path,
-			identity: owner.identity,
-			discarded: new Set([...(active?.seen ?? []), ...(pending?.seen ?? [])]),
-			dvr: this.sync.mode.peek() === "dvr",
-		};
-		while (reset.discarded.size > RESET_IDENTITIES_MAX) {
-			const first = reset.discarded.values().next().value as string | undefined;
-			if (first === undefined) break;
-			reset.discarded.delete(first);
+		const dvr = this.sync.mode.peek() === "dvr";
+		const resets = new Map<Attempt, Reset>();
+		for (const attempt of [active, pending]) {
+			if (!attempt || resets.has(attempt)) continue;
+			const reset: Reset = {
+				after,
+				pending: new Signal(!dvr),
+				path: attempt.path,
+				identity: attempt.identity,
+				broadcast: attempt.streamIdentity,
+				track: attempt.track,
+				discarded: new Set(attempt.seen ?? []),
+				dvr,
+			};
+			while (reset.discarded.size > RESET_IDENTITIES_MAX) {
+				const first = reset.discarded.values().next().value as string | undefined;
+				if (first === undefined) break;
+				reset.discarded.delete(first);
+			}
+			resets.set(attempt, reset);
 		}
-		reset.after = after;
-		this.#resetBoundary = reset;
-		if (active) {
-			active.reset = reset;
-			active.interrupt?.(after);
-		}
-		if (pending) {
-			pending.reset = reset;
-			pending.interrupt?.(after);
+		this.#resetBoundaries = [...resets.values(), ...this.#resetBoundaries].slice(0, 2);
+		for (const [attempt, reset] of resets) {
+			attempt.reset = reset;
+			attempt.interrupt?.(after);
 		}
 		this.#track.reset();
-		if (reset.dvr) reset.opening = true;
-		this.#resetting.set(!reset.dvr);
+		for (const reset of resets.values()) if (reset.dvr) reset.opening = true;
+		this.#resetting.set(!dvr);
 	}
 
 	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a

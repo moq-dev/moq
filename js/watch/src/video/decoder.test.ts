@@ -1965,6 +1965,59 @@ it("a reset drops a parked video frame even when the next anchor restores the re
 	}
 });
 
+it("keeps an already-fetched DVR frame across reset", async () => {
+	const clock = manualAt(0);
+	const feeds = new Feeds();
+	const playback = await guardedPlayback("legacy", [], [], false, 0, {
+		feeds,
+		mode: "dvr",
+		initial: Duration.millis(100),
+	});
+	try {
+		feeds.push(0, sample(0n, 100_000));
+		await waitFor(() => playback.submitted.length, (count) => count >= 1);
+		// This frame was fetched before reset but is delivered from the current history window afterwards.
+		const fetched = sample(0n, 200_000);
+		await clock.advance(100);
+		playback.sync.reset();
+		playback.decoder.reset();
+		feeds.push(0, fetched);
+		await waitFor(
+			() => playback.submitted,
+			(value) => value.includes(200_000),
+		);
+		expect(playback.submitted).toContain(200_000);
+	} finally {
+		feeds.close();
+		playback.close();
+		clock.installed.close();
+	}
+});
+
+it("keeps a republished video rendition playable after a shared clock re-anchor", async () => {
+	const feeds = new Feeds();
+	const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds });
+	try {
+		feeds.push(0, sample(0n, 0));
+		await waitFor(() => playback.submitted.length, (count) => count >= 1);
+		playback.republishMedia("republished");
+		feeds.push(0, sample(0n, 0));
+		await waitFor(() => playback.submitted.length, (count) => count >= 2);
+		// An audio unmute can re-anchor the shared clock after video has reopened. A delta from the
+		// healthy rendition remains valid and must not wait for another keyframe.
+		playback.sync.reset();
+		feeds.push(0, sample(0n, 50_000, false));
+		await waitFor(
+			() => playback.submitted,
+			(value) => value.includes(50_000),
+		);
+		expect(playback.submitted).toContain(50_000);
+	} finally {
+		feeds.close();
+		playback.close();
+	}
+});
+
 for (const kind of ["legacy", "cmaf"] as const) {
 	it(`${kind} trims orphan leading pictures on join and later gap, preserving continuous groups`, async () => {
 		const reads: Read[] = [

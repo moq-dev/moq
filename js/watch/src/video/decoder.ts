@@ -248,9 +248,6 @@ export class Decoder {
 	// The consumer the last released rendition read, and its path, so a rendition resumed after a pause
 	// or a hidden tab continues its arrival estimate: the viewer's stop says nothing about the path.
 	#retired?: { path: Moq.Path.Valid; consumer: Container.Consumer };
-	// The shared clock epoch at which the active rendition's startup state was built.
-	#timelineEpoch?: number;
-
 	#signals = new Effect();
 
 	readonly #exhausted = new Signal<Exhausted | undefined>(undefined);
@@ -382,6 +379,9 @@ export class Decoder {
 			if (!effect.get(this.source.out.config)) return undefined;
 			const active = effect.get(this.#active);
 			if (!active) return null;
+			// An interrupted live rendition cannot provide a startup span until its next keyframe.
+			// Audio may anchor the shared clock while video recovers.
+			if (active.recovering) return undefined;
 			// A track the publisher finished grows no further, so its span is ready however short, and one
 			// that finished without a picture has nothing to start.
 			const finish = effect.get(active.finish);
@@ -404,7 +404,6 @@ export class Decoder {
 		this.#signals.cleanup(() => this.#clock.close());
 
 		this.#signals.run(this.#runTimeline.bind(this));
-		this.#signals.run(this.#runEpoch.bind(this));
 		this.#signals.run(this.#runJitter.bind(this));
 		this.#signals.run(this.#runPending.bind(this));
 		this.#signals.run(this.#runActive.bind(this));
@@ -435,19 +434,6 @@ export class Decoder {
 	#runTimeline(effect: Effect): void {
 		if (effect.get(this.sync.mode) === "dvr") effect.get(this.sync.origin);
 		this.source.forget();
-	}
-
-	// A shared reset can leave a video rendition with a queued startup picture from the old timeline.
-	// Keep this observer separate from source selection so an epoch bump never forgets a failed
-	// rendition or changes the fallback decision.
-	#runEpoch(effect: Effect): void {
-		const epoch = effect.get(this.sync.epoch);
-		const active = this.#active.peek();
-		if (this.#timelineEpoch === undefined) this.#timelineEpoch = epoch;
-		else if (epoch !== this.#timelineEpoch) {
-			this.#timelineEpoch = epoch;
-			if (!active?.skipTimelineEpoch(epoch)) active?.reset(now());
-		}
 	}
 
 	#runExhausted(effect: Effect): void {
@@ -873,6 +859,14 @@ export class Decoder {
 		});
 	}
 
+	/** @internal Interrupt the active rendition and re-anchor on its next keyframe. */
+	reset(after: Instant = now()): void {
+		const active = this.#active.peek();
+		active?.reset(after);
+		const pending = this.#pending(this.#selection.peek(), active);
+		if (pending) pending.reset(after, active === undefined);
+	}
+
 	/** Stop and release everything this holds. */
 	close() {
 		this.#clearCurrentFrame();
@@ -989,6 +983,9 @@ class Rendition {
 
 	// A timeline restart makes the next decoded frame decide whether the codec resets.
 	#resetPending = false;
+	// The old codec is cleared immediately on a break so a preserved finish cannot flush it. The
+	// next keyframe still needs configuration, but does not need a second reset.
+	#codecReset = false;
 	// Frames delivered with an arrival at or before this boundary belong to the cancelled timeline.
 	#resetAfter?: Instant;
 	// Counts timeline restarts. A picture whose clock wait resolved before one, but whose callback
@@ -1452,7 +1449,7 @@ class Rendition {
 				const { frame } = next;
 				// A reset can leave the old consumer in flight. Keep applying the ingress cutoff
 				// after the first fresh keyframe so reordered cache frames never re-enter the queue.
-				if (this.#resetAfter && frame.arrival.lt(this.#resetAfter)) {
+				if (this.#resetAfter && !this.#refill && frame.arrival.lt(this.#resetAfter)) {
 					this.#receive(frame, false);
 					continue;
 				}
@@ -1780,29 +1777,28 @@ class Rendition {
 		if (!effect.abort.aborted) this.finish.set("played");
 	}
 
-	// A fresh timeline invalidates parked pictures and its previous decoded span. The held picture
-	// stays until the new keyframe renders; the codec resets before that keyframe is decoded.
-	#skipEpoch?: number;
-
-	skipTimelineEpoch(epoch: number): boolean {
-		if (this.#skipEpoch !== epoch) return false;
-		this.#skipEpoch = undefined;
-		return true;
-	}
-
-	reset(after: Instant = now()): void {
+	reset(after: Instant = now(), reanchor = true): void {
 		this.#resetAfter = after;
 		this.#recovery.restart();
-		this.#onBreak();
+		this.#onBreak(reanchor);
 	}
 
-	#onBreak(): void {
+	get recovering(): boolean {
+		return this.#resetAfter !== undefined && this.#resetPending;
+	}
+
+	#onBreak(reanchor = true): void {
 		const pendingFinish = this.#queue
 			.slice(this.#head)
 			.find((item): item is Extract<QueueItem, { kind: "finish" }> => item?.kind === "finish");
 		this.#health = undefined;
 		this.#generation++;
 		this.#onRestart(this);
+		const decoder = this.#codec;
+		if (decoder && decoder.state !== "closed") {
+			decoder.reset();
+			this.#codecReset = true;
+		}
 		this.#resume = undefined;
 		this.#holed = false;
 		this.#submitted = undefined;
@@ -1813,10 +1809,9 @@ class Rendition {
 		this.first.set(undefined);
 		this.timestamp.set(undefined);
 		this.#buffered.set([]);
-		// Restarts video's timeline, leaving audio's.
-		const epoch = this.sync.epoch.peek();
-		this.clock.reset();
-		if (this.sync.epoch.peek() !== epoch) this.#skipEpoch = this.sync.epoch.peek();
+		// Restarts video's timeline, leaving audio's. A pending replacement only needs its own queue
+		// drained, since the active rendition still owns the shared clock.
+		if (reanchor) this.clock.reset();
 		this.#meter.reset();
 		this.#resetPending = true;
 	}
@@ -1944,7 +1939,8 @@ class Rendition {
 		this.#resetPending = false;
 		// A closed decoder throws on reset.
 		if (!frame.keyframe || decoder.state === "closed") return;
-		decoder.reset();
+		if (this.#codecReset) this.#codecReset = false;
+		else decoder.reset();
 		this.#configure(decoder);
 	}
 
