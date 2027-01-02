@@ -707,7 +707,9 @@ export class Decoder {
 			});
 			effect.cleanup(() => this.#out.timestamp.set(undefined));
 			effect.run((inner) => {
-				this.#out.stalled.set(audioStalled(inner.get(ring.stalled), () => inner.get(this.#interrupted) || inner.get(ring.silent)));
+				this.#out.stalled.set(
+					audioStalled(inner.get(ring.stalled), () => inner.get(this.#interrupted) || inner.get(ring.silent)),
+				);
 			});
 			effect.cleanup(() => this.#out.stalled.set(true));
 			// Each ring counts from zero, so add only what this one counted to the cumulative stats.
