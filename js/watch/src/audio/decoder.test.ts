@@ -926,9 +926,7 @@ it("drops already-read audio on a DVR reset without discarding the history curso
 		await waitFor(playback.inserted, (value) => value.includes(old.frame.timestamp.asMicros()));
 		const before = playback.inserted().length;
 		const held = frame();
-		playback.queued([
-			{ start: held.frame.timestamp, end: held.frame.timestamp.add(Duration.millis(20)) },
-		]);
+		playback.queued([{ start: held.frame.timestamp, end: held.frame.timestamp.add(Duration.millis(20)) }]);
 		playback.sync.reset();
 		playback.decoder.reset();
 		// A history reader may have fetched this packet without the decoder reading it yet. It belongs to

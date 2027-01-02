@@ -1216,7 +1216,8 @@ export class Decoder {
 			if (effect.abort.aborted) break;
 			if (next?.kind === "frame") {
 				const identity = frameIdentity(next);
-				const seen = (attempt.seen ??= []);
+				if (attempt.seen === undefined) attempt.seen = [];
+				const seen = attempt.seen;
 				seen.push(identity);
 				if (seen.length > RESET_IDENTITIES_MAX) seen.shift();
 				const reset = attempt.reset;
@@ -1914,7 +1915,9 @@ export class Decoder {
 			consider(active?.consumer?.buffered.peek() ?? [], true);
 			consider(pending?.consumer?.buffered.peek() ?? [], true);
 		}
-		const reopen = past?.add(fetched && localPast?.eq(past) ? this.#frame.peek() ?? Duration.ZERO : Duration.ZERO);
+		const reopen = past?.add(
+			fetched && localPast?.eq(past) ? (this.#frame.peek() ?? Duration.ZERO) : Duration.ZERO,
+		);
 
 		const resets = new Map<Attempt, Reset>();
 		for (const attempt of [active, pending]) {

@@ -1970,10 +1970,16 @@ it("keeps a republished video rendition playable after a shared clock re-anchor"
 	const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds });
 	try {
 		feeds.push(0, sample(0n, 0));
-		await waitFor(() => playback.submitted.length, (count) => count >= 1);
+		await waitFor(
+			() => playback.submitted.length,
+			(count) => count >= 1,
+		);
 		playback.republishMedia("republished");
 		feeds.push(0, sample(0n, 0));
-		await waitFor(() => playback.submitted.length, (count) => count >= 2);
+		await waitFor(
+			() => playback.submitted.length,
+			(count) => count >= 2,
+		);
 		// An audio unmute can re-anchor the shared clock after video has reopened. A delta from the
 		// healthy rendition remains valid and must not wait for another keyframe.
 		playback.sync.reset();
