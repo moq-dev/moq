@@ -2,7 +2,7 @@
 
 ## Goal
 
-Report `mbx`'s silent uncached Cargo alias behavior under `.cargo/config.toml` `include` upstream to `jdx/mr-boxington`, wait for a fixed `mbx` release across our dev hosts and CI runners, delete `sh/build-ffi.sh` ([moq-dev/moq#15180](https://github.com/moq-dev/moq/pull/15180)'s workaround), and restore cached `cargo build-ffi` invocations across scripts and CMake so scripted and manual `cargo build-ffi`, `cargo moq`, and `cargo ndk ... build-ffi` builds hit the cache.
+Wait for a fixed `mbx` release across our dev hosts and CI runners, delete `sh/build-ffi.sh` ([moq-dev/moq#15180](https://github.com/moq-dev/moq/pull/15180)'s workaround), and restore cached `cargo build-ffi` invocations across scripts and CMake so scripted and manual `cargo build-ffi`, `cargo moq`, and `cargo ndk ... build-ffi` builds hit the cache.
 
 ## Plan
 
@@ -18,33 +18,11 @@ Once fixed upstream and rolled out across hosts and runners:
 
 Public API: none. Wire: none.
 
-### Bug report draft
-
-**A Cargo alias builds uncached, silently, when a config has `include`**
-
-With `mbx`'s Cargo shim, an alias for `build` or `run` (such as our `[alias]` `build-ffi` and `moq` in `.cargo/config.toml`) gets no cache session once `.cargo/config.toml` has an `include` (`.cargo/config.toml:2`), even for an optional file that does not exist:
-
-```toml
-include = [{ path = "host.toml", optional = true }]
-
-[alias]
-bf = "build --package toy"
-```
-
-`cargo bf` compiles everything and prints no `mbx[cache]` line. `cargo build --package toy` in the same checkout is cached, and so is `cargo bf` once the `include` line is removed. Seen on `mbx` 2.6.0 (`x86_64` Linux) and 2.7.1 (Windows Server 2025 and macOS 26 on GitHub runners).
-
-`expand_aliases` in `crates/mbx/src/cli/selected_rustc.rs` returns `None` when `config_files_include_others` is true, and the troubleshooting page lists `include` as unsupported there. Wrapper resolution already follows `include`. Could alias expansion follow `include` too, or else warn loudly that the build is running uncached?
-
-Original report: [moq-dev/moq#15211](https://github.com/moq-dev/moq/issues/15211).
-
-Append the [required disclosure](https://github.com/jdx/mr-boxington/blob/main/AGENTS.md#ai-disclosure) for Claude Opus 5.6 (original repro/draft) / Gemini Neon (quest adaptation), then the signature below.
-
-(Written by Claude Opus 5.6 with high effort; adapted by Gemini Neon with high effort)
+Reported upstream as [jdx/mr-boxington#1479](https://github.com/jdx/mr-boxington/discussions/1479) (from [moq-dev/moq#15211](https://github.com/moq-dev/moq/issues/15211)).
 
 ## Waiting
 
-- Maintainer (action): Review and post the `### Bug report draft` above at this [bug report](https://github.com/jdx/mr-boxington/discussions/new?category=troubleshooting-and-bug-reports) with the [required disclosure](https://github.com/jdx/mr-boxington/blob/main/AGENTS.md#ai-disclosure), and link the discussion here.
-- jdx/mr-boxington: release an `mbx` version that caches Cargo aliases when `.cargo/config.toml` has `include` (or warns loudly if uncached) and roll it out across our dev hosts and CI runners. Check that `cargo build-ffi` prints an `mbx[cache]` session line and hits the cache with `.cargo/config.toml`'s `include` intact on Linux, macOS, and Windows.
+- jdx/mr-boxington: answer [discussion 1479](https://github.com/jdx/mr-boxington/discussions/1479) and release an `mbx` version that caches Cargo aliases when `.cargo/config.toml` has `include` (or warns loudly if uncached) and roll it out across our dev hosts and CI runners. Check that `cargo build-ffi` prints an `mbx[cache]` session line and hits the cache with `.cargo/config.toml`'s `include` intact on Linux, macOS, and Windows.
 
 ## Closes
 
