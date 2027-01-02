@@ -53,7 +53,8 @@ struct Speaking {
     next_claim: u64,
     /// The claim that was announced last, for the next one to share the head of its path.
     last: Option<(u64, Path)>,
-    routes: BTreeMap<NodeName, u64>,
+    /// Route ID and last revision. Lite 07 has no same-floor measurements.
+    routes: BTreeMap<NodeName, (u64, u64)>,
     next_route: u64,
 }
 
@@ -75,7 +76,8 @@ struct Listening {
     names: BTreeMap<Broadcast, u64>,
     bytes: usize,
     next_claim: u64,
-    routes: BTreeMap<u64, NodeName>,
+    /// Origin and last revision.
+    routes: BTreeMap<u64, (NodeName, u64)>,
     origins: BTreeMap<NodeName, u64>,
     next_route: u64,
     /// The claims since the last floor, each once.
@@ -172,7 +174,12 @@ impl Discovery {
                 }
             }
             Msg::Claims { origin, changes, floor } => {
-                let Some(route) = self.speaking.routes.get(&origin).copied() else { return };
+                let Some(sent) = self.speaking.routes.get_mut(&origin) else { return };
+                if sent.1 == floor {
+                    return;
+                }
+                sent.1 = floor;
+                let route = sent.0;
                 for (broadcast, change) in changes {
                     self.claim(Some(origin), broadcast, change, messages);
                 }
@@ -180,13 +187,13 @@ impl Discovery {
             }
             Msg::Route { origin, offer: Some(offer) } => {
                 if !self.speaking.routes.contains_key(&origin) {
-                    self.speaking.routes.insert(origin, self.speaking.next_route);
+                    self.speaking.routes.insert(origin, (self.speaking.next_route, 0));
                     self.speaking.next_route = self.speaking.next_route.saturating_add(1);
                 }
                 messages.push(Message::Route(offer));
             }
             Msg::Route { origin, offer: None } => {
-                let Some(route) = self.speaking.routes.remove(&origin) else { return };
+                let Some((route, _)) = self.speaking.routes.remove(&origin) else { return };
                 // All that it leads to goes with it.
                 self.speaking.drop_all(Gone::Of(origin));
                 self.speaking.last = None;
@@ -409,7 +416,12 @@ impl Discovery {
                 Ok(())
             }
             Message::Floor { route, revision } => {
-                let Some(origin) = self.listening.routes.get(&route).copied() else { return Err(Broken::Violation) };
+                let Some(heard) = self.listening.routes.get_mut(&route) else { return Err(Broken::Violation) };
+                if revision <= heard.1 {
+                    return Err(Broken::Violation);
+                }
+                heard.1 = revision;
+                let origin = heard.0;
                 let changes = self.listening.floor(origin)?;
                 msgs.push(Msg::Claims { origin, changes, floor: revision });
                 Ok(())
@@ -423,14 +435,14 @@ impl Discovery {
                     }
                     let id = self.listening.next_route;
                     self.listening.next_route = id.saturating_add(1);
-                    self.listening.routes.insert(id, origin);
+                    self.listening.routes.insert(id, (origin, 0));
                     self.listening.origins.insert(origin, id);
                 }
                 msgs.push(Msg::Route { origin, offer: Some(offer) });
                 Ok(())
             }
             Message::RouteEnd { route } => {
-                let Some(origin) = self.listening.routes.remove(&route) else { return Err(Broken::Violation) };
+                let Some((origin, _)) = self.listening.routes.remove(&route) else { return Err(Broken::Violation) };
                 self.listening.origins.remove(&origin);
                 self.listening.drop_all(Gone::Of(origin), false);
                 msgs.push(Msg::Route { origin, offer: None });
@@ -452,7 +464,7 @@ impl Discovery {
         let mut msgs = Vec::new();
         self.listening.batch.clear();
         if self.is_routing {
-            'routes: for origin in self.listening.routes.values() {
+            'routes: for (origin, _) in self.listening.routes.values() {
                 msgs.push(Msg::Route { origin: *origin, offer: None });
             }
             self.listening.routes.clear();

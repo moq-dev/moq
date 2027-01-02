@@ -1,6 +1,7 @@
 //! Claims that forwarding nodes announce, and those that endpoints and scoped neighbours give.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use kixel_net::Path;
@@ -74,7 +75,7 @@ impl Router {
             for below in self.filings_below(&change.0) {
                 self.unsure.insert(below);
             }
-            if is_unreached || selected {
+            if is_unreached {
                 self.dirty.insert(change.0.clone());
             }
         }
@@ -85,9 +86,35 @@ impl Router {
                 log.broadcasts.insert(change.0.clone());
             }
         }
-        let known_floor = self.known.entry(origin).or_default().floor;
+        let known = self.known.entry(origin).or_default();
+        for change in changes.iter() {
+            let copy = match &change.1 {
+                Change::Live(claim) => Some(claim),
+                Change::Ended | Change::Lost => None,
+            };
+            known.compare(from, &change.0, copy);
+        }
+        let known_floor = known.floor;
         // The newest floor wins, so an older copy never revives what a newer one withdrew.
         if floor <= known_floor {
+            if selected {
+                // A snapshot can name a claim at a later floor than the delta that changed it.
+                let mut touched = BTreeSet::new();
+                if let Some(known) = self.known.get(&origin) {
+                    for (revision, names) in known.by_revision.range((Bound::Excluded(&was), Bound::Unbounded)) {
+                        if *revision > floor {
+                            break;
+                        }
+                        for name in names {
+                            touched.insert(name.clone());
+                        }
+                    }
+                }
+                for change in changes {
+                    touched.insert(change.0);
+                }
+                self.refresh_measurements(origin, from, touched);
+            }
             return Ok(());
         }
         // A gap can hide a release and reannouncement only for a claim this message actually names. A new route's snapshot
@@ -103,7 +130,16 @@ impl Router {
         }
         // The copy matched this node's at the same revision, so the message's changes bring it to the new one. A copy that
         // lagged overtook it: what differs is the difference.
-        let changes = if was == known_floor { changes } else { self.overtaken(origin, from, changes, gap) };
+        let mut changes = if was == known_floor { changes } else { self.overtaken(origin, from, changes, gap) };
+        // The selected neighbour cannot attest to the observations of a revision it hasn't reached yet.
+        if !selected {
+            for change in changes.iter_mut() {
+                if let Change::Live(claim) = &mut change.1 {
+                    claim.hops = None;
+                    claim.min_rtt = None;
+                }
+            }
+        }
         self.known.entry(origin).or_default().floor = floor;
         let restated = self.publish(origin, changes);
         self.restate_batch(restated);
@@ -154,6 +190,74 @@ impl Router {
         diff
     }
 
+    /// A change to what we forward can change which neighbours disagree.
+    fn compare_copies(&mut self, origin: NodeName, changes: &[(Broadcast, Change)])
+        ensures { self.new.routes ≡ self.old.routes }
+    {
+        let Some(offers) = self.routes.heard().get(&origin) else { return };
+        let Some(known) = self.known.get_mut(&origin) else { return };
+        for (via, heard) in offers {
+            for change in changes {
+                known.compare(*via, &change.0, heard.items.get(&change.0));
+            }
+        }
+    }
+
+    fn update_holders(&mut self, origin: NodeName)
+        ensures { self.new.routes.best ≡ self.old.routes.best }
+    {
+        if self.stale.contains(&origin) {
+            'peers: for peer in self.holders(origin) {
+                self.advertise_to(origin, peer);
+            }
+        }
+    }
+
+    fn forward_claims(&mut self, origin: NodeName, changes: &Vec<(Broadcast, Change)>, floor: Rev, existed: Held)
+        ensures { self.new.routes ≡ self.old.routes }
+    {
+        for peer in self.holders(origin) {
+            let mut queued = Queued::new(Msg::Claims { origin, changes: changes.clone(), floor });
+            queued.existed = existed.clone();
+            self.out.push((peer, queued));
+        }
+    }
+
+    /// Only the observations of the selected copy, without adding the route, go to routing neighbours.
+    pub(crate) fn refresh_measurements(&mut self, origin: NodeName, via: Key, touched: BTreeSet<Broadcast>)
+        ensures { self.new.routes.best ≡ self.old.routes.best }
+    {
+        let Some(known) = self.known.get_mut(&origin) else { return };
+        let Some(offers) = self.routes.heard().get(&origin) else { return };
+        let Some(heard) = offers.get(&via) else { return };
+        let mut changes = Vec::new();
+        for broadcast in touched {
+            let Some(claim) = known.items.get_mut(&broadcast) else { continue };
+            let Some(revision) = known.revisions.get(&broadcast) else { continue };
+            let mut hops = None;
+            let mut baseline = None;
+            if heard.floor >= *revision {
+                if let Some(copy) = heard.items.get(&broadcast) {
+                    hops = copy.hops;
+                    baseline = copy.min_rtt;
+                }
+            }
+            if claim.hops != hops || claim.min_rtt != baseline {
+                claim.hops = hops;
+                claim.min_rtt = baseline;
+                self.dirty.insert(broadcast.clone());
+                changes.push((broadcast, Change::Live(claim.clone())));
+            }
+        }
+        if changes.is_empty() {
+            return;
+        }
+        let floor = known.floor;
+        self.compare_copies(origin, &changes);
+        self.update_holders(origin);
+        self.forward_claims(origin, &changes, floor, Held::Uniform(true));
+    }
+
     /// Apply `changes` to this node's view of `origin` and pass them, with its floor, to every neighbour it offers
     /// `origin` to. Returns any adopted copies newly held by an end in `changes` for the caller to restate.
     fn publish(&mut self, origin: NodeName, changes: Vec<(Broadcast, Change)>) -> Vec<(Broadcast, Change)> {
@@ -172,11 +276,7 @@ impl Router {
         // A neighbour that holds `origin`'s route hears what changed of it before another claim of it: an upstream loses a
         // route that turned marked, and any other neighbour hears the mark, so neither passes the claim on as unmarked.
         // Only a start brings claims, and a neighbour that holds the route gets no start, so this can go now.
-        if self.stale.contains(&origin) {
-            for peer in self.holders(origin) {
-                self.advertise_to(origin, peer);
-            }
-        }
+        self.update_holders(origin);
         let own = self.is_self(origin);
         let known = self.known.entry(origin).or_default();
         let floor = known.floor;
@@ -194,7 +294,7 @@ impl Router {
             match change {
                 Change::Live(claim) => {
                     if !own {
-                        known.revisions.insert(broadcast.clone(), floor);
+                        known.revise(broadcast, true);
                     }
                     let was = known.items.insert(broadcast.clone(), claim.clone());
                     existed.push(was.is_some());
@@ -212,7 +312,7 @@ impl Router {
                     self.ended.remove(broadcast);
                 }
                 Change::Ended | Change::Lost => {
-                    known.revisions.remove(broadcast);
+                    known.revise(broadcast, false);
                     let was = known.items.remove(broadcast);
                     existed.push(was.is_some());
                     // An end reaches a claim already lost, which waits to go offline.
@@ -241,6 +341,9 @@ impl Router {
                 self.dirty.insert(broadcast.clone());
             }
         }
+        if !own {
+            self.compare_copies(origin, &changes);
+        }
         for (broadcast, claim) in lost {
             self.drop_claim(broadcast, origin, claim, None, None);
         }
@@ -260,11 +363,7 @@ impl Router {
                 None => false,
             })
         };
-        for peer in self.holders(origin) {
-            let mut queued = Queued::new(Msg::Claims { origin, changes: changes.clone(), floor });
-            queued.existed = existed.clone();
-            self.out.push((peer, queued));
-        }
+        self.forward_claims(origin, &changes, floor, existed);
         // The late end of a copy already held back says nothing new.
         let mut fresh: Vec<Copy> = Vec::new();
         for copy in ended {

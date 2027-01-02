@@ -2241,63 +2241,18 @@ fn refreshing_an_adopted_claim_always_starts_at_the_peer() {
 #[test]
 fn scoped_measurements_follow_the_selected_copy_at_the_same_floor() {
 	for first in [2, 3] {
-		let mut edge = relay(1);
-		let origin = node(5);
-		for via in [2, 3] {
-			connect(
-				&mut edge,
-				via,
-				Port {
-					min_rtt: Some(30),
-					..port(Role::Routing(node(via as u64)))
-				},
-			);
-		}
-		open(&mut edge, 4, Role::Scoped(vec![p(ROOT)]));
-		edge.edit(4, asks(&[ROOT])).unwrap();
-		let route = |via: usize, cost| Msg::Route {
-			origin,
-			offer: Some(Offer {
-				path: vec![hop(origin, 0), hop(node(via as u64), 1)].into(),
-				cost,
-				priority: i8::MAX,
-				draining: false,
-				marked: false,
-				min_rtt: (via == 2).then_some(20),
-			}),
-		};
-		edge.recv(2, route(2, 2)).unwrap();
-		edge.recv(3, route(3, 3)).unwrap();
-		let copy = |via| {
-			claims(
-				5,
-				vec![at(
-					"cam",
-					Change::Live(if via == 2 {
-						measured(Some(1), Some(7))
-					} else {
-						measured(None, None)
-					}),
-				)],
-				1,
-			)
-		};
-		let check = |edge: &mut Relay, expected| {
-			let changes = told(&edge.drain(), 4);
-			let [(_, Change::Live(claim))] = &changes[..] else {
-				panic!("{changes:?}")
-			};
-			assert_eq!((claim.hops, claim.min_rtt), expected);
-		};
+		let mut edge = diamond();
+		let copy = |via| claims(5, vec![cam((via == 2).then_some(7))], 1);
+		let check = |edge: &mut Relay, expected| assert_eq!(camera(&edge.drain()), expected);
 		edge.recv(first, copy(first)).unwrap();
 		if first == 3 {
 			check(&mut edge, (None, None));
 		}
 		edge.recv(5 - first, copy(5 - first)).unwrap();
 		check(&mut edge, (Some(3), Some(57)));
-		edge.recv(3, route(3, 1)).unwrap();
+		edge.recv(3, branch(3, 1)).unwrap();
 		check(&mut edge, (None, None));
-		edge.recv(3, route(3, 3)).unwrap();
+		edge.recv(3, branch(3, 3)).unwrap();
 		check(&mut edge, (Some(3), Some(57)));
 		// The legacy copy advances a different broadcast. This one remains current.
 		edge.recv(3, claims(5, vec![at("other", live(0))], 2)).unwrap();
@@ -2342,4 +2297,149 @@ fn a_claim_beyond_the_physical_limit_cannot_hide_an_eligible_peer() {
 	check(&mut edge, 3, 2);
 	edge.recv(2, offer(2, 31, 2)).unwrap();
 	check(&mut edge, 2, 32);
+}
+
+/// Relay 1 reaches 5 through 2 (measured) or 3 (legacy), and routes it to 6.
+fn diamond() -> Relay {
+	let mut hub = relay(1);
+	for via in [2, 3] {
+		connect(
+			&mut hub,
+			via,
+			Port {
+				min_rtt: Some(30),
+				..port(Role::Routing(node(via as u64)))
+			},
+		);
+		hub.recv(via, branch(via as u64, via as u64)).unwrap();
+	}
+	open(&mut hub, 6, Role::Routing(node(6)));
+	open(&mut hub, 4, Role::Scoped(vec![p(ROOT)]));
+	hub.edit(4, asks(&[ROOT])).unwrap();
+	hub
+}
+
+fn branch(via: u64, cost: Metric) -> Msg<u64, u64> {
+	Msg::Route {
+		origin: node(5),
+		offer: Some(Offer {
+			path: vec![hop(node(5), 0), hop(node(via), 1)].into(),
+			cost,
+			priority: i8::MAX,
+			draining: false,
+			marked: false,
+			min_rtt: (via == 2).then_some(20),
+		}),
+	}
+}
+
+fn cam(ms: Option<u64>) -> (Broadcast<u64>, Change<u64>) {
+	at("cam", Change::Live(measured(ms.map(|_| 1), ms)))
+}
+
+fn camera(out: &[(usize, Msg<u64, u64>)]) -> (Option<u8>, Option<u64>) {
+	let changes: Vec<_> = told(out, 4)
+		.into_iter()
+		.filter(|((path, _), _)| *path == p("cam"))
+		.collect();
+	let [(_, Change::Live(claim))] = &changes[..] else {
+		panic!("{out:?}")
+	};
+	(claim.hops, claim.min_rtt)
+}
+
+#[test]
+fn routing_measurements_follow_the_selected_copy_across_two_relays() {
+	for first in [2, 3] {
+		let mut hub = diamond();
+		let mut edge = relay(6);
+		connect(
+			&mut edge,
+			1,
+			Port {
+				min_rtt: Some(10),
+				..port(Role::Routing(node(1)))
+			},
+		);
+		open(&mut edge, 4, Role::Scoped(vec![p(ROOT)]));
+		edge.edit(4, asks(&[ROOT])).unwrap();
+		let mut check = |hub: &mut Relay, ms: Option<u64>| {
+			for (to, msg) in hub.drain() {
+				if to == 6 && matches!(msg, Msg::Route { .. } | Msg::Claims { .. }) {
+					edge.take(1, msg).unwrap();
+				}
+			}
+			// As a link does, apply the route and claim batches from this read together.
+			edge.catch_up();
+			assert_eq!(camera(&edge.drain()), (ms.map(|_| 4), ms));
+		};
+		let copy = |via| claims(5, vec![cam((via == 2).then_some(7))], 1);
+		// A new subscriber gets the current projection in the route's initial snapshot.
+		hub.recv(first, copy(first)).unwrap();
+		if first == 3 {
+			check(&mut hub, None);
+		}
+		hub.recv(5 - first, copy(5 - first)).unwrap();
+		check(&mut hub, Some(67));
+		hub.recv(3, branch(3, 1)).unwrap();
+		check(&mut hub, None);
+		open(&mut hub, 7, Role::Routing(node(7)));
+		assert!(
+			hub.drain()
+				.into_iter()
+				.any(|(to, msg)| to == 7 && msg == claims(5, vec![cam(None)], 1))
+		);
+		hub.recv(3, branch(3, 3)).unwrap();
+		check(&mut hub, Some(67));
+	}
+}
+
+#[test]
+fn routing_measurements_catch_up_on_an_unrelated_delta() {
+	for intermediate in [false, true] {
+		let mut hub = diamond();
+		hub.recv(2, claims(5, vec![cam(Some(7))], 1)).unwrap();
+		assert_eq!(camera(&hub.drain()), (Some(3), Some(57)));
+		let other = at("other", live(0));
+		// The backup overtakes with a snapshot. Its floor also covers the earlier cam change.
+		let floor = if intermediate { 3 } else { 2 };
+		hub.recv(3, claims(5, vec![cam(None), other.clone()], floor)).unwrap();
+		assert_eq!(camera(&hub.drain()), (None, None));
+		let now = if intermediate { 9 } else { 7 };
+		if intermediate {
+			hub.recv(2, claims(5, vec![cam(Some(now))], 2)).unwrap();
+			assert!(told(&hub.drain(), 4).is_empty());
+		}
+		hub.recv(2, claims(5, vec![other], floor)).unwrap();
+		let out = hub.drain();
+		assert_eq!(camera(&out), (Some(3), Some(50 + now)));
+		assert!(
+			out.into_iter()
+				.any(|(to, msg)| to == 6 && msg == claims(5, vec![cam(Some(now))], floor))
+		);
+	}
+}
+
+#[test]
+fn routing_measurements_cannot_rewrite_a_claim_at_its_floor() {
+	let mut hub = diamond();
+	hub.recv(2, claims(5, vec![cam(Some(7))], 1)).unwrap();
+	hub.drain();
+	for changes in [
+		Vec::new(),
+		vec![at("cam", Change::Ended)],
+		vec![at("cam", Change::Lost)],
+		vec![at("cam", live(1))],
+		vec![at("cam", alive(1, 0))],
+		vec![cam(None), at("another", live(0))],
+	] {
+		assert_eq!(hub.recv(2, claims(5, changes, 1)), Err(Error::Malformed));
+	}
+	assert_eq!(hub.recv(2, claims(5, vec![cam(None)], 0)), Err(Error::Malformed));
+	assert!(hub.drain().is_empty());
+	hub.recv(2, claims(5, vec![cam(None)], 1)).unwrap();
+	assert_eq!(camera(&hub.drain()), (None, None));
+	// Two coalesced refreshes can return to the measurements this peer already has.
+	hub.recv(2, claims(5, vec![cam(None)], 1)).unwrap();
+	assert!(hub.drain().is_empty());
 }

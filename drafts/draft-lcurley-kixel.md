@@ -248,13 +248,21 @@ Each node keeps a `Revision` per Node ID of its own, starting from `1`, and rais
 
 Between routing nodes, `CLAIM_START`, `CLAIM_UPDATE`, and `CLAIM_END` come in batches, each ended by a `CLAIM_FLOOR` that names the route the batch belongs to and the `Revision` it brings the receiver to.
 No other message comes between those of a batch.
-A claim stays under the route whose batch started it; naming it in another's is a `PROTOCOL_VIOLATION`, as is a `Revision` that does not rise on its route, or two Claim IDs for the same path and Identity in one batch.
+A claim stays under the route whose batch started it. Naming it in another's is a `PROTOCOL_VIOLATION`, as is naming two Claim IDs for the same path and Identity in one batch.
+The first `Revision` on a route MUST be positive and each later one MUST rise, with one exception.
+A sender MAY repeat the current `Revision` for a nonempty batch of `CLAIM_UPDATE`s that leave every field except `Hops` and `Min RTT` unchanged.
+Any other repetition or decrease is a `PROTOCOL_VIOLATION`.
 
 A receiver keeps each neighbour's copy of a node's claims, and adopts the one with the highest `Revision`, so a stale copy neither withdraws a claim nor revives one.
 A claim absent from a newer copy was lost, unless withdrawn with `Lost = 0`.
 
+Only the neighbour on the selected route supplies the claim's `Hops` and `Min RTT`.
+Until its copy reaches the revision that supplied the claim, both fields are unknown.
+A change of route or a copy catching up can change either field without changing the origin's revision.
+The receiver forwards those observations to routing neighbours at the current revision, without adding the route's own measurements.
+
 ### Claims without a Way {#reach}
-A node MUST NOT leave a claim out of its copy of another node's, or change one there, since the copy says what that node announced.
+A node MUST NOT leave a claim out of its copy of another node's, or change one there except for the observations in {{floors}}, since the copy says what that node announced.
 Yet a request can find no way from it to a claim that it holds, as when the next node refused one a moment ago, or a newer `Epoch` outranks the claim and has no way itself.
 `CLAIM_REACH` tells a neighbour so, for one claim and one link, and is no part of any `Revision`.
 

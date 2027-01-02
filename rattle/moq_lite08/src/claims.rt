@@ -205,7 +205,7 @@ fn wire_claim(claim: &Claim) -> announce::Claim {
         epoch: claim.item.epoch,
         cost: claim.cost.min(MAX_COST),
         hops: claim.hops,
-        min_rtt: claim.min_rtt,
+        min_rtt: announce::baseline(claim.min_rtt),
         above: claim.item.above,
         unavailable: claim.unavailable,
         draining: claim.draining,

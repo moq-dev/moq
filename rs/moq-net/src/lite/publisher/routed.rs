@@ -298,6 +298,7 @@ struct Announced {
 /// A route the peer holds: its Route ID, and the Announce ID of each claim under it.
 struct Routed {
 	id: u64,
+	floor: route::Rev,
 	offer: relay::Offer,
 	claims: HashMap<node::Broadcast, Announced>,
 }
@@ -1193,6 +1194,7 @@ impl Answer {
 						origin,
 						Routed {
 							id,
+							floor: 0,
 							offer: offer.clone(),
 							claims: HashMap::new(),
 						},
@@ -1225,6 +1227,11 @@ impl Answer {
 		let Some(sent) = self.routes.get_mut(&origin) else {
 			return Ok(());
 		};
+		// A same-floor batch only refreshes observations that Lite 07 cannot encode.
+		if floor == sent.floor {
+			return Ok(());
+		}
+		sent.floor = floor;
 		for (broadcast, change) in changes {
 			match (sent.claims.get(&broadcast).map(|held| held.id), change) {
 				(Some(id), Change::Live(claim)) => writer.buffer(&Wire::Change { id, claim })?,

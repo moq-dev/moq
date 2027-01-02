@@ -784,7 +784,7 @@ pub enum Msg<I, A> {
 		origin: NodeName,
 		/// Claim updates in this batch.
 		changes: Vec<(Broadcast<I>, Change<A>)>,
-		/// Revision floor certified by this batch.
+		/// Revision floor certified by this batch. Only path observations can change at the same floor.
 		floor: Rev,
 	},
 	/// Whether the sender has a way to `origin`'s claim of `broadcast` for the receiver, which
@@ -1267,19 +1267,62 @@ struct Heard<I, A> {
 /// A forwarding node's claims as this node knows them, complete as of `floor`.
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(Hash, PartialEq, Eq))]
-struct Known<I, A> {
+struct Known<N, I, A> {
 	floor: Rev,
 	/// The revision of each remote claim, independent of updates to other broadcasts.
 	revisions: BTreeMap<Broadcast<I>, Rev>,
+	/// Inverse of revisions. Catching up can cross a snapshot's floor without naming its claims.
+	by_revision: BTreeMap<Rev, BTreeSet<Broadcast<I>>>,
+	/// Only the live copies that disagree with the observations we forward. Equal
+	/// paths can exchange places without walking all of the origin's claims.
+	different: BTreeMap<N, BTreeSet<Broadcast<I>>>,
 	items: Claims<I, A>,
 }
 
-impl<I, A> Default for Known<I, A> {
+impl<N, I, A> Default for Known<N, I, A> {
 	fn default() -> Self {
 		Self {
 			floor: 0,
 			revisions: BTreeMap::new(),
+			by_revision: BTreeMap::new(),
+			different: BTreeMap::new(),
 			items: BTreeMap::new(),
+		}
+	}
+}
+
+impl<N: Ord + Copy, I: Ord + Clone, A> Known<N, I, A> {
+	fn compare(&mut self, via: N, broadcast: &Broadcast<I>, copy: Option<&Claim<A>>) {
+		let differs = self
+			.items
+			.get(broadcast)
+			.zip(copy)
+			.is_some_and(|(shown, copy)| (shown.hops, shown.min_rtt) != (copy.hops, copy.min_rtt));
+		if differs {
+			self.different.entry(via).or_default().insert(broadcast.clone());
+		} else if let Some(set) = self.different.get_mut(&via) {
+			set.remove(broadcast);
+			if set.is_empty() {
+				self.different.remove(&via);
+			}
+		}
+	}
+
+	fn revise(&mut self, broadcast: &Broadcast<I>, live: bool) {
+		if let Some(was) = self.revisions.remove(broadcast)
+			&& let Some(set) = self.by_revision.get_mut(&was)
+		{
+			set.remove(broadcast);
+			if set.is_empty() {
+				self.by_revision.remove(&was);
+			}
+		}
+		if live {
+			self.revisions.insert(broadcast.clone(), self.floor);
+			self.by_revision
+				.entry(self.floor)
+				.or_default()
+				.insert(broadcast.clone());
 		}
 	}
 }
@@ -1456,7 +1499,7 @@ pub struct Router<N, I, A> {
 	tx_hops: BTreeMap<Hop, BTreeMap<N, BTreeSet<NodeName>>>,
 	/// The neighbours sent a route to each forwarding node, ended or not.
 	sent_to: BTreeMap<NodeName, BTreeSet<N>>,
-	known: BTreeMap<NodeName, Known<I, A>>,
+	known: BTreeMap<NodeName, Known<N, I, A>>,
 	/// The revision of each of its identities' claims, from the first claim it announced
 	/// under it, when it begins to offer a route to it.
 	revs: BTreeMap<NodeName, Rev>,
@@ -2641,6 +2684,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let Some(heard) = offers.remove(&from) else {
 			return;
 		};
+		if let Some(known) = self.known.get_mut(&origin) {
+			known.different.remove(&from);
+		}
 		if let Some(peer) = self.peers.get_mut(&from) {
 			peer.offers.remove(&origin);
 		}
@@ -2909,6 +2955,17 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		}
 		self.stale.insert(origin);
+		if let Some(best) = self.best.get(&origin)
+			&& current != Some(best.via)
+			&& let Some(known) = self.known.get(&origin)
+		{
+			let mut touched = known.different.get(&best.via).cloned().unwrap_or_default();
+			let floor = self.heard[&origin][&best.via].floor;
+			for (_, names) in known.by_revision.range((Bound::Excluded(floor), Bound::Unbounded)) {
+				touched.extend(names.iter().cloned());
+			}
+			self.refresh_measurements(origin, best.via, touched);
+		}
 	}
 
 	/// Log `origin`'s route as changed once what its ways carry does. A route that is not
@@ -3071,9 +3128,26 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let heard = (self.heard.get_mut(&origin))
 			.and_then(|offers| offers.get_mut(&from))
 			.ok_or(Error::Unrouted)?;
-		// Each message moves the sender's copy to a newer revision, once per claim.
-		if floor <= heard.floor || !well_built(&changes) {
+		if floor == 0 || floor < heard.floor || !well_built(&changes) {
 			return Err(Error::Malformed);
+		}
+		// Only the two path observations may be restated at a standing floor. Validate the
+		// whole batch before replacing any copy, including a coalesced return to its old value.
+		if floor == heard.floor {
+			if changes.is_empty() {
+				return Err(Error::Malformed);
+			}
+			for (broadcast, change) in &changes {
+				let (Some(was), Change::Live(claim)) = (heard.items.get(broadcast), change) else {
+					return Err(Error::Malformed);
+				};
+				let mut allowed = was.clone();
+				allowed.hops = claim.hops;
+				allowed.min_rtt = claim.min_rtt;
+				if allowed != *claim {
+					return Err(Error::Malformed);
+				}
+			}
 		}
 		let was = heard.floor;
 		// A copy that comes back is said to have a way until its sender says otherwise again.
@@ -3096,8 +3170,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			let below = self.filings_below(&broadcast);
 			self.unsure.extend(below);
 		}
-		// A selected copy catching up can restore measurements even at the same floor.
-		if unreached || self.best.get(&origin).is_some_and(|best| best.via == from) {
+		let selected = self.best.get(&origin).is_some_and(|best| best.via == from);
+		if unreached {
 			self.dirty.extend(named);
 		}
 		// What a request may follow through the sender moved with its copy, even when this
@@ -3107,8 +3181,25 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				.extend(changes.iter().map(|(broadcast, _)| broadcast.clone()));
 		}
 		let known = self.known.entry(origin).or_default();
+		for (broadcast, change) in &changes {
+			let copy = match change {
+				Change::Live(claim) => Some(claim),
+				Change::Ended | Change::Lost => None,
+			};
+			known.compare(from, broadcast, copy);
+		}
 		// The newest floor wins, so an older copy never revives what a newer one withdrew.
 		if floor <= known.floor {
+			if selected {
+				// Snapshots and coalesced batches can name a claim at a later floor than
+				// the delta that changed it. Revisit it as soon as this copy catches up.
+				let mut touched = BTreeSet::new();
+				for (_, names) in known.by_revision.range((Bound::Excluded(was), Bound::Included(floor))) {
+					touched.extend(names.iter().cloned());
+				}
+				touched.extend(changes.into_iter().map(|(name, _)| name));
+				self.refresh_measurements(origin, from, touched);
+			}
 			return Ok(());
 		}
 		let mut visited = 0;
@@ -3162,11 +3253,95 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		};
 		self.count(visited);
+		// The newest copy supplies the origin's announcement. Until the selected
+		// neighbour has this revision it cannot attest to the new measurements.
+		let mut changes = changes;
+		if !selected {
+			for (_, change) in &mut changes {
+				if let Change::Live(claim) = change {
+					claim.hops = None;
+					claim.min_rtt = None;
+				}
+			}
+		}
 		let known = self.known.get_mut(&origin).expect("known");
 		known.floor = known.floor.max(floor);
 		let restated = self.publish(origin, changes);
 		self.restate_batch(restated);
 		Ok(())
+	}
+
+	/// A change to what we forward can change which neighbours disagree.
+	fn compare_copies(&mut self, origin: NodeName, changes: &[(Broadcast<I>, Change<A>)]) {
+		let Some(offers) = self.heard.get(&origin) else { return };
+		self.count(offers.len().saturating_mul(changes.len()));
+		let Some(known) = self.known.get_mut(&origin) else {
+			return;
+		};
+		for (via, heard) in offers {
+			for (broadcast, _) in changes {
+				known.compare(*via, broadcast, heard.items.get(broadcast));
+			}
+		}
+	}
+
+	fn update_holders(&mut self, origin: NodeName) {
+		if self.stale.contains(&origin) {
+			let held: Vec<N> = self.sent_to.get(&origin).into_iter().flatten().copied().collect();
+			for peer in held {
+				self.advertise_to(origin, peer);
+			}
+		}
+	}
+
+	fn forward_claims(&mut self, origin: NodeName, changes: &[(Broadcast<I>, Change<A>)], floor: Rev, existed: Held) {
+		for &peer in self.sent_to.get(&origin).into_iter().flatten() {
+			self.visit();
+			let queued = Queued {
+				existed: existed.clone(),
+				..Queued::new(Msg::Claims {
+					origin,
+					changes: changes.to_vec(),
+					floor,
+				})
+			};
+			self.out.push((peer, queued));
+		}
+	}
+
+	/// Refresh only path observations. The selected neighbour's copy already carries
+	/// the origin's contribution, so a routing neighbour must add the route separately.
+	fn refresh_measurements(&mut self, origin: NodeName, via: N, touched: BTreeSet<Broadcast<I>>) {
+		self.count(touched.len());
+		let Some(known) = self.known.get_mut(&origin) else {
+			return;
+		};
+		let heard = &self.heard[&origin][&via];
+		let mut changes = Vec::new();
+		for broadcast in touched {
+			let Some(claim) = known.items.get_mut(&broadcast) else {
+				continue;
+			};
+			let copy = heard
+				.items
+				.get(&broadcast)
+				.filter(|_| heard.floor >= known.revisions[&broadcast]);
+			let hops = copy.and_then(|c| c.hops);
+			let min_rtt = copy.and_then(|c| c.min_rtt);
+			if (claim.hops, claim.min_rtt) != (hops, min_rtt) {
+				claim.hops = hops;
+				claim.min_rtt = min_rtt;
+				self.dirty.insert(broadcast.clone());
+				changes.push((broadcast, Change::Live(claim.clone())));
+			}
+		}
+		if changes.is_empty() {
+			return;
+		}
+		let floor = known.floor;
+		self.compare_copies(origin, &changes);
+		self.update_holders(origin);
+		self.forward_claims(origin, &changes, floor, Held::Uniform(true));
 	}
 
 	/// Apply `changes` to this node's view of `origin` and pass them, with its floor, to
@@ -3186,12 +3361,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		// claim of it: an upstream loses a route that turned marked, and any other neighbour
 		// hears the mark, so neither passes the claim on as unmarked. Only a start brings
 		// claims, and a neighbour that holds the route gets no start, so this can go now.
-		if self.stale.contains(&origin) {
-			let held: Vec<N> = self.sent_to.get(&origin).into_iter().flatten().copied().collect();
-			for peer in held {
-				self.advertise_to(origin, peer);
-			}
-		}
+		self.update_holders(origin);
 		let own = self.is_self(origin);
 		let known = self.known.entry(origin).or_default();
 		let floor = known.floor;
@@ -3210,7 +3380,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			match change {
 				Change::Live(claim) => {
 					if !own {
-						known.revisions.insert(broadcast.clone(), floor);
+						known.revise(broadcast, true);
 					}
 					let was = known.items.insert(broadcast.clone(), claim.clone());
 					existed.push(was.is_some());
@@ -3223,7 +3393,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					self.ended.remove(broadcast);
 				}
 				Change::Ended | Change::Lost => {
-					known.revisions.remove(broadcast);
+					known.revise(broadcast, false);
 					let was = known.items.remove(broadcast);
 					existed.push(was.is_some());
 					// An end reaches a claim already lost, which waits to go offline.
@@ -3250,6 +3420,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				self.dirty.insert(broadcast.clone());
 			}
 		}
+		if !own {
+			self.compare_copies(origin, &changes);
+		}
 		for (broadcast, claim) in lost {
 			self.drop_claim(broadcast, origin, claim, None);
 		}
@@ -3266,18 +3439,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			[held] => Held::Uniform(*held),
 			_ => Held::Each(existed.into()),
 		};
-		for &peer in self.sent_to.get(&origin).into_iter().flatten() {
-			self.visit();
-			let queued = Queued {
-				existed: existed.clone(),
-				..Queued::new(Msg::Claims {
-					origin,
-					changes: changes.clone(),
-					floor,
-				})
-			};
-			self.out.push((peer, queued));
-		}
+		self.forward_claims(origin, &changes, floor, existed);
 		// The late end of a copy already held back says nothing new.
 		let ended: Vec<(Broadcast<I>, Of, u64)> = (ended.into_iter())
 			.filter(|(broadcast, of, epoch)| {
@@ -5449,6 +5611,25 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		assert_eq!(self.under, under, "askers below");
 		let mut claimants: BTreeMap<Path, BTreeMap<I, BTreeSet<NodeName>>> = BTreeMap::new();
 		for (origin, known) in &self.known {
+			if !self.is_self(*origin) {
+				let mut inverse: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+				assert!(known.items.keys().eq(known.revisions.keys()));
+				for (name, rev) in &known.revisions {
+					inverse.entry(*rev).or_default().insert(name.clone());
+				}
+				assert_eq!(known.by_revision, inverse);
+				let mut different: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+				for (peer, heard) in &self.heard[origin] {
+					for (name, copy) in &heard.items {
+						if let Some(shown) = known.items.get(name)
+							&& (shown.hops != copy.hops || shown.min_rtt != copy.min_rtt)
+						{
+							different.entry(*peer).or_default().insert(name.clone());
+						}
+					}
+				}
+				assert_eq!(known.different, different);
+			}
 			for (path, identity) in known.items.keys() {
 				let claims = claimants.entry(path.clone()).or_default();
 				claims.entry(identity.clone()).or_default().insert(*origin);

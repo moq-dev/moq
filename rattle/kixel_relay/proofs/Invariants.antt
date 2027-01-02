@@ -39,6 +39,9 @@ routes-impl-Router-usable = record {
       × (now.offers-iterator.len ≡ length left);
 }
 
+abbrev pub claims-impl-Router-update_holders {𝓁} : given.claims-impl-Router-update_holders-given {𝓁, _}
+claims-impl-Router-update_holders = record { peers = λ now. now.self.old.routes.best ≡ now.args.self.old.routes.best; }
+
 -- ---- What a neighbour's backlog queues
 
 abbrev pub stands-impl-Router-resolve_stand {𝓁} : given.stands-impl-Router-resolve_stand-given {𝓁, _}

@@ -7,6 +7,7 @@ use kixel_route::{Broadcast, Claim, Edit, Id, Key, NodeName, Offer, Port, Rank, 
 use scope_view::ScopeView;
 
 use crate::backlog::Backlog;
+use crate::index::{file, unfile};
 use crate::stands::Told;
 
 /// One neighbour.
@@ -169,7 +170,35 @@ pub struct Known {
     pub floor: Rev,
     /// The revision of each remote claim, independent of updates to other broadcasts.
     pub revisions: BTreeMap<Broadcast, Rev>,
+    /// Inverse of revisions. Catching up can cross a snapshot's floor without naming its claims.
+    pub by_revision: BTreeMap<Rev, BTreeSet<Broadcast>>,
+    /// Only live copies that disagree with the observations we forward.
+    pub different: BTreeMap<Key, BTreeSet<Broadcast>>,
     pub items: BTreeMap<Broadcast, Claim>,
+}
+
+impl Known {
+    pub fn compare(&mut self, via: Key, broadcast: &Broadcast, copy: Option<&Claim>) {
+        let differs = match (self.items.get(broadcast), copy) {
+            (Some(shown), Some(copy)) => shown.hops != copy.hops || shown.min_rtt != copy.min_rtt,
+            _ => false,
+        };
+        if differs {
+            file(&mut self.different, via, broadcast.clone());
+        } else {
+            unfile(&mut self.different, &via, broadcast);
+        }
+    }
+
+    pub fn revise(&mut self, broadcast: &Broadcast, live: bool) {
+        if let Some(was) = self.revisions.remove(broadcast) {
+            unfile(&mut self.by_revision, &was, broadcast);
+        }
+        if live {
+            self.revisions.insert(broadcast.clone(), self.floor);
+            file(&mut self.by_revision, self.floor, broadcast.clone());
+        }
+    }
 }
 
 /// Pairs of relays in the order they were added, each once.

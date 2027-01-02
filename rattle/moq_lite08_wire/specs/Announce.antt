@@ -13,6 +13,10 @@ abbrev pub IsHops : Option ℕ → Type 0
 IsHops none = Unit {0}
 IsHops (some count) = count ≤ 32
 
+abbrev pub IsRtt : Option ℕ → Type 0
+IsRtt none = Unit {0}
+IsRtt (some ms) = ms ≤ 0x3fffffffffffffff
+
 abbrev pub claim : Form → Claim → List ℕ
 claim form it =
     varint form it.epoch ++ (varint form it.cost ++ (varint form it.above
@@ -21,7 +25,7 @@ claim form it =
 
 abbrev pub IsClaim : Form → Claim → Type 0
 IsClaim form it = Fits form it.epoch × Fits form it.cost × Fits form it.above × (it.cost ≤ 0x3fffffffffffffff)
-    × Fits form (from_option it.hops) × IsHops it.hops × Fits form (from_option it.min_rtt)
+    × Fits form (from_option it.hops) × IsHops it.hops × Fits form (from_option it.min_rtt) × IsRtt it.min_rtt
 
 abbrev pub IsIdentity : List ℕ → Type 0
 IsIdentity it = (1 ≤ length it) × (length it ≤ 256)

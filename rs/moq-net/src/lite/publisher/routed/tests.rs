@@ -1958,8 +1958,16 @@ fn lite07_skips_route_and_scoped_claim_changes_it_cannot_encode() {
 		hops: Some(1),
 		min_rtt: Some(7),
 	};
-	for expected in [2, 0, 2] {
+	for (floor, expected) in [(1, 4), (1, 0), (2, 4)] {
 		answer.route(&mut writer, remote, Some(offer.clone())).unwrap();
+		answer
+			.claims(
+				&mut writer,
+				remote,
+				vec![(key.clone(), Change::Live(claim.clone()))],
+				floor,
+			)
+			.unwrap();
 		answer
 			.announce(&mut writer, super::MAIN, key.clone(), Change::Live(claim.clone()))
 			.unwrap();
