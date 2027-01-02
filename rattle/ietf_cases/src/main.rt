@@ -32,21 +32,10 @@ pub fn codec_cases(bytes: &[u8]) -> u64 {
 /// Give the decoder one event at a time out of a single read. Every prefix must
 /// leave exactly the remaining messages in the transport, even at the update limit.
 fn window(draft: u64) -> bool {
-    use moq_wire_ietf_session::{Event, Flow, Session};
-    use moq_wire_ietf_wire::setup::{MAX_REQUEST_UPDATES, Setup};
+    use moq_wire_ietf_session::{Event, Flow};
+    use moq_wire_ietf_wire::setup::MAX_REQUEST_UPDATES;
 
-    let Some(version) = net::version(draft) else { return false };
-    let mut out = port::Port::new();
-    let mut session = Session::new(version, false, Setup::default());
-    session.accepted(3, false);
-    let setup = codec::setup(draft);
-    let mut rest = setup.as_slice();
-    session.recv(3, &mut rest, false, 1, &mut out);
-    if !matches!(session.event(), Some(Event::Opened(_))) {
-        return false;
-    }
-    session.admit();
-    session.accepted(1, true);
+    let Some((mut session, mut out)) = admitted(draft) else { return false };
     let mut batch = codec::request(0, 0, draft);
     for i in 1..=MAX_REQUEST_UPDATES + 1 {
         batch.extend_from_slice(&codec::request(8, i.saturating_mul(2), draft));
@@ -71,6 +60,41 @@ fn window(draft: u64) -> bool {
         && matches!(session.event(), Some(Event::Gone { id: 0 })) && session.pending() == 0
 }
 
+/// The FIN needs room for its own event: with the last message's event still waiting, the session leaves the FIN unread.
+fn fin(draft: u64) -> bool {
+    use moq_wire_ietf_session::{Event, Flow};
+
+    let Some((mut session, mut out)) = admitted(draft) else { return false };
+    let request = codec::request(0, 0, draft);
+    let mut rest = request.as_slice();
+    if session.recv(1, &mut rest, true, 1, &mut out) != Flow::Pending || !rest.is_empty() || session.pending() != 1 {
+        return false;
+    }
+    if !matches!(session.event(), Some(Event::Asked { id: 0, .. })) {
+        return false;
+    }
+    session.recv(1, &mut rest, true, 1, &mut out) == Flow::Taken && session.has(0) && session.pending() == 0
+}
+
+/// A server that took the peer's SETUP and accepted its first request stream.
+fn admitted(draft: u64) -> Option<(moq_wire_ietf_session::Session, port::Port)> {
+    use moq_wire_ietf_session::{Event, Session};
+
+    let version = net::version(draft)?;
+    let mut out = port::Port::new();
+    let mut session = Session::new(version, false, moq_wire_ietf_wire::setup::Setup::default());
+    session.accepted(3, false);
+    let setup = codec::setup(draft);
+    let mut rest = setup.as_slice();
+    session.recv(3, &mut rest, false, 1, &mut out);
+    if !matches!(session.event(), Some(Event::Opened(_))) {
+        return None;
+    }
+    session.admit();
+    session.accepted(1, true);
+    Some((session, out))
+}
+
 /// Only a program has a verdict, and so MIR.
 #[partial]
 fn main() -> u8 {
@@ -85,7 +109,7 @@ fn main() -> u8 {
     codec::request(0, 0, 18);
     let answers = net_cases(&bytes) ^ peer_cases(&bytes) ^ codec_cases(&bytes);
     for draft in [18, 20, 22, 23] {
-        if !window(draft) {
+        if !window(draft) || !fin(draft) {
             return 1;
         }
     }
