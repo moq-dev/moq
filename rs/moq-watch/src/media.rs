@@ -549,6 +549,7 @@ impl<O: Output> Media<O> {
 						self.output.send(Event::Wake);
 					}
 					opened = async { video.opening_mut().expect("guarded").future.as_mut().await }, if video.opening().is_some() => {
+						let opened_session = video.opening().expect("guarded").session;
 						let complete = opened.ready.is_none()
 							&& (playback.latest()).is_some_and(|snapshot| played_out(snapshot.video.enabled(), &source, &playback));
 						if !playback.played && !complete {
@@ -631,9 +632,17 @@ impl<O: Output> Media<O> {
 									(Kind::Video, task, result.map(|closed| (closed, None)))
 								});
 								// Stops the rendition it replaces, which played until now.
-								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape, control, session };
+								let showing = Showing {
+									demand,
+									decoder: decoder_name,
+									shape: ready.shape,
+									control,
+									session: opened_session,
+								};
 								playback.started(&mut video, Running { task, track: ready.reference, data: showing });
-								video_reconnecting = false;
+								if opened_session == session {
+									video_reconnecting = false;
+								}
 								if let Some(outgoing) = outgoing {
 									match steered_away {
 										true => backoff.leave(&outgoing),
@@ -658,6 +667,7 @@ impl<O: Output> Media<O> {
 						}
 					}
 					opened = async { audio.opening_mut().expect("guarded").future.as_mut().await }, if audio.opening().is_some() => {
+						let opened_session = audio.opening().expect("guarded").session;
 						let complete = opened.ready.is_none()
 							&& (playback.latest()).is_some_and(|snapshot| played_out(snapshot.audio.enabled(), &source, &playback));
 						if !playback.played && !complete {
@@ -697,6 +707,7 @@ impl<O: Output> Media<O> {
 								let next = Opening {
 									candidates: Arc::new(Mutex::new(candidates)),
 									future: Box::pin(std::future::ready(next)),
+									session: opened_session,
 								};
 								if audio.hand_over(next)
 									&& let Some(running) = audio.running()
@@ -782,9 +793,16 @@ impl<O: Output> Media<O> {
 									let result = until_stopped(playing.run(), stopped).await;
 									(Kind::Audio, task, result.map(|tail| (tail.as_ref().map(|tail| tail.closed), tail.map(|tail| (tail, track)))))
 								});
-								let listening = Listening { demand, decoder: decoder_name, control, session };
+								let listening = Listening {
+									demand,
+									decoder: decoder_name,
+									control,
+									session: opened_session,
+								};
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
-								audio_reconnecting = false;
+								if opened_session == session {
+									audio_reconnecting = false;
+								}
 								audio_outcome = Outcome { outranked, ..Default::default() };
 							}
 							None => {
@@ -864,6 +882,9 @@ impl<O: Output> Media<O> {
 							.expect("guarded")
 					} => {
 						session += 1;
+						video.cancel_opening();
+						audio.cancel_opening();
+						audio.drop_next();
 						source = Arc::new(moq_mux::Source::pinned(self.origin.clone(), next_broadcast.clone()));
 						self.output.send(Event::Online(source.clone()));
 						reported = (None, None);
@@ -1345,6 +1366,7 @@ impl<O: Output> Media<O> {
 						video.open(Opening {
 							candidates: Arc::new(Mutex::new(candidates)),
 							future: Box::pin(future),
+							session,
 						});
 					}
 				}
@@ -1380,6 +1402,7 @@ impl<O: Output> Media<O> {
 					audio.open(Opening {
 						candidates: Arc::new(Mutex::new(candidates)),
 						future: Box::pin(future),
+						session,
 					});
 				}
 			}
@@ -1730,6 +1753,7 @@ type Order<C> = Arc<Mutex<Vec<(String, C, Track)>>>;
 struct Opening<'a, T: Ready> {
 	candidates: Order<T::Config>,
 	future: std::pin::Pin<Box<dyn Future<Output = Opened<T>> + Send + 'a>>,
+	session: u64,
 }
 
 /// A rendition opened and ready to play.
