@@ -182,6 +182,12 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
     timed = [" ".join(run[2:]) for run in runs if run[0] != "js"]
     scripts_timed = {"js/{}/bench/{}.ts".format(*run[2].split("/")) for run in runs if run[0] == "js"}
     ci = called([*workflows.values(), nightly], bodies)
+    # `ts-parallel` dispatches its case table from a shell script. Follow that
+    # script so ignored tests named by a case remain visible to inventory.
+    if any(name.endswith("::ts-parallel") for name in ci):
+        parallel = root / "test/ts/parallel.sh"
+        if parallel.is_file():
+            ci |= called([parallel.read_text(errors="replace")], bodies)
     lines = commands(nightly)
     manifests = tracked(root, "Cargo.toml", "*/Cargo.toml")
     packages = {

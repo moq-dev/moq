@@ -1,39 +1,37 @@
-# [M] Parallelize TS validation and fix slow Windows/macOS Rust tests
+# [M] Profile and fix slow Windows/macOS Rust platform tests
 
 ## Goal
 
-Profile and fix the underlying runtime bottlenecks in `.github/workflows/ts.yml` (`ts` and `coverage` jobs, 49 min wall time running 25+ serial `nix develop` invocations on 1 core) and in `platform / Windows` and `platform / macOS` Rust tests (1,020 s / 1,072 s = 17+ min for just 7 crates) so these suites approach host core-utilization limits on a single runner instead of relying on multi-runner sharding and caching to hide slowness.
+Profile and fix the underlying runtime bottlenecks in `platform / Windows` and `platform / macOS` Rust tests, measured at 1,020 s and 1,072 s in the original baseline and 652 s and 1,088 s in run 53228318200, so each suite approaches host core-utilization limits on a single runner before sharding or caching is considered.
 
-Non-goals: deleting test coverage or loosening MPEG-TS / platform assertions (in particular, keep `.github/workflows/ts.yml`'s `--sim`/`--rate` `--duration 120` clock-drift checks intact since 30 ppm drift measurement requires a minute's sample); replacing all `release-checks-fast.md` runner/cache architecture (tracked in [release-checks-fast.md](/quest/0.24/release-checks-fast.md)); rewriting the 396 real-time-waiting Linux/macOS Rust tests already owned by strict-tests.
+Non-goals: deleting test coverage, weakening platform assertions, changing wire behavior, duplicating the 396 real-time-waiting Linux/macOS strict-tests suite, adding sharding or cache workarounds before profiling, or modifying MPEG-TS validation, which was completed in [moq-dev/moq#15293](https://github.com/moq-dev/moq/pull/15293).
 
 ## Plan
 
-Decided 2027-01-01 (maintainer, `/quest-plan` root causes & physics limits): ✅ attack why `ts.yml` takes 49 min and why 7-crate Windows/macOS Rust test suites take 17+ min directly rather than only sharding them in `release-checks-fast.md`.
+This quest owns the complete Windows/macOS half of the original goal. It was split from the MPEG-TS implementation after measurement showed that macOS was unavailable for trustworthy profiling and the current Windows checkout did not reproduce the historical slow tail. It remains open until both hosts are measurable and fixed.
 
 ### Verified baseline
 
-- **TS validation (`.github/workflows/ts.yml`, `ts` and `coverage` jobs, 49 min wall time)**: runs 25+ sequential `nix develop .#rs --command just test ts ...` steps across `ts` and `coverage`, re-entering Nix dev-shell setup on every step and executing independent FFmpeg/TSDuck/libsrt/relay round-trip scenarios strictly one at a time on a single core (including real-time `tsp -P regulate` / libsrt pacing cases while the remaining runner cores sit idle). Note: the 7 `--duration 120` steps (`5` in `ts`, `2` in `coverage`) already pass `--sim` or `--rate` (which implies `--sim`, `ts.yml:5-6,238-281,372-384`), so they run on simulated time rather than wall-clock real time.
-- **Platform Rust tests (`.github/workflows/platform.yml:50-250`, measured in `release-checks-fast.md:41-44`)**: `just rs windows-test` takes **1,020 s (17.0 min)** and `just rs macos-test` takes **1,072 s (17.9 min)** despite testing only a small platform crate subset (`7` crates on Windows), which `release-checks-fast.md` currently plans to work around via 2-way `nextest --partition` sharding.
+- The original baseline measured `just rs windows-test` at **1,020 s (17m00s)** and `just rs macos-test` at **1,072 s (17m52s)** for seven platform crates.
+- GitHub Actions run [53228318200](https://github.com/moq-dev/moq/actions/runs/53228318200) measured the Windows test step at **652 s (10m52s)** and macOS at **1,088 s (18m08s)**.
+- On the current `origin/main` Windows checkout, a cold `quest gate just rs windows-test` completed in **287 s**, followed by a warm run in **44.2 s**. This does not reproduce the historical slow tail, so it is not a basis for a code change.
+- `host-load pick moq --platform macos --mode check` reported `mini` overloaded. No macOS local profile was recorded.
 
-### Physics floor & approach
+### Implementation
 
-- **Hardware floor**: On an 8-16 core runner, entering `nix develop .#rs` once and running independent TS scenarios concurrently across available cores should collapse wall time toward the longest single non-splittable case plus setup overhead (targeting ~5-10 min instead of 49 min). On Windows/macOS, profiling per-test nextest durations should identify the handful of slow/real-time/serial tests dominating the 17-minute tail and cut single-runner test time several-fold before any sharding is considered.
-- **Implementation**:
-  1. **Profile and parallelize TS validation (`test/ts/`, `.github/workflows/ts.yml`)**:
-     - Time every step in both `ts` and `coverage` jobs first to identify the real wall-time limiters (real-time `tsp -P regulate`/libsrt cases, FFmpeg encode/decode steps, repeated `nix develop` startup, or heavy simulated runs).
-     - Enter `nix develop .#rs` once per job and run independent `just test ts` cases concurrently across available CPU cores (each using isolated temp dirs and ephemeral/assigned ports, with deterministic aggregate failure reporting), preserving every simulated `--duration 120` clock-drift gate (`ts.yml:238-239`).
-  2. **Profile and fix slow Windows & macOS Rust tests**:
-     - Capture per-test durations from `just rs windows-test` (Windows host) and `just rs macos-test` (macOS host), rank the top wall-time / CPU-time offenders, and fix their root causes (e.g., unnecessary real-time waits, debug-mode unoptimized media loops, redundant fixture rebuilds, or single-threaded serialization) without weakening assertions or duplicating strict-tests work.
-  3. **Verify**: Report paired before/after single-runner wall time and CPU utilization for `ts.yml` (`ts` and `coverage`), `just rs windows-test`, and `just rs macos-test`, plus `just ci`.
+1. Pick an idle shared host with `host-load` and run `quest gate` there. Use `ssh windows` for the Windows checkout under `D:\src` and `ssh mini` for macOS. Do not profile while either host is overloaded.
+2. Capture per-test wall time, CPU time, and peak resource use from `just rs windows-test` and `just rs macos-test`. Rank the slowest tests and identify whether real-time waits, debug builds, fixture rebuilds, or serial execution cause the tail.
+3. Fix the measured root causes while keeping every assertion and test case. Verify cancellation and teardown on both hosts.
+4. Report paired before/after wall time and CPU utilization for both suites, then run `just gh test`, `just gh check`, `just ci`, and the changed platform suites.
 
 Public API: none. Wire: none.
 
 ## Related
 
 - [moq's release checks take about 20 minutes](/quest/0.24/release-checks-fast.md) - downstream release-check wall-time goal
+- [moq's MPEG-TS validation implementation](https://github.com/moq-dev/moq/pull/15293) - completed TS half of the original combined quest
 
 ## Hosts
 
-- linux - single-shell parallel TS validation benchmarks and tests
-- macos - profile and verify `just rs macos-test` runtime reductions
-- windows - profile and verify `just rs windows-test` runtime reductions
+- macos - `ssh mini`, only after `host-load` reports an idle host
+- windows - `ssh windows`, with checkouts under `D:\src`

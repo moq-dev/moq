@@ -26,7 +26,7 @@ Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46
 | ----- | ------------ | --- | ---- |
 | `platform / macOS` | `macos-latest` | 79 | stays hosted; shard its build and tests (`just rs macos`, `macos-test`), with `mbx` hits |
 | `features / Features (rs features)` | `ubuntu-24.04-arm` | 60+ (cancelled) | split into five shards (`just rs features <shard>`); move the shards to self-hosted runners |
-| TS validation | `ubuntu-latest` | 49 | one job of sequential steps; one shard per step |
+| TS validation | `ubuntu-latest` | 49 baseline, 7.7 measured locally | one `ts-parallel` step per job with eight case slots; retain the seven 120-second drift checks and remeasure on the release runner |
 | `platform / Windows` | `windows-2022` | 47 | the Windows PC; shard |
 | `Tests (test route-sweep)`, `(test route-race)` | `ubuntu-24.04-arm` | 30, 25 | shard by seed range |
 | `moq-cli / release / Build macOS tarball` | `macos-latest` | 30 | the dry run ships nothing, so it may read `mbx` |
@@ -69,5 +69,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Parallelize TS validation and fix slow Windows/macOS Rust tests](/quest/0.22.0/ci-parallel-ts-and-platform-test-speed.md) - cuts underlying TS and Windows/macOS test wall time before sharding
+- [Profile and fix slow Windows/macOS Rust platform tests](/quest/0.22.0/ci-parallel-ts-and-platform-test-speed.md) - cuts platform test wall time before sharding
 - [kixel-ai/quest's release checks speed](https://github.com/kixel-ai/quest/blob/7f7bdef44108ff79d1d4b9e10804eb83a43ed44c/quest/m0/ci/release-checks-speed.md) - the same target in Quest's own CI

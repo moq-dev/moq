@@ -891,6 +891,7 @@ paths = [
     "test/interop/*.*",
     "test/interop/compat/container.rs",
     "test/lib/",
+    "test/ts/parallel.sh",
     "vectors/protocol/",
     "drafts/",
     "nix/",
