@@ -70,7 +70,8 @@ if ((${#crates[@]} == 0)); then
     exit
 fi
 snek fetch "${crates[@]}"
-# Runs Cargo in one crate. They are workspaces of their own, without the profiles of the root's .config/nextest.toml.
+# Select one member at a time so each harness keeps its own dependency features.
+# The Rattle workspace doesn't use the root's .config/nextest.toml profiles.
 cargo_in() {
     local crate=$1
     shift
