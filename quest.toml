@@ -81,7 +81,6 @@ inputs = [
     "test/audio-quality/",
     "test/interop/clients/js/",
     "test/lib/",
-    "test/ts/parallel.sh",
     "test/qmux/",
 ]
 run = 'python3 sh/js/workspace.py check --units $QUEST_UNITS'
@@ -109,6 +108,7 @@ inputs = [
     "doc/concept/audio-jitter/",
     "test/interop/clients/js/",
     "test/lib/",
+    "test/ts/parallel.sh",
     "test/qmux/",
 ]
 run = 'python3 sh/js/workspace.py test --units $QUEST_UNITS'
