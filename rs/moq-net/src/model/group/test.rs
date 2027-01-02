@@ -1952,14 +1952,12 @@ fn start_at_rejects_the_largest_index() {
 	));
 }
 
-/// The per-frame size cap (the group byte budget) is enforced before allocating.
 #[test]
-fn create_frame_rejects_oversized() {
-	let producer = Info { start: 0 }.produce();
-	let result = producer.create_frame(frame::Info {
-		size: MAX_CACHE_BYTES + 1,
-		timestamp: Timestamp::ZERO,
-	});
+fn create_frame_checks_the_public_wire_limit() {
+	let limit = crate::frame::MAX_FRAME_BYTES;
+	assert_eq!(limit, 32 * 1024 * 1024);
+	Info { start: 0 }.produce().create_frame(sized(limit)).unwrap().abort();
+	let result = Info { start: 0 }.produce().create_frame(sized(limit + 1));
 	assert!(matches!(result, Err(Error::Stream(StreamError::FrameTooLarge))));
 }
 
@@ -2026,7 +2024,7 @@ fn refused_frame_aborts_with_its_error() {
 	let producer = Info { start: 0 }.produce();
 	let handle = producer.handle();
 	assert!(matches!(
-		producer.create_frame(sized(MAX_CACHE_BYTES + 1)),
+		producer.create_frame(sized(frame::MAX_FRAME_BYTES + 1)),
 		Err(Error::Stream(StreamError::FrameTooLarge))
 	));
 	assert!(matches!(
@@ -3355,7 +3353,7 @@ fn an_inflated_size_is_checked_on_open() {
 		inflated: Some(inflated),
 	};
 	let pool = cache::Pool::unbounded();
-	let res = compressed_group(&pool).create_object(header(MAX_CACHE_BYTES + 1));
+	let res = compressed_group(&pool).create_object(header(frame::MAX_FRAME_BYTES + 1));
 	assert!(matches!(res, Err(Error::Stream(StreamError::FrameTooLarge))));
 
 	let res = Info::from(0u64).produce_untimed().create_object(header(1));
@@ -3373,9 +3371,9 @@ fn a_slice_is_capped_by_its_inflated_size() {
 		inflated: Some(inflated),
 	};
 	let pool = cache::Pool::unbounded();
-	let cap = flate::bound(MAX_CACHE_BYTES);
-	assert!(cap > MAX_CACHE_BYTES);
-	let opened = compressed_group(&pool).create_object(header(cap as usize, MAX_CACHE_BYTES));
+	let cap = flate::bound(frame::MAX_FRAME_BYTES);
+	assert!(cap > frame::MAX_FRAME_BYTES);
+	let opened = compressed_group(&pool).create_object(header(cap as usize, frame::MAX_FRAME_BYTES));
 	assert!(opened.is_ok(), "a slice of a frame at the cap opens");
 
 	let res = compressed_group(&pool).create_object(header(flate::bound(1000) as usize + 1, 1000));
@@ -3931,7 +3929,7 @@ fn batch_keeps_a_final_incompressible_frame_at_the_cap() {
 		let mut reader = group.consume().compressed().with_range(128..);
 		let last = reader.read_frame().now_or_never().unwrap().unwrap().unwrap();
 		if compressed {
-			assert!(last.payload.len() as u64 > MAX_CACHE_BYTES);
+			assert!(last.payload.len() as u64 > frame::MAX_FRAME_BYTES);
 		} else {
 			assert!(last.payload == payload);
 		}

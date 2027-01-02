@@ -15,7 +15,7 @@ fn inflated_size_is_admitted_before_any_inflate() {
 			timestamp: crate::Timestamp::unscaled(group.start),
 		},
 		fields: None,
-		inflated: inflated(Some(crate::group::MAX_CACHE_BYTES + 1), true).unwrap(),
+		inflated: inflated(Some(crate::frame::MAX_FRAME_BYTES + 1), true).unwrap(),
 	};
 	assert!(matches!(
 		group.create_object(header),

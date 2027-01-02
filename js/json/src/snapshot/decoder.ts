@@ -1,6 +1,5 @@
-import { Errors as NetError } from "@moq/net";
+import { MAX_FRAME_BYTES, Errors as NetError } from "@moq/net";
 import { MissingSnapshot } from "../error.ts";
-import { MAX_FRAME_BYTES } from "../limits.ts";
 import { Merged } from "../merge.ts";
 import { parse } from "../parse.ts";
 import type { Config } from "./encoder.ts";

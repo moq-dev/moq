@@ -3750,10 +3750,10 @@ async fn a_refused_frame_sets_no_bar_for_the_next_group() {
 		.unwrap();
 
 	let mut first = video.append_group(Frame::new(at(0), b"key".as_ref())).unwrap();
-	let oversized = vec![0u8; crate::model::group::MAX_CACHE_BYTES as usize + 1];
+	let oversized = vec![0u8; crate::frame::MAX_FRAME_BYTES as usize + 1];
 	first
 		.write_frame(Frame::new(at(90_000), oversized))
-		.expect_err("too large for the cache");
+		.expect_err("too large for one frame");
 	first.finish().unwrap();
 	video
 		.append_group(Frame::new(at(40), b"next".as_ref()))

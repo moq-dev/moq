@@ -236,7 +236,7 @@ fn rescale_matches_the_track_timeline() {
 #[test]
 fn write_frame_rejects_an_oversized_frame_before_appending_its_group() {
 	let mut producer = track_producer("test", Info::timed());
-	let frame = bytes::Bytes::from(vec![0; group::MAX_CACHE_BYTES as usize + 1]);
+	let frame = bytes::Bytes::from(vec![0; frame::MAX_FRAME_BYTES as usize + 1]);
 
 	assert!(matches!(
 		producer.write_frame(Frame::new(Timestamp::ZERO, frame)),

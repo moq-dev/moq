@@ -478,7 +478,7 @@ pub(super) fn limit_seeds() -> Vec<super::Seed> {
 			coding::Encoder::new(&mut out, version.into()).varint(value).unwrap();
 			out
 		};
-		for size in super::limits(&[group::MAX_CACHE_BYTES]) {
+		for size in super::limits(&[crate::frame::MAX_FRAME_BYTES]) {
 			let mut data = vec![selector * 2 + 1, 0, 3];
 			data.extend_from_slice(&encoded);
 			data.push(0);
@@ -508,7 +508,7 @@ pub(super) fn limit_seeds() -> Vec<super::Seed> {
 			.unwrap();
 		out
 	};
-	for size in super::limits(&[group::MAX_CACHE_BYTES]) {
+	for size in super::limits(&[crate::frame::MAX_FRAME_BYTES]) {
 		let mut data = vec![(lite07 * 2) as u8, 0, 3];
 		data.extend(varint(size + 1));
 		data.extend_from_slice(&[0; 4]);

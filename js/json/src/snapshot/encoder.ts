@@ -1,6 +1,6 @@
-import { Errors as NetError } from "@moq/net";
+import { MAX_FRAME_BYTES, Errors as NetError } from "@moq/net";
 import { deepEqual, diff } from "../diff.ts";
-import { MAX_FRAME_BYTES, TAIL_BYTES, tailCharge } from "../limits.ts";
+import { TAIL_BYTES, tailCharge } from "../limits.ts";
 import { stringify } from "../parse.ts";
 import type { Schema } from "../schema.ts";
 

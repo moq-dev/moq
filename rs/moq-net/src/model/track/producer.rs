@@ -36,7 +36,7 @@ impl Writer<'_> {
 	/// no group behind. That includes a start inside a neighbor's span, which frame 0 checks
 	/// again as it lands.
 	pub(super) fn first_frame(&self, timestamp: Timestamp, size: u64, meta: bool) -> Result<Timestamp> {
-		if size > group::MAX_CACHE_BYTES {
+		if size > frame::MAX_FRAME_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		let state = self.modify()?;
@@ -691,7 +691,7 @@ impl Producer {
 
 	/// Validate the first frame and reserve its group with one track lock.
 	fn append_first(&self, timestamp: Timestamp, size: u64, meta: bool) -> Result<(group::Producer, Timestamp)> {
-		if size > group::MAX_CACHE_BYTES {
+		if size > frame::MAX_FRAME_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		let state = self.modify()?;

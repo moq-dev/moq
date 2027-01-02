@@ -4,6 +4,11 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Checking frame sizes before publishing
+
+Use `moq_net::frame::MAX_FRAME_BYTES` for the 32 MiB wire limit on one uncompressed frame.
+The live-tail cache budget `group::MAX_CACHE_BYTES` stays internal.
+
 ### Session retagging updates publisher identity
 
 `Session::retag(tier, label)` now takes a third `publisher: impl Into<Option<String>>` argument and updates the opaque publisher identity along with the session's tier and label. Pass `None` to clear the identity.

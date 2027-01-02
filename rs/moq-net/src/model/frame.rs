@@ -102,6 +102,10 @@ impl Frame {
 	}
 }
 
+/// Maximum uncompressed payload of one frame in bytes (32 MiB).
+/// A larger declared size fails with [`crate::StreamError::FrameTooLarge`].
+pub const MAX_FRAME_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Bytes in each sealed segment of a frame larger than one.
 ///
 /// A frame within one segment is stored as a single buffer. A larger one that arrives in

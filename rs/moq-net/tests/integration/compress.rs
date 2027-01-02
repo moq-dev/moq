@@ -339,9 +339,6 @@ async fn ietf_fetch_keeps_the_stored_form() {
 	}
 }
 
-/// The largest frame a group copy holds, 32 MiB.
-const FRAME_CAP: usize = 32 * 1024 * 1024;
-
 /// `len` bytes of xorshift noise, which DEFLATE cannot shrink.
 fn noise(len: usize) -> Vec<u8> {
 	let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -362,7 +359,7 @@ fn noise(len: usize) -> Vec<u8> {
 #[kio::test]
 #[cfg_attr(miri, ignore = "moves 32 MiB frames through a relay")]
 async fn an_incompressible_frame_at_the_cap_crosses_a_relay() {
-	let frame = bytes::Bytes::from(noise(FRAME_CAP));
+	let frame = bytes::Bytes::from(noise(moq_net::frame::MAX_FRAME_BYTES as usize));
 	for downstream in ["moq-lite-07", "moq-lite-06", "moq-transport-22"] {
 		kio::clock::timeout(TIMEOUT, async {
 			let mut fixture = connect("moq-lite-07", downstream).await;
