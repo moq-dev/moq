@@ -3,6 +3,8 @@ deps = ["kio", "live_datagrams", "live_track", "slab_store", "waiters"]
 
 # The Rust that `snek rs` makes of its MIR, for the tests and the benchmark beside it.
 [rs]
+no-interp-reason = "Rust tests drive the ring APIs against models and interleave reader wakeups."
+
 # What safe Rust can call.
 exports = [
     "live_cases::datagram_cases",

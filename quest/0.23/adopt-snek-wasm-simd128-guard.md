@@ -18,7 +18,7 @@ Decided 2027-01-01 (maintainer): place in `quest/0.23/` ahead of `0.23.0` public
    - Update `snek.toml` (`[upstream.snek]` pin and `[rattle]` hashes if pinned explicitly), `flake.nix:54` (`rattle2.url`) + `flake.lock`, and `.github/actions/snek/{install.sh,SHA256SUMS}` to the published post-`snek-v0.3.0` `kixel-ai/snek` release carrying `#910` (`e99137ba3b`), refreshing all 4 platform archive checksums (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-windows`).
    - Verify `sh/rattle.sh` pin-consistency checks pass.
 2. **Sync every `snek rs emit` `build.rs` with the std-only probe:**
-   - Inventory every `snek rs emit` caller across the workspace: currently the 9 harness crates (`rattle/{bridge_cases,cache_cases,ietf_cases,lite07_cases,lite08_cases,live_cases,moq_host,parity,route_cases}/build.rs`), or the shared harness script if [bump-snek-v0-3-0.md](/quest/0.23/bump-snek-v0-3-0.md) consolidates them, plus any production `mir2rs` crate `build.rs` added by [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) if already landed.
+   - Inventory every `snek rs emit` caller across the workspace: currently the 9 harness crates (`rattle/{bridge_cases,cache_cases,ietf_cases,lite07_cases,lite08_cases,live_cases,moq_host,parity,route_cases}/build.rs`), consolidated into the shared `rattle/build.rs` by [#15179](https://github.com/moq-dev/moq/pull/15179), plus any production `mir2rs` crate `build.rs` added by [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) if already landed.
    - Sync each `build.rs` with `kixel-ai/snek`'s `snek/tests/consumer/build.rs`: emit `cargo::rustc-check-cfg=cfg(mir2rs_wasm_simd128_lshr_ok)` and run the std-only `rustc` probe with zero build dependencies, emitting `mir2rs_wasm_simd128_lshr_ok` only when the probe passes.
 3. **Rematerialize and verify distributable `mir2rs` crates:**
    - Run `snek rs materialize <crate>` for every distributable `mir2rs` Rust crate so its materialized `mir.rs` carries `#910`'s `compile_error!` guard (a pin update alone does not protect packaged source).
@@ -34,10 +34,6 @@ Public API: none. Wire: none.
 ## Waiting
 
 - kixel-ai/snek: publish a release past snek-v0.3.0 carrying kixel-ai/snek#910 (e99137ba3b) with all 4 platform archives and SHA256SUMS; verify via `gh release list -R kixel-ai/snek`
-
-## Required
-
-- [Bump snek toolchain pin to snek-v0.3.0 and refresh mir/ records](/quest/0.23/bump-snek-v0-3-0.md) - establishes the `snek-v0.3.0` pin layout, kebab-case `snek.toml`, Windows `.zip` handling, and `rpkg` v3 records that this bump builds on
 
 ## Closes
 

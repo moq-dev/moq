@@ -3,6 +3,8 @@ deps = ["fetch_coalesce", "group_cache", "kio", "slab_store"]
 
 # The Rust that `snek rs` makes of its MIR.
 [rs]
+no-interp-reason = "Rust tests drive World against cache and fetch models across calls."
+
 # What safe Rust can call.
 exports = [
     "cache_cases::fetch_cases",

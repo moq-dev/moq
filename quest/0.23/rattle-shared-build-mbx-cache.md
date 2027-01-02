@@ -12,7 +12,7 @@ Imported 2027-01-01 from [#15227](https://github.com/moq-dev/moq/issues/15227).
 
 ### Context and root cause
 
-Open PR [#15179](https://github.com/moq-dev/moq/pull/15179) ([bump-snek-v0-3-0.md](/quest/0.23/bump-snek-v0-3-0.md), prerequisite) adds a shared `rattle/build.rs` referenced via `build = "../build.rs"` in all 9 standalone unpublished Rattle harness workspaces (`rattle/{bridge_cases,cache_cases,ietf_cases,lite07_cases,lite08_cases,live_cases,moq_host,parity,route_cases}/Cargo.toml`, matching `[land.generated]` in `quest.toml:35-43` and `sh/rattle-rust.sh:36`).
+[#15179](https://github.com/moq-dev/moq/pull/15179) added a shared `rattle/build.rs` referenced via `build = "../build.rs"` in all 9 standalone unpublished Rattle harness workspaces (`rattle/{bridge_cases,cache_cases,ietf_cases,lite07_cases,lite08_cases,live_cases,moq_host,parity,route_cases}/Cargo.toml`, matching `[land.generated]` in `quest.toml:35-43` and `sh/rattle-rust.sh:36`).
 
 On `mbx 2.6.0` (and upstream `jdx/mr-boxington` `v2.7.2` `crates/mbx/src/rustc.rs`), `build = "../build.rs"` places the build script source above both `${workspace}` and `${package}`, emitting `UnmappedAbsolutePath` warnings (`mbx[warning]: prediction was not restored / result was not stored: absolute path has no stable cache mapping: <checkout>/rattle/build.rs`) and skipping cross-checkout caching. By contrast, `mbx` natively maps out-of-workspace path dependencies via `${package}` (`CARGO_MANIFEST_DIR`), following the existing `rattle/test-support/Cargo.toml` unpublished helper-crate pattern.
 
@@ -36,10 +36,6 @@ On `mbx 2.6.0` (and upstream `jdx/mr-boxington` `v2.7.2` `crates/mbx/src/rustc.r
    - Run `just rattle`, `just rattle-rust`, `just gh test`, and `just ci`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Bump snek toolchain pin to snek-v0.3.0 and refresh mir/ records](/quest/0.23/bump-snek-v0-3-0.md) - introduces the shared `rattle/build.rs` across the 9 standalone harnesses
 
 ## Closes
 

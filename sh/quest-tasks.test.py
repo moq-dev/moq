@@ -191,7 +191,9 @@ class QuestTasksTest(unittest.TestCase):
                         self.assertTrue(self.covers("rattle", fixture), fixture)
                 # What selects every harness. The dev shell's derivation leaves out the nightly the flake pins.
                 inputs = self.tests[task]["paths"] + self.tests[task]["inputs"]
-                self.assertLessEqual({"snek.toml", "sh/rattle-rust.sh", "flake.nix", "flake.lock"}, set(inputs))
+                self.assertLessEqual(
+                    {"snek.toml", "rattle/build.rs", "sh/rattle-rust.sh", "flake.nix", "flake.lock"}, set(inputs)
+                )
 
     def test_tooling_matches_queue(self):
         # The queue runs every test sh/gh/tooling-tests.py finds; together the grouped tasks run the same.

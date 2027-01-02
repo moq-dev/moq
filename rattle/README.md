@@ -58,7 +58,7 @@ that cover part of a claim, ways that a request avoids while there is another, a
 which the Rust refuses at once.
 
 `just rattle` checks them all: those hashes, that `https://mir.moq.dev` has the MIR each commits the hash of, and, on
-x86-64 and ARM64 Linux, that they prove. `just check` runs it when this folder, a ported file, `snek.toml`, or the
+x86-64 and ARM64 Linux and ARM64 macOS, that they prove. `just check` runs it when this folder, a ported file, `snek.toml`, or the
 flake's `rattle2` input changes. No login is needed. The first proof downloads about 450 MB.
 
 After an edit, `snek prove CRATE` proves a crate. One that Rust, C, or JS is made of, by an `[rs]`, `[c]`, or `[js]` in

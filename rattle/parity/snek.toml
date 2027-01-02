@@ -3,6 +3,8 @@ deps = ["kio", "kixel_net", "kixel_route", "kixel_relay", "kixel_node", "moq_cod
 
 # The Rust that `snek rs` makes of its MIR, for the tests beside it.
 [rs]
+no-interp-reason = "Rust tests drive the slab APIs directly to check slice lifetimes and reuse."
+
 # What safe Rust can call.
 exports = [
     "parity::ranges::before_mut_cases",
