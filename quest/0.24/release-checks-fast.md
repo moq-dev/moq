@@ -26,7 +26,7 @@ Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46
 | ----- | ------------ | --- | ---- |
 | `platform / macOS` | `macos-latest` | 79 | stays hosted; shard its build and tests (`just rs macos`, `macos-test`), with `mbx` hits |
 | `features / Features (rs features)` | `ubuntu-24.04-arm` | 60+ (cancelled) | split into five shards (`just rs features <shard>`); move the shards to self-hosted runners |
-| TS validation | `ubuntu-latest` | 49 | one job of sequential steps; one shard per step |
+| TS validation | `ubuntu-latest` | 49 baseline, 7.7 measured locally | one `ts-parallel` step per job with eight case slots; retain the seven 120-second drift checks and remeasure on the release runner |
 | `platform / Windows` | `windows-2022` | 47 | the Windows PC; shard |
 | `Tests (test route-sweep)`, `(test route-race)` | `ubuntu-24.04-arm` | 30, 25 | shard by seed range |
 | `moq-cli / release / Build macOS tarball` | `macos-latest` | 30 | the dry run ships nothing, so it may read `mbx` |

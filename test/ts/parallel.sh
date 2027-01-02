@@ -4,6 +4,12 @@
 # port allocator remains shared across checkouts and processes.
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$SCRIPT_DIR/../.." && pwd)
+if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
+    exec bash "$REPO/sh/local.sh" bash "$0" "$@"
+fi
+
 usage() {
     echo "usage: $0 validation|coverage" >&2
     exit 2
@@ -73,7 +79,7 @@ if [[ -n "${TS_PARALLEL_CASES:-}" ]]; then
     IFS=, read -r -a cases <<<"$TS_PARALLEL_CASES"
 fi
 
-root=${HARNESS_RUNS:-.tmp/harness}
+root=${HARNESS_RUNS:-$REPO/.tmp/harness}
 mkdir -p "$root"
 root=$(CDPATH='' cd -- "$root" && pwd)
 suite=$(mktemp -d "$root/ts-parallel-$mode-XXXXXXXX")
@@ -136,7 +142,11 @@ run_case() {
 if [[ -n "${TS_PARALLELISM:-}" ]]; then
     jobs=$TS_PARALLELISM
 else
-    jobs=$(getconf _NPROCESSORS_ONLN)
+    # Keep the default within the shared-host budget. CI sets this explicitly
+    # to the measured eight-slot setting, while local runs honor QUEST_WORKERS.
+    source "$REPO/sh/workers.sh"
+    jobs=$(moq_workers)
+    ((jobs > 8)) && jobs=8
 fi
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || {
     echo "error: TS_PARALLELISM must be a positive integer" >&2
@@ -151,7 +161,7 @@ cleanup() {
     status=$?
     trap - EXIT INT TERM
     for pid in "${pids[@]}"; do
-        kill "$pid" 2>/dev/null || true
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
     done
     for pid in "${pids[@]}"; do
         wait "$pid" 2>/dev/null || true
@@ -159,6 +169,8 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 next=0
 failures=()
@@ -169,13 +181,16 @@ while ((next < ${#cases[@]} || ${#pids[@]})); do
         case_root="$suite/$label"
         mkdir -p "$case_root"
         echo "ts-parallel: start $label"
+        set -m
         (
             export HARNESS_RUNS="$case_root"
+            export LOCAL_SUPERVISED=1
             run_case "$label"
         ) >"$log" 2>&1 &
         pids+=("$!")
         labels+=("$label")
         logs+=("$log")
+        set +m
         next=$((next + 1))
     done
 
@@ -220,5 +235,9 @@ if ((${#failures[@]})); then
     echo "ts-parallel: logs retained in $suite" >&2
     exit 1
 fi
-rm -rf "$suite"
+if [[ "${HARNESS_KEEP:-0}" == 0 ]]; then
+    rm -rf "$suite"
+else
+    echo "ts-parallel: logs retained in $suite"
+fi
 echo "ts-parallel: all ${#cases[@]} cases passed"

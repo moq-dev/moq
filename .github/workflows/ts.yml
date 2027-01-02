@@ -7,12 +7,11 @@ name: TS
 on:
   workflow_dispatch:
   # Weekly, with no push trigger: TS and SRT sources land several times a day, and a
-  # run costs over an hour of runner time.
+  # run consumes a substantial amount of runner time.
   schedule:
     - cron: "0 8 * * 0"
 
-# A run takes most of an hour, so a manual one on main waits for the weekly one instead of
-# cancelling it.
+# A manual run on main waits for the weekly one instead of cancelling it.
 concurrency:
   group: ts-${{ github.ref }}
   cancel-in-progress: false
@@ -51,9 +50,10 @@ jobs:
         run: nix develop .#rs --command just test ts-parallel validation
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          TS_PARALLELISM: "8"
 
       - name: Upload failure artifacts
-        if: ${{ failure() }}
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ts-failure
@@ -61,7 +61,7 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # Beside the job above, which fills most of its hour: other codecs, real captures, the clock's
+  # Beside the validation job, this covers other codecs, real captures, the clock's
   # wrap, and real libsrt on both sides of moq-srt.
   coverage:
     name: TS codecs, captures and SRT
@@ -90,9 +90,10 @@ jobs:
         run: nix develop .#rs --command just test ts-parallel coverage
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          TS_PARALLELISM: "8"
 
       - name: Upload failure artifacts
-        if: ${{ failure() }}
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ts-coverage-failure
