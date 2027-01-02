@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check when sh/xtask reuses the binary it built, and when it asks Cargo again."""
 
+import json
 import os
 import re
 import shutil
@@ -152,6 +153,14 @@ class XtaskTest(unittest.TestCase):
         reads = subprocess.check_output(["bash", "sh/rs/reads.sh"], cwd=ROOT, text=True).splitlines()
         reads = [line.split()[1] for line in reads if line.startswith("rs/xtask ")]
         self.assertIn("rs/libmoq/header.rs", reads)
+        # Cargo resolves inherited, renamed and target-specific path dependencies.
+        metadata = json.loads(
+            subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT)
+        )
+        xtask = next(package for package in metadata["packages"] if package["name"] == "xtask")
+        for dep in xtask["dependencies"]:
+            if dep["kind"] != "dev" and dep.get("path"):
+                reads.append(Path(dep["path"]).relative_to(ROOT).as_posix())
         for read in reads:
             with self.subTest(read=read):
                 self.assertTrue(any(read == path or read.startswith(f"{path}/") for path in inputs))

@@ -971,9 +971,17 @@ class SelectTest(unittest.TestCase):
         script = (ROOT / "sh/rs/select.sh").read_text()
         registered = re.search(r"if wants '\(([^']+)\)'; then echo strict;", script).group(1)
         files = subprocess.check_output(
-            ["git", "grep", "--untracked", "-l", "CI_STRICT", "--", "rs/*.rs"], cwd=ROOT, text=True
+            ["git", "-c", "grep.threads=8", "grep", "--untracked", "-l", "CI_STRICT", "--", "rs/*.rs"],
+            cwd=ROOT,
+            text=True,
         )
-        self.assertEqual(set(registered.split("|")), {path.split("/")[1] for path in files.splitlines()})
+        owners = {Path(p["manifest_path"]).parent: p["name"] for p in json.loads(cargo_metadata())["packages"]}
+
+        def owner(path):
+            return next(owners[parent] for parent in (ROOT / path).parents if parent in owners)
+
+        self.assertEqual(owner("rs/kio/macros/src/lib.rs"), "kio-macros")
+        self.assertEqual(set(registered.split("|")), {owner(path) for path in files.splitlines()})
         # The lister still finds the read behind moq-dev/moq#8459.
         self.assertIn(("rs/moq-relay", "test/**/*.toml"), [(crate, glob) for crate, glob, _ in reads])
 
@@ -1567,7 +1575,7 @@ class RecipeTest(unittest.TestCase):
 
 
 class FeatureTest(unittest.TestCase):
-    def trace(self, owner, *args, direct_dependencies="", expected_returncode=0):
+    def trace(self, owner, *args, direct_dependencies="", expected_returncode=0, without_nix=None):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             calls = scratch / "calls"
@@ -1594,6 +1602,11 @@ class FeatureTest(unittest.TestCase):
                 FEATURE_DIRECT_DEPENDENCIES=direct_dependencies,
                 BASH_ENV=os.devnull,
             )
+            if without_nix:
+                (scratch / "nix").unlink()
+                for tool in ("bash", "dirname", "git", "grep", "mkdir", "readlink", "uname"):
+                    (scratch / tool).symlink_to(shutil.which(tool))
+                env.update(PATH=str(scratch), OSTYPE=without_nix)
             result = subprocess.run(
                 ["bash", f"sh/rs/{owner}.sh", *args], cwd=ROOT, env=env, capture_output=True, text=True
             )
@@ -1612,7 +1625,7 @@ class FeatureTest(unittest.TestCase):
         exhaustive = self.trace("media-features", "--all", direct_dependencies=mux)
         self.assertEqual(sum(call.startswith("check ") for call in boundary), 5)
         self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 11)
-        for features in ("", "capture-camera", "capture-screen", "capture"):
+        for features in ("", "capture-camera", "capture-screen", "capture", "render"):
             with self.subTest(features=features):
                 selection = f" --lib --package moq-video --no-default-features --features {features} -- -D warnings"
                 # macOS with Windows, then iOS.
@@ -1623,6 +1636,17 @@ class FeatureTest(unittest.TestCase):
             [call for call in boundary if not call.startswith("check ")],
             [call for call in exhaustive if not call.startswith("check ")],
         )
+
+    def test_media_without_nix(self):
+        for host in ("darwin", "msys", "linux-gnu"):
+            with self.subTest(host=host):
+                calls = self.trace(
+                    "media-features",
+                    direct_dependencies="moq-mux v1 [mp4]",
+                    without_nix=host,
+                    expected_returncode=int(host == "linux-gnu"),
+                )
+                self.assertTrue(any(call.startswith("clippy ") for call in calls))
 
     def test_media_requires_cmaf_in_the_players(self):
         self.trace("media-features", direct_dependencies="moq-mux v1 [flv,ts]", expected_returncode=1)

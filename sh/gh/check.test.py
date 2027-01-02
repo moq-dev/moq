@@ -64,9 +64,11 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(self.check("rust"), (0, "", {"b", "*"}))
 
     def test_an_unknown_group_fails(self):
-        status, errors, ran = self.check("always", "typo")
-        self.assertEqual((status, ran), (2, set()))
-        self.assertIn("'typo'", errors)
+        for group in ("typo", ".*", "a.ways", "#", "always rust", r"ru\163t"):
+            with self.subTest(group=group):
+                status, errors, ran = self.check("always", group)
+                self.assertEqual((status, ran), (2, set()))
+                self.assertIn(f"'{group}'", errors)
 
 
 if __name__ == "__main__":

@@ -111,7 +111,8 @@ if command -v nix >/dev/null 2>&1; then
     sysroot=$(readlink "$link" || true)
     if [[ ! -x "$link/bin/cargo-miri" || "$(cat "$link.stamp" 2>/dev/null)" != "$pin"$'\n'"$sysroot" ]]; then
         sysroot=$(nix build --out-link "$link" --print-out-paths .#rust-miri)
-        printf '%s\n' "$pin" "$sysroot" >"$link.stamp"
+        printf '%s\n' "$pin" "$sysroot" >"$link.stamp.$$"
+        mv -f "$link.stamp.$$" "$link.stamp"
     fi
     export PATH="$sysroot/bin:$PATH"
 else

@@ -677,6 +677,28 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(run("ci", fail=True, CI_STRICT="1", CHECK_RERUN="1"), rust_all)
         self.assertEqual(run(), rust_local - {"rs lint-targets-changed"})
 
+    def test_empty_snapshot_filters_and_grep_errors(self):
+        self.change("quest/only.md")
+        # Run the real snapshot against a filter that matches nothing, then only quests.
+        script = (self.repo / "sh/dispatch.sh").read_text()
+        snapshot = re.search(r"^snapshot_for\(\) \(.*?^\)$", script, re.M | re.S)[0]
+        command = f'set -eo pipefail\nlogs=$2\n{snapshot}\nsnapshot_for "$1"'
+        empty = self.git("hash-object", "-t", "tree", os.devnull)
+        for pattern in ("^absent/", "^quest/", "["):
+            with self.subTest(pattern=pattern):
+                result = subprocess.run(
+                    ["bash", "-c", command, "_", pattern, self.root],
+                    cwd=self.repo,
+                    env=self.env,
+                    capture_output=True,
+                    text=True,
+                )
+                if pattern == "[":
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), empty)
+
     def test_rust_memos_follow_their_own_inputs(self):
         self.env.pop("CI_STRICT")
         self.env["CHECK_MODULES"] = "rs rs_lint_targets rs_doc rs_cross rs_send_depth rs_snippets rs_minimal"
@@ -1280,6 +1302,7 @@ esac
             ("sh/jq.sh", "always workflows rust"),
             ("flake.nix", "always workflows rust"),
             ("bunfig.toml", "always workflows rust"),
+            ("bun.lock", "always workflows rust"),
             ("rs/moq-net/src/lib.rs", "always rust"),
             ("rs/added/Cargo.toml", "always rust"),
             ("Cargo.lock", "always rust"),
@@ -1355,6 +1378,23 @@ esac
                 self.assertEqual(any(c.startswith("bench ") for c in commands), "live_cases" in harnesses)
                 self.assertEqual(any("-p kixel-net -p moq-net" in c for c in commands), "parity" in harnesses)
 
+    def test_miri_replaces_the_stamp_atomically(self):
+        self.stub_ci()
+        for tool in ("readlink", "mktemp"):
+            if not (self.bin / tool).exists():
+                (self.bin / tool).symlink_to(real_tool(tool))
+        for path in ("flake.nix", "flake.lock"):
+            self.change(path)
+        (self.bin / "nix").write_text('#!/bin/sh\necho "$PWD/target/sysroot"\n')
+        stamp = self.repo / "target/nix-rust-miri.stamp"
+        stamp.parent.mkdir()
+        stamp.write_text("previous")
+        reader = self.root / "reader"
+        reader.hardlink_to(stamp)
+        subprocess.run(["bash", "sh/rattle-rust.sh", "miri"], cwd=self.repo, env=self.env, check=True)
+        self.assertIn("target/sysroot", stamp.read_text())
+        self.assertEqual(reader.read_text(), "previous")
+
     def test_rattle_runs_the_harnesses_a_diff_reaches(self):
         self.rattle_workspace()
         self.env["CHECK_MODULES"] = "rattle"
@@ -1418,6 +1458,9 @@ esac
             ("sh/rattle-rust.sh", "", everything),
             ("rattle/build.rs", "", everything),
             ("flake.nix", "", everything),
+            ("rs/moq-net/src/lib.rs", "", everything),
+            ("vectors/protocol/lite08.json", "", everything),
+            (".config/nextest.toml", "", everything),
         ):
             with self.subTest(path=path):
                 existed = (self.repo / path).exists()
@@ -1553,12 +1596,14 @@ esac
         path = "rs/kuic-sock/src/udp/cmsg/mod.rs"
         self.change(path)
         for guard, expected in (
-            ('all(kani, target_os = "linux")', {"kani_kuic_sock"}),
-            ('all(target_os = "linux", kani)', {"kani_kuic_sock"}),
-            ('all(target_os = "linux", test)', set()),
+            ('cfg(all(kani, target_os = "linux"))', {"kani_kuic_sock"}),
+            ('cfg(all(target_os = "linux", kani))', {"kani_kuic_sock"}),
+            ('cfg(all(target_os = "linux", test))', set()),
+            ("cfg_attr(kani, derive(Clone))", {"kani_kuic_sock"}),
+            ("cfg_attr(not_kani, derive(Clone))", set()),
         ):
             with self.subTest(guard=guard):
-                (self.repo / path).write_text(f"#[cfg({guard})]\nmod proof;\n")
+                (self.repo / path).write_text(f"#[{guard}]\nmod proof;\n")
                 ran, result = self.proofs()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(ran, expected)

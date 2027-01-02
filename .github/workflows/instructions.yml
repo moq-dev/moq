@@ -61,13 +61,16 @@ jobs:
         id: key
         run: |
           toolchain=$(nix develop .#rs --command just rs instructions toolchain)
-          echo "key=instructions-v1-$RUNNER_OS-$RUNNER_ARCH-$toolchain-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+          prefix="instructions-v1-$RUNNER_OS-$RUNNER_ARCH-$toolchain-"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=$prefix$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
       - name: Restore dependencies
         id: dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/instructions
           key: ${{ steps.key.outputs.key }}
+          restore-keys: ${{ steps.key.outputs.prefix }}
 
       - name: Count
         env:
