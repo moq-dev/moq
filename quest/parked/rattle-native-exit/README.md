@@ -8,7 +8,7 @@ Finish the full exit from Rust across `moq-dev/moq` once all `0.24` native Rattl
 - Every native SDK binding (`moq-ffi` across Python, C++, C, Go, Swift, Kotlin) and `moq-gst` (GStreamer plugin) builds via `snek ffi` / `mir2llvm` with pure-Rattle async event-loop drivers and zero Rust `tokio` `staticlib` or `gstreamer-rs`.
 - Every published `crates.io` crate builds via `snek`/`mir2rs` with cross-crate dependency linking (`kixel-ai/snek#960`) and pure-Rattle `snek release` publishing (`kixel-ai/snek#945`), retiring the Rust monorepo harness crates (`rs/xtask`, `rs/test-env`, `rs/moq-net-tests`, `rs/moq-interop`, `rs/moq-android-test`, `rs/moq-uring`, `rs/workspace-hack`, `rs/workspace-features`).
 
-Once all six child quests merge, audit the repository to confirm zero hand-written Rust protocol/application/binary code remains outside `kixel-ai/rind` and minimal optional `crates.io` adapters (such as `moq-tokio`), update `doc/setup/repository.md` and `VISION.md` (with maintainer agreement), and delete this epic `README.md`.
+Once all child quests merge, audit the repository to confirm zero hand-written Rust protocol/application/binary code remains outside `kixel-ai/rind` and minimal optional `crates.io` adapters (such as `moq-tokio`), update `doc/setup/repository.md` and `VISION.md` (with maintainer agreement), and delete this epic `README.md`.
 
 Non-goals: rewriting `kixel-ai/rind` out of Rust (explicitly exempted for Lean-verified crypto/TLS); dropping `crates.io` Rust package publishing (`snek`/`mir2rs` continues serving Rust consumers).
 
@@ -24,6 +24,8 @@ Parallel child quests (each independently unblocked as its specific upstream `ki
 4. [native-cli-bench-shaper-binaries.md](/quest/parked/rattle-native-exit/native-cli-bench-shaper-binaries.md) (`[M]`): compile `moq` (`moq-cli`), `moq-bench`, and `moq-shaper` as cross-platform native Rattle executables across Linux, macOS, and Windows.
 5. [ffi-pure-rattle-and-gst-plugin.md](/quest/parked/rattle-native-exit/ffi-pure-rattle-and-gst-plugin.md) (`[M]`): Stage 3 of `snek-ffi-v2.md` (retire Rust `tokio` `staticlib` drivers in `moq-ffi` + migrate `moq-android-test`) and rewrite `rs/moq-gst` as a direct `mir2llvm` C-ABI GStreamer plugin.
 6. [crates-io-linked-mir2rs-publish.md](/quest/parked/rattle-native-exit/crates-io-linked-mir2rs-publish.md) (`[S]`): adopt pure-Rattle `snek release` + cross-crate `mir2rs` linking for `crates.io` publishing and retire the Rust monorepo harness crates (`xtask`, `test-env`, `moq-net-tests`, `moq-interop`, `workspace-hack`, `workspace-features`).
+7. [downstream-rattle-client-runtime.md](/quest/parked/rattle-native-exit/downstream-rattle-client-runtime.md) (`[M]`): expose a curated native Rattle `[external]` MoQ client runtime facade (`rattle/moq_client`) shared by `moq` CLI and downstream zero-Rust Rattle binaries.
+8. [downstream-rattle-media-producers.md](/quest/parked/rattle-native-exit/downstream-rattle-media-producers.md) (`[M]`): expose curated native Rattle `[external]` media producer interfaces on `rattle/moq_video_{pipeline,io}` (Vulkan opaque-FD NVENC/RADV + encoder-agnostic software H.264) and `rattle/moq_audio_core` (Opus).
 
 Public API: breaking internal binary/workspace retirements only where noted per child quest; published `crates.io` Rust crates continue shipping via `snek`/`mir2rs`. Wire: none.
 
