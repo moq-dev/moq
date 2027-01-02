@@ -7,4 +7,5 @@ publish = false
 version = "0.0.0"
 
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# Match moq-net even in the IETF harness, which has no moq-net dependency.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }

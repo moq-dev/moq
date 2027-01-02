@@ -4,9 +4,7 @@
  * once per `--codecs` audio rendition with the player pinned to it, rendered playback, that each
  * audio channel the player outputs carries its `--tone`, and pause/resume.
  *
- * The publishers on the other side of the matrix are separate processes with no readiness signal,
- * so this driver tolerates a slow announcement with one reload. `media.ts` is the strict path: it
- * waits on an explicit publisher-ready state and never reloads.
+ * The runner observes this broadcast's announcement at the relay before starting subscribers.
  *
  *     bun driver.ts publish   --url http://127.0.0.1:4443 --broadcast b.hang --media tone.mov [--version V]
  *     bun driver.ts subscribe --url http://127.0.0.1:4443 --broadcast b.hang --timeout 20 --tone 440,660 \
@@ -26,35 +24,35 @@ import {
 	finishTraces,
 	launch,
 	open,
-	POLL_INTERVAL_MS,
 	pageUrl,
 	pause,
 	readPlayerState,
-	readResources,
 	SELECTORS,
 	serve,
-	sleep,
 	throwPageErrors,
+	waitForReport,
 	waitForState,
 	waitForWatch,
 } from "./harness";
-import { audioPlays, type Sample, TONE_CHECK } from "./src/contract";
+import { audioPlays, FINISH_EVENT, RESOURCES_EVENT, type Resources, type Sample, TONE_CHECK } from "./src/contract";
+import type { FinishState } from "./src/finish";
 import { ToneCheck } from "./tone";
 
 /** Remove the page's players, which closes their sessions, and wait until every transport has. */
 async function closeSessions(page: Page): Promise<void> {
-	await page
+	const removed = await page
 		.evaluate(() => {
-			for (const el of document.querySelectorAll("moq-watch, moq-publish")) el.remove();
+			const players = document.querySelectorAll("moq-watch, moq-publish");
+			for (const el of players) el.remove();
+			return players.length;
 		})
-		.catch(() => {});
-	const deadline = Date.now() + 5000;
-	while (Date.now() < deadline) {
-		const live = await readResources(page).catch(() => undefined);
-		if (!live || live.transports === 0) return;
-		await sleep(POLL_INTERVAL_MS);
-	}
-	console.error("a session was still open 5 s after its player was removed");
+		.catch(() => 0);
+	if (!removed) return;
+	await waitForReport<Resources>(page, undefined, RESOURCES_EVENT, {
+		deadline: Date.now() + 5000,
+		description: "session close after player removal",
+		predicate: (state) => state.transports === 0,
+	}).catch((err) => console.error(err));
 }
 
 const { positionals, values } = parseArgs({
@@ -102,20 +100,19 @@ const PAUSE_STABILITY_MS = 750;
 async function waitForStablePause(page: Page, errors: BrowserErrors, deadline: number): Promise<Sample> {
 	let previous = await readPlayerState(page);
 	let stableSince = Date.now();
-	while (Date.now() < deadline) {
-		throwPageErrors(errors);
-		await sleep(POLL_INTERVAL_MS);
-		const current = await readPlayerState(page);
-		const stable =
-			current.videoFrames === previous.videoFrames &&
-			current.videoTimestamp === previous.videoTimestamp &&
-			current.audioBytes === previous.audioBytes;
-		if (!stable) stableSince = Date.now();
-		if (stable && Date.now() - stableSince >= PAUSE_STABILITY_MS) return current;
-		previous = current;
-	}
-	throwPageErrors(errors);
-	throw new Error(`playback did not stop after pause: ${JSON.stringify(previous)}`);
+	return waitForState(page, errors, {
+		deadline,
+		description: "playback to stop after pause",
+		predicate: (current) => {
+			const stable =
+				current.videoFrames === previous.videoFrames &&
+				current.videoTimestamp === previous.videoTimestamp &&
+				current.audioBytes === previous.audioBytes;
+			if (!stable) stableSince = Date.now();
+			previous = current;
+			return stable && Date.now() - stableSince >= PAUSE_STABILITY_MS;
+		},
+	});
 }
 
 // The page fetches the publisher's file from here.
@@ -141,32 +138,14 @@ async function watch(codec: string): Promise<boolean> {
 		`subscribe ${codec}`,
 		true,
 	);
-	await waitForWatch(page);
-	const start = Date.now();
-	const startupDeadline = start + timeoutMs;
-	let reloaded = false;
-	let playing: Sample | undefined;
-	while (Date.now() < startupDeadline) {
-		throwPageErrors(errors);
-		const state = await readPlayerState(page);
-		if (state.videoTimestamp !== undefined && state.painted && state.controlLabel === "Pause") {
-			playing = state;
-			break;
-		}
-		// Retry once after the publisher has had time to announce. This preserves
-		// the existing startup tolerance while the interaction checks below stay strict.
-		if (!reloaded && Date.now() - start > timeoutMs / 2) {
-			reloaded = true;
-			await page.reload({ waitUntil: "load" });
-			await waitForWatch(page);
-		}
-		await sleep(POLL_INTERVAL_MS);
-	}
-	if (!playing) {
-		const state = await readPlayerState(page);
-		throw new Error(`timed out waiting for rendered video: ${JSON.stringify(state)}`);
-	}
+	await waitForWatch(page, errors);
+	await waitForState(page, errors, {
+		deadline: Date.now() + timeoutMs,
+		description: "rendered video",
+		predicate: (state) => state.videoTimestamp !== undefined && state.painted && state.controlLabel === "Pause",
+	});
 
+	let playing: Sample;
 	const interactionDeadline = Date.now() + timeoutMs;
 	const tone = new ToneCheck({ codec, channels: tones.length });
 	let failedAudio: Sample | undefined;
@@ -259,22 +238,15 @@ try {
 			role,
 			role === "subscribe",
 		);
-		const wait = async (field: "ready" | "ended" | "result") => {
-			const deadline = Date.now() + timeoutMs;
-			while (Date.now() < deadline) {
-				throwPageErrors(errors);
-				const state = await page.evaluate(() => {
-					const s = window.interopFinish;
-					return (
-						s && { ready: s.ready, ended: s.ended, result: s.result, error: s.error, lingerUs: s.lingerUs }
-					);
-				});
-				if (state?.error) throw new Error(state.error);
-				if (state?.[field]) return state;
-				await sleep(POLL_INTERVAL_MS);
-			}
-			throw new Error(`finish ${field} timed out`);
-		};
+		const wait = (field: "ready" | "ended" | "result") =>
+			waitForReport<FinishState>(page, errors, FINISH_EVENT, {
+				deadline: Date.now() + timeoutMs,
+				description: `finish ${field}`,
+				predicate: (state) => {
+					if (state.error) throw new Error(state.error);
+					return !!state[field];
+				},
+			});
 		const ready = await wait("ready");
 		if (role === "subscribe") {
 			console.error("finish reader ready");

@@ -34,9 +34,8 @@ The publisher advertises the `moq-test-00` prefix. The client subscribes to
 16-field namespaces below it. Mock-clock integration tests in
 [`ietf_conformance.rs`](../../rs/moq-net-tests/tests/integration/ietf_conformance.rs)
 prove this routing path on draft 18, through one relay and through two
-relays joined with native lite-07. The live harness waits for that prefix at the
-relay before starting
-cases and rejects upstream publisher reconnects, so a recovered session cannot
+relays joined with native lite-07. The live harness waits for a lite-07 announcement of that exact
+prefix at the subscriber relay before starting cases and rejects upstream publisher reconnects, so a recovered session cannot
 hide a failure.
 
 The nightly workflow runs this recipe. `HARNESS_KEEP=1` retains the upstream

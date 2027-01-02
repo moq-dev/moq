@@ -1,6 +1,6 @@
 // Role logic for the browser client: read ?role= and wire up a publisher, the real
 // <moq-watch-ui> player, or a refused session. The Playwright drivers (driver.ts for the interop
-// matrix, media.ts for the media-output and lifecycle checks, close.ts for the close code) poll the
+// matrix, media.ts for the media-output and lifecycle checks, close.ts for the close code) read the
 // state each role reports over the console or mirrors onto the DOM.
 import type * as Publish from "@moq/publish";
 import type MoqPublish from "@moq/publish/element";

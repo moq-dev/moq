@@ -705,7 +705,6 @@ build_cargo() {
         packages+=(moq-relay moq-cli)
         if [[ "$MEDIA" -eq 0 ]]; then
             clients=(interop-tail interop-catalog interop-audio interop-hls interop-control interop-goaway interop-goaway-client interop-finish interop-lite07)
-            packages+=(moq-interop)
         fi
         [[ -n "$RELAY" ]] || RELAY="$TARGET_BASE/$PROFILE/moq-relay"
         # The `moq-cli` crate ships its binary as `moq` (a `[[bin]]` override).
@@ -715,8 +714,12 @@ build_cargo() {
     # against override binaries.
     if [[ "$MEDIA" -eq 1 ]]; then
         clients=(interop-echo)
-        packages+=(moq-interop)
     fi
+    # Compatibility runs observe with the staged JS packages, including released-only controls.
+    if [[ -z "${INTEROP_COMPAT_CLIENT:-}" && "$MEDIA" -eq 0 && "$NEGATIVE" -eq 0 && "$TAIL_ONLY" -eq 0 && "$FINISH_ONLY" -eq 0 ]]; then
+        clients+=(interop-ready)
+    fi
+    if [[ ${#clients[@]} -gt 0 ]]; then packages+=(moq-interop); fi
     if needs c && have_c; then packages+=(libmoq); fi
     if needs gst && [[ -z "$(gst_missing)" ]]; then packages+=(moq-gst); fi
     if [[ ${#packages[@]} -gt 0 ]]; then
@@ -1677,6 +1680,14 @@ run_cell() {
     return "$status"
 }
 
+publisher_ready() {
+    if [[ -n "${INTEROP_COMPAT_CLIENT:-}" ]]; then
+        (cd "$INTEROP_COMPAT_CLIENT" && timeout -k 3 "$TIMEOUT" node client.ts ready "$1" "$2")
+    else
+        timeout -k 3 "$TIMEOUT" "$EXAMPLES/interop-ready" "$1" "$2" "$(cell_version rust)"
+    fi
+}
+
 # run_round <round> <broadcast> <pub_pid> <expect> <from>: every subscriber dials with a
 # token for <broadcast>'s prefix, and must see media with the tone its
 # publisher sends (expect=media), time out (nothing), or fail its audio check (wrong-tone).
@@ -1702,6 +1713,18 @@ run_round() {
     IFS=',' read -r -a renditions <<<"$codecs"
     sub_url=$(token_url --subscribe "$broadcast")
     sub_grant=$(grant_line "" "$broadcast")
+    # Observe the exact announcement through the same relay and version as the readers.
+    # Missing and withheld publishers must still exercise each subscriber's own failure.
+    if [[ "$expect" != nothing ]] && ! publisher_ready "$sub_url" "$broadcast"; then
+        echo "  FAIL  $pub did not announce $broadcast"
+        sed 's/^/        /' "$LOGS/pub-$pub.log" >&2
+        for sub in "${SUB_LIST[@]}"; do
+            record fail case="$case" publisher="$publisher" subscriber="$sub" detail="publisher announcement failed"
+        done
+        overall=1
+        stop_publisher "$pub_pid" "$publisher"
+        return
+    fi
     for sub in "${SUB_LIST[@]}"; do
         if is_broken "$sub"; then
             echo "  FAIL  $pub -> $sub (subscriber client unavailable)"
@@ -1886,15 +1909,28 @@ run_finish_gst() {
     echo "finish tail frames=10 end=n/a"
 }
 
+# Route each client's explicit readiness marker to its own barrier as it arrives.
+# Preserve the complete output for the final assertions, and wake the runner on early EOF.
+# shellcheck disable=SC2329  # invoked indirectly via harness_spawn
+finish_barrier() {
+    local fd="$1" marker="$2" line
+    shift 2
+    "$@" 2>&1 | {
+        while IFS= read -r line; do
+            printf '%s\n' "$line"
+            if [[ "$line" =~ $marker ]]; then
+                printf 'ready\n' >&"$fd"
+                cat
+                return
+            fi
+        done
+        printf 'ended\n' >&"$fd"
+    }
+}
+
 finish_ready() {
-    local pid="$1" log="$2" marker="$3" deadline
-    deadline=$(awk -v now="$SECONDS" -v t="$TIMEOUT" 'BEGIN { print int(now + t + 1) }')
-    while ((SECONDS < deadline)); do
-        grep -q "$marker" "$log" && return 0
-        harness_exited "$pid" && return 1
-        sleep 0.05
-    done
-    return 1
+    local status
+    read -r -t "$TIMEOUT" status <&"$1" && [[ "$status" == ready ]]
 }
 
 # shellcheck disable=SC2329  # invoked indirectly via harness_spawn
@@ -1940,7 +1976,7 @@ run_finishes() {
         ack="$LOGS/$name-ack"
         # causes[i] is reader i's own failure; row is what failed the whole row, which every
         # cell without a failure of its own reports, so a withheld acknowledgement names its cause.
-        local pids=() fds=() names=() causes=() failed=() row="" status
+        local pids=() fds=() barriers=() barrier names=() causes=() failed=() row="" status
         late=0
         started=$SECONDS
         echo "=== finished media: $pub ==="
@@ -1966,19 +2002,29 @@ run_finishes() {
             local fifo="$LOGS/$name-$sub-read"
             mkfifo "$fifo"
             exec {reader_fd}<>"$fifo"
-            harness_spawn "$name-$sub" "$LOGS/$name-$sub.log" run_finish_reader "$fifo" "$sub" subscribe "$broadcast" "$(token_url --subscribe "$grant")"
+            mkfifo "$fifo-ready"
+            exec {barrier}<>"$fifo-ready"
+            rm "$fifo-ready"
+            barriers+=("$barrier")
+            harness_spawn "$name-$sub" "$LOGS/$name-$sub.log" finish_barrier "$barrier" '^finish reader ready$' run_finish_reader "$fifo" "$sub" subscribe "$broadcast" "$(token_url --subscribe "$grant")"
             pids+=("$HARNESS_PID")
             fds+=("$reader_fd")
             names+=("$sub")
         done
         for i in "${!pids[@]}"; do
-            finish_ready "${pids[$i]}" "$LOGS/$name-${names[$i]}.log" '^finish reader ready$' || causes[i]="never ready"
+            barrier="${barriers[$i]}"
+            finish_ready "$barrier" || causes[i]="never ready"
+            exec {barrier}>&-
         done
         pid=""
         if [[ ${#causes[@]} -eq 0 ]]; then
-            harness_spawn "$name-pub" "$LOGS/$name-pub.log" run_finish_publisher "$pub" "$broadcast" "$(token_url --publish "$grant")" "$ack"
+            mkfifo "$ack-ready"
+            exec {barrier}<>"$ack-ready"
+            rm "$ack-ready"
+            harness_spawn "$name-pub" "$LOGS/$name-pub.log" finish_barrier "$barrier" '^finish ready linger_us=' run_finish_publisher "$pub" "$broadcast" "$(token_url --publish "$grant")" "$ack"
             pid="$HARNESS_PID"
-            finish_ready "$pid" "$LOGS/$name-pub.log" '^finish ready linger_us=' || row="publisher never ready"
+            finish_ready "$barrier" || row="publisher never ready"
+            exec {barrier}>&-
         fi
         if [[ -z "$row" && ${#causes[@]} -eq 0 ]]; then
             for reader_fd in "${fds[@]}"; do printf 'read\n' >&"$reader_fd"; done

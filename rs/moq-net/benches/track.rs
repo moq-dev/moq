@@ -1485,17 +1485,17 @@ impl std::task::Wake for Woken {
 /// group streams, re-polling whatever it wakes. Swept over the backlog so a per-append
 /// cost that grows with the parked reads shows up as a slope.
 /// It times itself because its budget must cover every measured append, sized by the iterations.
-#[bench(args = [8, 64, 512], items = |_| 1)]
+#[bench(self_timed, args = [8, 64, 512], items = |_| 1)]
 fn track_parked_read(parked: usize, iterations: Iterations) -> Duration {
 	const MICROS_PER_GROUP: u64 = 2500;
 	// A group's start on the millisecond track, from its first frame's microseconds.
 	let millis = |micros: u64| micros / 1000;
-	let iterations = iterations.get();
+	let count = iterations.remaining();
 	let broadcast = broadcast::Info::default().produce();
 	let track = broadcast.create_track("bench", timed()).unwrap();
 	// Cover setup and every measured append so the same backlog stays parked.
 	let max_delay = Duration::from_micros(
-		iterations
+		count
 			.checked_add(parked as u64)
 			.unwrap()
 			.checked_mul(MICROS_PER_GROUP)
@@ -1548,7 +1548,7 @@ fn track_parked_read(parked: usize, iterations: Iterations) -> Duration {
 	repoll(&mut reads);
 
 	let start = WallInstant::now();
-	for _ in 0..iterations {
+	for _ in iterations {
 		let next = track
 			.append_group(Frame::new(
 				Timestamp::from_millis(millis(micros)).unwrap(),

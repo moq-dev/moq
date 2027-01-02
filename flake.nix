@@ -41,13 +41,9 @@
     # swole, which counts each bench's instructions under SwoleSim, its own simulator
     # (`just rs instructions`). A bump that moves SwoleSim's version, its guest CPU, or
     # its cycle model starts new Kixel Quest series, since each can count differently.
-    # Bump it with the `swole` rev in Cargo.toml, to the same commit.
-    swole = {
-      url = "github:kixel-ai/swole";
-      # No `quest` follows: swole's nixpkgs follows its quest, so swole builds from the
-      # inputs its own CI tested.
-      inputs.flake-utils.follows = "flake-utils";
-    };
+    # Bump it with the `swole` rev in Cargo.toml and rattle/live_cases/Cargo.toml, to the
+    # same commit. No `quest` follows: swole builds from the inputs its own CI tested.
+    swole.url = "github:kixel-ai/swole/cargo-swole-v0.6.1";
     # `snek`, which fetches, proves, and translates the Rattle crates under rattle/. No
     # follows: like swole, it builds from the inputs its own CI tested. Bump it with
     # snek.toml, which names the same release (sh/rattle.sh).

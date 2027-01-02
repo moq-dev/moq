@@ -147,14 +147,17 @@ fn tiny(case: Case) -> (Case, broadcast::Producer, Run) {
 	finished(16 * 1024, case)
 }
 
+/// Defers dropping the serving future to the harness outside measurement.
+struct Held(#[expect(dead_code, reason = "dropped outside measurement")] Run);
+
 #[bench(args = cases(&[1, 8, 32]), setup = vod, items = |c: Case| c.objects * c.width)]
-fn drain(vod: (Case, broadcast::Producer, Run)) -> Run {
-	replay(vod)
+fn drain(vod: (Case, broadcast::Producer, Run)) -> Held {
+	Held(replay(vod))
 }
 
 #[bench(args = cases(&[1, 8]), setup = tiny, items = |c: Case| c.objects * c.width)]
-fn evict(vod: (Case, broadcast::Producer, Run)) -> Run {
-	replay(vod)
+fn evict(vod: (Case, broadcast::Producer, Run)) -> Held {
+	Held(replay(vod))
 }
 
 // Readers advance in lockstep and share each group's fill, so each object is fetched and cached once.
@@ -211,7 +214,7 @@ fn span_vod(span: Span) -> (Span, broadcast::Producer, Run) {
 // A time range from inside the first group, open or ending inside the second-to-last with a
 // stored group past it, so the time end's cost shows as the bounded read's against the open one.
 #[bench(args = spans(), setup = span_vod, items = |s: Span| s.groups())]
-fn span((span, source, mut run): (Span, broadcast::Producer, Run)) -> Run {
+fn span((span, source, mut run): (Span, broadcast::Producer, Run)) -> Held {
 	RUNTIME.block_on(serve(&mut run, async {
 		let end = span.bounded.then(|| (span.objects - 2) * 10 + 3);
 		let mut reader = subscribe_range(&source, 0, 7, end).await;
@@ -220,7 +223,7 @@ fn span((span, source, mut run): (Span, broadcast::Producer, Run)) -> Run {
 		}
 		assert!(reader.next_group().await.unwrap().is_none());
 	}));
-	run
+	Held(run)
 }
 
 fn cold(case: Case) -> (Case, InMemory) {

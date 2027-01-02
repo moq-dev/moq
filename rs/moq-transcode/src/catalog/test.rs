@@ -1059,3 +1059,12 @@ fn a_cap_short_groups_rule_out_leaves_the_rung_out() {
 
 #[path = "cap_test.rs"]
 mod cap;
+
+#[test]
+fn a_same_size_bitrate_tie_retires_the_rung() {
+	let ladder = ladder([rung(240, 300_000)]);
+	let serving = resolve(&ladder, &source(320, 240, Some(300_001))).pop().unwrap();
+	let tied = source(320, 240, Some(300_000));
+	assert!(resolve(&ladder, &tied).is_empty());
+	assert!(!holds(&ladder, Deinterlace::Auto, &serving, &tied, &Context::default()));
+}

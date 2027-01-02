@@ -255,10 +255,9 @@ async fn await_timed(
 			Ok(Some(next)) => next,
 			end => {
 				// The output can disappear before the task publishes its result.
-				let outcome = kio::clock::timeout(WAIT, task)
-					.await
-					.expect("the transcoder kept running after the catalog ended")
-					.unwrap();
+				// A paused runtime can advance through any deadline while a native
+				// codec thread is shutting down. Join to report the actual result.
+				let outcome = task.await.unwrap();
 				panic!("Transcoder::run returned {outcome:?} before the requested catalog (read {end:?})");
 			}
 		};
@@ -1206,4 +1205,44 @@ async fn a_rung_finishes_only_with_its_source() {
 		};
 		assert_eq!(ended.is_ok(), finish, "{:?}", ended.err());
 	}
+}
+
+// These tests run on a current-thread runtime. Capture the tasks that drive
+// both sides of the codec boundary without changing another test's filter.
+fn hardware_logs() -> tracing::subscriber::DefaultGuard {
+	let subscriber = tracing_subscriber::fmt()
+		.with_test_writer()
+		.with_env_filter("moq_video=trace,moq_transcode=trace")
+		.finish();
+	tracing::subscriber::set_default(subscriber)
+}
+
+#[test]
+fn hardware_logs_include_both_codec_and_transcoder() {
+	let _logs = hardware_logs();
+	assert!(tracing::enabled!(target: "moq_transcode::rung", tracing::Level::WARN));
+	assert!(tracing::enabled!(target: "moq_video::decode", tracing::Level::WARN));
+}
+
+/// The catalog can close while a codec thread still owns the task's final result.
+/// Simulated time passing in between must not replace that result with a timeout.
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "Transcoder::run returned Ok(NoSource)")]
+async fn catalog_end_reports_the_task_even_after_the_clock_advances() {
+	let source = moq_net::broadcast::Info::default().produce();
+	let output = moq_net::broadcast::Info::default().produce();
+	let transcoder = Transcoder::new(source.consume(), output.clone(), Default::default()).unwrap();
+	let mut catalogs = moq_mux::catalog::Consumer::hang(output.consume().track(hang::Catalog::DEFAULT_NAME).unwrap());
+	drop(transcoder);
+	let (release, wait) = tokio::sync::oneshot::channel();
+	let mut task = tokio::spawn(async move {
+		wait.await.unwrap();
+		Ok(RunOutcome::NoSource)
+	});
+	let mut reading = std::pin::pin!(await_timed(&mut catalogs, &mut task, |_| false));
+	assert!(futures_util::poll!(&mut reading).is_pending());
+	tokio::time::advance(WAIT).await;
+	assert!(futures_util::poll!(&mut reading).is_pending());
+	release.send(()).unwrap();
+	reading.await;
 }

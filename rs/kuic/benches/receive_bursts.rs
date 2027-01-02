@@ -190,7 +190,7 @@ fn burst_once(case: Case) -> (Case, Pair) {
 }
 
 /// The server's side of a burst on one connection that freed the previous burst's streams.
-#[bench(args = cases(), setup = burst_once, bytes = |case: Case| case.streams * case.packets * PACKET)]
+#[bench(self_timed, args = cases(), setup = burst_once, bytes = |case: Case| case.streams * case.packets * PACKET)]
 fn receive_bursts((case, pair): &mut (Case, Pair), iterations: Iterations) -> Duration {
 	let mut busy = Duration::ZERO;
 	for _ in iterations {

@@ -595,8 +595,9 @@ impl Media for Target {
 	async fn fetch(
 		rung: &Rung<Self>,
 		fill: &moq_net::track::FillGroups,
-		mut source: moq_net::group::Consumer,
+		source: &mut moq_net::group::Consumer,
 		sequence: u64,
+		output: &mut Writing,
 	) -> Result<(), Error> {
 		let target = &rung.media;
 		if !fill.is_wanted(sequence) {
@@ -605,7 +606,7 @@ impl Media for Target {
 		let container = target.input.config.wire()?;
 		let mut decoder = Decoder::new(&target.input.config)?;
 		let mut stream = Stream::default();
-		let mut group = {
+		output.0 = {
 			// A time start may resolve below the requested key. Also recheck
 			// after lookup in case live won the key while we were waiting.
 			let mut history = target.history.lock().unwrap();
@@ -620,21 +621,21 @@ impl Media for Target {
 				return Ok(());
 			};
 			history.last_fill = history.last_fill.max(Some(source.start));
-			Writing(Some(group), source.start)
+			Some(group)
 		};
-		let demand = group.demand();
+		let demand = output.demand();
 		let mut out = Output {
-			group: &mut group,
+			group: output,
 			claims: None,
 			scale: rung.scale,
 		};
 		let mut emit = |frame| stream.push(target, frame, &mut out);
 		loop {
-			let wire = match fetch_frame(&mut source, &demand).await? {
+			let wire = match fetch_frame(source, &demand).await? {
 				Fetched::Frame(wire) => wire,
 				Fetched::End => break,
 				Fetched::Stalled => {
-					group.abort();
+					output.0 = None;
 					return Ok(());
 				}
 			};
@@ -649,7 +650,7 @@ impl Media for Target {
 		decoder.end = stop;
 		decoder.finish(&mut emit)?;
 		stream.finish(&mut out, stop)?;
-		Ok(group.close(source.end())?)
+		Ok(())
 	}
 }
 

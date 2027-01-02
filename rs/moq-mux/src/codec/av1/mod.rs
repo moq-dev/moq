@@ -78,7 +78,7 @@ pub(crate) fn config_from_av1c(av1c: &[u8]) -> Result<hang::catalog::VideoConfig
 	let high_bitdepth = ((av1c[2] >> 6) & 0x01) == 1;
 	let twelve_bit = ((av1c[2] >> 5) & 0x01) == 1;
 
-	let mut config = hang::catalog::VideoConfig::new(AV1 {
+	let codec = AV1 {
 		profile: (av1c[1] >> 5) & 0x07,
 		level: av1c[1] & 0x1f,
 		tier: if ((av1c[2] >> 7) & 0x01) == 1 {
@@ -92,11 +92,21 @@ pub(crate) fn config_from_av1c(av1c: &[u8]) -> Result<hang::catalog::VideoConfig
 		chroma_subsampling_y: ((av1c[2] >> 2) & 0x01) == 1,
 		chroma_sample_position: av1c[2] & 0x03,
 		..Default::default()
-	});
+	};
+	Ok(config_with_obus(codec, &av1c[4..], bytes::Bytes::copy_from_slice(av1c)))
+}
+
+/// Matroska already decoded and validated the record. Reuse both its fields and its bytes.
+#[cfg(feature = "mkv")]
+pub(crate) fn config_from_record(record: &mp4_atom::Av1c, description: bytes::Bytes) -> hang::catalog::VideoConfig {
+	config_with_obus(av1_from_av1c(record), &record.config_obus, description)
+}
+
+fn config_with_obus(codec: AV1, config_obus: &[u8], description: bytes::Bytes) -> hang::catalog::VideoConfig {
+	let mut config = hang::catalog::VideoConfig::new(codec);
 	// configOBUs follow the four header bytes, usually with the sequence header. The fixed av1C
 	// fields above remain authoritative for codec identity. A sequence header only contributes its
 	// coded dimensions here, and malformed or absent configOBUs leave them unspecified.
-	let config_obus = &av1c[4..];
 	if let Some(sequence) = import::find_sequence_header(config_obus)
 		&& let Ok(Some(sequence)) = import::parse_sequence_header(&sequence)
 	{
@@ -104,8 +114,8 @@ pub(crate) fn config_from_av1c(av1c: &[u8]) -> Result<hang::catalog::VideoConfig
 		config.coded_height = Some(sequence.max_frame_height as u32);
 	}
 	config.color = color(config_obus);
-	config.description = Some(bytes::Bytes::copy_from_slice(av1c));
-	Ok(config)
+	config.description = Some(description);
+	config
 }
 
 /// Map a parsed `mp4_atom::Av1c` (AV1CodecConfigurationRecord) to the

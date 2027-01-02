@@ -99,10 +99,13 @@ fn only_a_skipped_middle_entry_goes_unnoticed() {
 	};
 	let refused = |bytes: &Bytes| {
 		let size = bytes.len() as u64;
+		crate::fuzz::summary(bytes, false);
 		let table = Table::decode(bytes, size, false).is_err();
 		(table, read(stream::iter([bytes.clone()]), size, false).is_err())
 	};
 	assert_eq!(refused(&object(0, 6, 2)), (false, false), "6..9 is between entries");
+	assert_eq!(refused(&object(0, 1, 1)), (true, true), "1..3 crosses the first entry");
+	assert_eq!(refused(&object(0, 2, 0)), (true, true), "2..3 skips the first entry");
 	assert_eq!(refused(&object(0, 4, 2)), (true, false), "4..7 covers the middle one");
 	assert_eq!(refused(&object(0, 6, 3)), (true, true), "6..10 covers the last one");
 	assert_eq!(refused(&object(1, 1, 0)), (true, true), "1..2 is before a continuation");

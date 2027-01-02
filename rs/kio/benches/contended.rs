@@ -33,7 +33,7 @@ use std::{
 	fmt,
 	hint::black_box,
 	sync::{
-		Arc,
+		Arc, Mutex,
 		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 	},
 	task::{Poll, Waker},
@@ -68,6 +68,8 @@ struct Control {
 	round: AtomicU64,
 	/// Passes each worker runs in the current round.
 	passes: AtomicU64,
+	/// Optional self-timed iterator consumed by worker 0 during the round.
+	iterations: Mutex<Option<Iterations>>,
 	/// Workers done with the current round.
 	done: AtomicUsize,
 	/// Whether idle workers park instead of spinning, as between calls.
@@ -86,7 +88,8 @@ impl Crew {
 		});
 		let threads = work
 			.into_iter()
-			.map(|mut work| {
+			.enumerate()
+			.map(|(index, mut work)| {
 				let control = control.clone();
 				thread::spawn(move || {
 					let mut seen = 0;
@@ -95,8 +98,19 @@ impl Crew {
 						if seen == STOP {
 							return;
 						}
-						for _ in 0..control.passes.load(Ordering::Relaxed) {
-							work();
+						let owned = if index == 0 {
+							control.iterations.lock().unwrap().take()
+						} else {
+							None
+						};
+						if let Some(iterations) = owned {
+							for _ in iterations {
+								work();
+							}
+						} else {
+							for _ in 0..control.passes.load(Ordering::Relaxed) {
+								work();
+							}
 						}
 						control.done.fetch_add(1, Ordering::AcqRel);
 					}
@@ -124,6 +138,18 @@ impl Crew {
 			assert!(!self.threads.iter().any(|t| t.is_finished()), "worker panicked");
 			(self.control.done.load(Ordering::Acquire) == threads).then_some(())
 		});
+	}
+
+	/// Run `iterations` passes on every worker, consuming `iterations` on worker 0 and timing only the round.
+	fn time_iterations(&self, iterations: Iterations) -> Duration {
+		self.wake();
+		let passes = iterations.remaining();
+		*self.control.iterations.lock().unwrap() = Some(iterations);
+		let start = Instant::now();
+		self.run(passes);
+		let elapsed = start.elapsed();
+		self.rest();
+		elapsed
 	}
 }
 
@@ -343,14 +369,9 @@ fn repoll(case: Case) -> Contended<u64> {
 	})
 }
 
-#[bench(args = cases(), setup = repoll, items = |case: Case| case.consumers)]
+#[bench(self_timed, args = cases(), setup = repoll, items = |case: Case| case.consumers)]
 fn contended_repoll(contended: &Contended<u64>, iterations: Iterations) -> Duration {
-	contended.crew.wake();
-	let start = Instant::now();
-	contended.crew.run(iterations.get());
-	let elapsed = start.elapsed();
-	contended.crew.rest();
-	elapsed
+	contended.crew.time_iterations(iterations)
 }
 
 fn repoll_watch(case: Case) -> Contended<u64> {
@@ -375,14 +396,9 @@ fn repoll_watch(case: Case) -> Contended<u64> {
 	})
 }
 
-#[bench(args = cases(), setup = repoll_watch, items = |case: Case| case.consumers)]
+#[bench(self_timed, args = cases(), setup = repoll_watch, items = |case: Case| case.consumers)]
 fn contended_repoll_watch(contended: &Contended<u64>, iterations: Iterations) -> Duration {
-	contended.crew.wake();
-	let start = Instant::now();
-	contended.crew.run(iterations.get());
-	let elapsed = start.elapsed();
-	contended.crew.rest();
-	elapsed
+	contended.crew.time_iterations(iterations)
 }
 
 /// A frame payload. Like `Bytes`, cloning it bumps a refcount shared by every reader.

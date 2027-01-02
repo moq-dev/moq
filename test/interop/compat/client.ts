@@ -262,8 +262,9 @@ async function audio(
 	);
 }
 
-/** What a subscriber reads: a video frame and decoded audio, or the group live demand fills on a track. */
-type Read = { kind: "media"; out: string; ms: number } | { kind: "group"; file: string; track?: string };
+/** What a subscriber reads: the announcement alone, decoded media, or a live group. */
+type Read =
+	{ kind: "ready" } | { kind: "media"; out: string; ms: number } | { kind: "group"; file: string; track?: string };
 
 /** The released origin, which follows a path through `request`. */
 type Released = { request(path: Moq.Path.Valid, options: { announced: true }): Moq.Origin.Requesting };
@@ -287,6 +288,7 @@ async function subscribe(url: URL, broadcast: string, read: Read) {
 			bc = requested.active.peek();
 		}
 
+		if (read.kind === "ready") return;
 		if (read.kind === "group") {
 			// Name a group that live demand is filling, so a FETCH of it never races eviction.
 			const name = read.track ?? (await catalog(bc, (root) => first(root.video)?.[0]));
@@ -440,6 +442,11 @@ if (command === "sign") {
 	if (released) group.writeFrame(frame);
 	finishGroup.call(group);
 	await connection.closed;
+} else if (command === "ready") {
+	const [url, broadcast] = args;
+	if (!url || !broadcast) throw new Error("usage: ready URL BROADCAST");
+	await subscribe(new URL(url), broadcast, { kind: "ready" });
+	process.exit(0);
 } else if (command === "subscribe") {
 	// The flags of the interop subscriber this stands in for.
 	const { values } = parseArgs({

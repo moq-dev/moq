@@ -21,7 +21,7 @@ fn poisoned<T>() -> MaybeUninit<T> {
 ///
 /// # Safety
 /// `call` must initialize the whole value whenever it returns `expected`.
-unsafe fn filled<T>(expected: i32, call: impl FnOnce(*mut T) -> i32) -> T {
+pub(super) unsafe fn filled<T>(expected: i32, call: impl FnOnce(*mut T) -> i32) -> T {
 	let mut storage = poisoned::<T>();
 	assert_eq!(call(storage.as_mut_ptr()), expected);
 	// SAFETY: guaranteed by the caller.
@@ -29,7 +29,7 @@ unsafe fn filled<T>(expected: i32, call: impl FnOnce(*mut T) -> i32) -> T {
 }
 
 /// The text a filled [moq_string] borrows.
-fn text(value: moq_string) -> String {
+pub(super) fn text(value: moq_string) -> String {
 	borrowed_string(value.data, value.len).unwrap()
 }
 
@@ -270,15 +270,7 @@ fn identity_and_encoder_fill_poisoned_storage() {
 	assert_eq!(text(unsafe { filled(0, |dst| moq_identity_text(identity, dst)) }), name);
 	assert_eq!(moq_identity_free(identity), 0);
 
-	let output = moq_audio_encoder_output {
-		codec: moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32,
-		sample_rate: 0,
-		channels: 1,
-		bitrate: 0,
-		frame_duration_us: 20_000,
-	};
-	// SAFETY: `output` outlives the call.
-	let encoder = id(unsafe { moq_audio_encoder_create(&output) });
+	let encoder = opus_encoder();
 	// A refused destination leaves the encoder open.
 	assert_eq!(
 		// SAFETY: a null destination is refused.
@@ -326,4 +318,70 @@ fn session_requests_fill_poisoned_storage() {
 	assert_eq!(moq_session_request_free(request), 0);
 	assert_eq!(moq_server_close(server), 0);
 	assert_eq!(server_cb.recv_terminal(), 0);
+}
+
+fn opus_encoder() -> u32 {
+	let output = moq_audio_encoder_output {
+		codec: moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32,
+		sample_rate: 0,
+		channels: 1,
+		bitrate: 0,
+		frame_duration_us: 20_000,
+	};
+	// SAFETY: `output` outlives the call.
+	id(unsafe { moq_audio_encoder_create(&output) })
+}
+
+#[test]
+fn failed_finish_leaves_padding_untouched() {
+	let encoder = opus_encoder();
+	crate::encoder::overflow_finish_count(encoder);
+	let mut padding = u64::MAX;
+	// SAFETY: no input samples, and padding is writable.
+	let status = unsafe { moq_audio_encoder_finish(encoder, std::ptr::null(), 0, &mut padding) };
+	assert_eq!(moq_audio_encoder_free(encoder), 0);
+	assert_eq!(status, Error::OutOfRange("too many packets".into()).code());
+	assert_eq!(padding, u64::MAX);
+}
+
+#[test]
+fn broadcast_request_fills_poisoned_storage() {
+	let origin = id(moq_origin_create());
+	let requests = Callback::new();
+	let consumer = Callback::new();
+	let path = "poisoned/broadcast";
+	// SAFETY: the strings are static and both callbacks live through their terminal calls.
+	let claim = id(unsafe {
+		moq_origin_claim(
+			origin,
+			path.as_ptr().cast(),
+			path.len(),
+			std::ptr::null(),
+			Some(channel_callback),
+			requests.ptr,
+		)
+	});
+	let _task = id(unsafe {
+		moq_origin_request(
+			origin,
+			path.as_ptr().cast(),
+			path.len(),
+			0,
+			Some(channel_callback),
+			consumer.ptr,
+		)
+	});
+	let request = id(requests.recv());
+	// SAFETY: a successful call fills the destination, which borrows the live request.
+	assert_eq!(
+		text(unsafe { filled(0, |dst| moq_broadcast_request_path(request, dst)) }),
+		path
+	);
+	let route = id(unsafe { moq_broadcast_request_route(request, std::ptr::null()) });
+	assert_eq!(moq_consume_close(id(consumer.recv())), 0);
+	assert_eq!(consumer.recv_terminal(), 0);
+	assert_eq!(moq_publish_close(id(moq_route_broadcast(route))), 0);
+	assert_eq!(moq_claim_free(claim), 0);
+	assert_eq!(requests.recv_terminal(), 0);
+	assert_eq!(moq_origin_close(origin), 0);
 }

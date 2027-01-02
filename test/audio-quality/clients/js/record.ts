@@ -14,7 +14,7 @@
  */
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import type { Page } from "playwright";
+import { Duration, timeout } from "@moq/clock";
 import { launch, sleep } from "../../../interop/clients/js/harness.ts";
 import type { Arrival, Trace } from "./src/schema.ts";
 
@@ -52,6 +52,14 @@ if (
 /** How long the session and the first arrival get before the recording is abandoned. */
 const STARTUP_MS = 30_000;
 
+async function startup<T>(step: string, operation: Promise<T>): Promise<T> {
+	try {
+		return await timeout(Duration.millis(STARTUP_MS), operation);
+	} catch (cause) {
+		throw new Error(`waiting for ${step}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+	}
+}
+
 // Cross-origin isolated, for the 5 us `performance.now()` a non-isolated page coarsens to 100 us.
 const root = resolve(pageDir);
 const server = Bun.serve({
@@ -67,19 +75,6 @@ const server = Bun.serve({
 });
 const pageUrl = (file: string) => `http://127.0.0.1:${server.port}/${file}?${new URLSearchParams({ url, broadcast })}`;
 
-/** Poll the page until `ready` returns a value, or throw naming what never happened. */
-async function waitFor<T>(page: Page, what: string, ready: () => T | undefined): Promise<T> {
-	const deadline = Date.now() + STARTUP_MS;
-	while (Date.now() < deadline) {
-		const error = await page.evaluate(() => globalThis.recorder?.error());
-		if (error) throw new Error(`recorder: ${error}`);
-		const value = await page.evaluate(ready);
-		if (value !== undefined && value !== null) return value;
-		await sleep(200);
-	}
-	throw new Error(`${what} not within ${STARTUP_MS / 1000}s`);
-}
-
 const browser = await launch(["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]);
 let failed = false;
 try {
@@ -88,13 +83,21 @@ try {
 		const publisher = await context.newPage();
 		publisher.on("pageerror", (error) => console.error(`[mic error] ${error.message}`));
 		await publisher.goto(pageUrl("mic.html"), { waitUntil: "load" });
-		// Subscribing before the element has an audio rendition finds no catalog to read.
-		const deadline = Date.now() + STARTUP_MS;
-		while (!(await publisher.evaluate(() => document.querySelector("moq-publish")?.audio.out.catalog.peek()))) {
-			if (Date.now() > deadline) throw new Error(`the microphone never published within ${STARTUP_MS / 1000}s`);
-			await sleep(200);
-		}
-		await sleep(2000);
+		await startup(
+			"microphone catalog",
+			publisher.evaluate(
+				() =>
+					new Promise<void>((resolve) => {
+						const mic = document.querySelector("moq-publish");
+						if (!mic) throw new Error("missing microphone publisher");
+						const stop = mic.audio.out.catalog.watch((catalog) => {
+							if (!catalog) return;
+							stop();
+							resolve();
+						});
+					}),
+			),
+		);
 	}
 
 	const page = await context.newPage();
@@ -104,12 +107,24 @@ try {
 	});
 	await page.goto(pageUrl("recorder.html"), { waitUntil: "load" });
 
-	const info = await waitFor(page, "an audio subscription", () => globalThis.recorder.info());
-	const arrivals: Arrival[] = [];
-	await waitFor(page, "a first arrival", () => {
-		const drained = globalThis.recorder.drain();
-		return drained.length > 0 ? drained : undefined;
-	}).then((first) => arrivals.push(...first));
+	const info = await startup(
+		"audio subscription",
+		page.evaluate(async () => {
+			await globalThis.recorder.subscribed;
+			const info = globalThis.recorder.info();
+			if (!info) throw new Error(globalThis.recorder.error() ?? "no audio subscription");
+			return info;
+		}),
+	);
+	const arrivals: Arrival[] = await startup(
+		"first audio arrival",
+		page.evaluate(async () => {
+			await globalThis.recorder.firstArrival;
+			const error = globalThis.recorder.error();
+			if (error) throw new Error(error);
+			return globalThis.recorder.drain();
+		}),
+	);
 
 	// Ends on the page's clock, not on the next arrival, so a publisher that goes quiet is recorded
 	// as the silence it is instead of holding the recording open.

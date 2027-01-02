@@ -19,9 +19,9 @@ dependencies = [
 
 [[package]]
 name = "klaw"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df65f3de13a13b90fd07a8e999071b65a1ad247412b54d05b9c06bec9d41a460"
+checksum = "b9146007611527ed370dc6240802550d460e25c578a1429c486668aba5eec57f"
 dependencies = [
  "hashbrown",
 ]
@@ -60,8 +60,8 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "swole"
-version = "0.2.0"
-source = "git+https://github.com/kixel-ai/swole?rev=0cc50d407c662049f350a50a5abe9fd65b2dbdea#0cc50d407c662049f350a50a5abe9fd65b2dbdea"
+version = "0.6.1"
+source = "git+https://github.com/kixel-ai/swole?rev=a13da59cec92e62838ba4a423fc450dacda48017#a13da59cec92e62838ba4a423fc450dacda48017"
 dependencies = [
  "inventory",
  "swole-macros",
@@ -69,8 +69,8 @@ dependencies = [
 
 [[package]]
 name = "swole-macros"
-version = "0.2.0"
-source = "git+https://github.com/kixel-ai/swole?rev=0cc50d407c662049f350a50a5abe9fd65b2dbdea#0cc50d407c662049f350a50a5abe9fd65b2dbdea"
+version = "0.6.1"
+source = "git+https://github.com/kixel-ai/swole?rev=a13da59cec92e62838ba4a423fc450dacda48017#a13da59cec92e62838ba4a423fc450dacda48017"
 dependencies = [
  "proc-macro2",
  "quote",

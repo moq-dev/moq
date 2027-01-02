@@ -2924,9 +2924,6 @@ mod tests {
 		kio::clock::host_time();
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-		trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
-		impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {}
-
 		let dir = TempDir::new().unwrap();
 		let (ca, cert, key) = make_certs(&dir);
 		let mut config = Config::default();
@@ -2986,7 +2983,7 @@ mod tests {
 				.write_all(b"GET /room HTTP/1.1\r\nHost: Tenant.Example:8443\r\n")
 				.await
 				.unwrap();
-			let client = tokio::spawn(crate::task::boxed(drain::upgrade_while_draining(stream, true)));
+			let client = tokio::spawn(crate::task::boxed(drain::upgrade_while_draining(stream)));
 			let admission = admissions.next().await.expect("a WebSocket admission");
 			assert_eq!(admission.request.transport, moq_auth::Transport::WebSocket);
 			assert_eq!(
@@ -3662,6 +3659,9 @@ mod tests {
 		);
 	}
 
+	trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+	impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {}
+
 	#[cfg(any(unix, windows))]
 	mod drain {
 		use super::*;
@@ -3768,14 +3768,11 @@ mod tests {
 			}
 		}
 
-		pub(super) async fn upgrade_while_draining<I>(mut stream: I, head_sent: bool) -> moq_net::Session
+		pub(super) async fn upgrade_while_draining<I>(mut stream: I) -> moq_net::Session
 		where
 			I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 		{
 			use tokio::io::{AsyncReadExt, AsyncWriteExt};
-			if !head_sent {
-				stream.write_all(UPGRADE_HEAD).await.unwrap();
-			}
 			stream.write_all(UPGRADE_TAIL).await.unwrap();
 			// Read only the HTTP headers: QMux may start writing immediately after
 			// the upgrade, and those bytes belong to the WebSocket decoder.
@@ -3809,21 +3806,22 @@ mod tests {
 			use tokio::io::AsyncWriteExt;
 			for tls in [false, true] {
 				for embedded in [false, true] {
-					let mut web = DrainingWeb::new(tls, embedded).await;
-					if !tls {
-						socket_step(web.stream.write_all(UPGRADE_HEAD)).await.unwrap();
-					}
+					let web = DrainingWeb::new(tls, embedded).await;
 					web.holds_drain();
-					web.trigger.start();
-					let session = match web.tls {
-						Some(connector) => {
-							let stream = socket_step(connector.connect("localhost".try_into().unwrap(), web.stream))
+					// Both transports must have an HTTP request in progress at shutdown.
+					web.stream.set_nodelay(true).unwrap();
+					let mut stream: Box<dyn Stream> = match web.tls {
+						Some(connector) => Box::new(
+							socket_step(connector.connect("localhost".try_into().unwrap(), web.stream))
 								.await
-								.unwrap();
-							socket_step(upgrade_while_draining(stream, false)).await
-						}
-						None => socket_step(upgrade_while_draining(web.stream, true)).await,
+								.unwrap(),
+						),
+						None => Box::new(web.stream),
 					};
+					socket_step(stream.write_all(UPGRADE_HEAD)).await.unwrap();
+					socket_step(stream.flush()).await.unwrap();
+					web.trigger.start();
+					let session = socket_step(upgrade_while_draining(stream)).await;
 					let draining = session.draining();
 					let goaway = socket_step(kio::wait(|waiter| draining.poll(waiter))).await.unwrap();
 					assert_eq!(goaway.uri(), "");
@@ -3831,6 +3829,20 @@ mod tests {
 					socket_step(web.running).await.unwrap().unwrap();
 				}
 			}
+		}
+
+		#[tokio::test(start_paused = true)]
+		async fn tls_finishing_during_shutdown_without_http_does_not_hold_drain() {
+			let web = DrainingWeb::new(true, false).await;
+			web.holds_drain();
+			web.trigger.start();
+			let start = kio::clock::Instant::now();
+			let connector = web.tls.unwrap();
+			let _stream = socket_step(connector.connect("localhost".try_into().unwrap(), web.stream))
+				.await
+				.unwrap();
+			web.running.await.unwrap().unwrap();
+			assert!(start.elapsed().is_zero());
 		}
 
 		#[tokio::test(start_paused = true)]
