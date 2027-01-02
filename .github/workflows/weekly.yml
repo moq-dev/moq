@@ -11,7 +11,7 @@ on:
         type: string
         default: ""
   schedule:
-    - cron: "0 12 * * 0"
+    - cron: "0 12 * * 5"
 
 concurrency:
   # Keep manual dispatches from cancelling a scheduled fan-out while still

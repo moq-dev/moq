@@ -66,9 +66,13 @@ done
 for feature in capture-camera capture-screen; do
     run cargo clippy --locked -p moq-video --lib --tests --no-default-features --features "$feature" -- -D warnings
 done
-for features in "" capture-camera capture-screen capture; do
-    run sh/rs/cross-lint.sh --lib-only --package moq-video --no-default-features --features "$features"
-done
+if [[ "$OSTYPE" == darwin* || "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]] && ! command -v nix >/dev/null; then
+    echo "media features: skipping cross-lint without Nix on $OSTYPE"
+else
+    for features in "" capture-camera capture-screen capture render; do
+        run sh/rs/cross-lint.sh --lib-only --package moq-video --no-default-features --features "$features"
+    done
+fi
 camera=$(tree -p moq-video --no-default-features --features capture-camera)
 screen=$(tree -p moq-video --no-default-features --features capture-screen)
 both=$(tree -p moq-video --no-default-features --features capture)

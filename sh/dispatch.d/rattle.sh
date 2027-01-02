@@ -28,12 +28,15 @@ rattle_crates() {
     fi
 }
 
+# Rust dependencies, fixtures and toolchain inputs outside the Snek graph.
+rattle_inputs='^(rs/|vectors/|\.cargo/|\.config/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|flake\.(nix|lock)$)'
+
 check_rattle() {
     local crates=()
     # A mixed diff can change path dependencies or fixtures outside the Snek graph.
     # Widen an already selected run, without selecting Rattle for every Rust edit.
     if ! whole rattle && ! reads_moved_input rattle &&
-        ! grep -qE '^(rs/|vectors/|\.cargo/|\.config/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|flake\.(nix|lock)$)' "$selecting"; then
+        ! grep -qE "$rattle_inputs" "$selecting"; then
         rattle_crates
         if ((${#crates[@]} == 0)); then
             run bash sh/local.sh just rattle
@@ -51,7 +54,9 @@ check_rattle() {
 
 # Linux only. Locally each harness is a task of quest.toml's, since a cached pass must not cover one that did not run,
 # and `memo` holds while quest caches no Cargo task here (it refuses .cargo/config.toml's `include`).
-module rattle_miri '^(snek\.toml$|rattle/|sh/rattle-rust\.sh$|flake\.(nix|lock)$)' \
+# Keep this out of full=, which would run one aggregate task instead of the per-harness tasks.
+rattle_miri_full="$rattle_inputs"'|^(snek\.toml|rattle/build\.rs|sh/rattle-rust\.sh)$'
+module rattle_miri "^rattle/|$rattle_miri_full" \
     tools='snek cargo nix python3' flake=rattle2 compiles=check strict pr=false memo
 
 check_rattle_miri() {
@@ -60,8 +65,8 @@ check_rattle_miri() {
         return
     fi
     local crates=() crate harnesses only=()
-    if [[ -z "$all" ]] && ! reads_moved_input rattle_miri &&
-        ! grep -qE '^(snek\.toml|rattle/build\.rs|sh/rattle-rust\.sh|flake\.(nix|lock))$' "$selecting"; then
+    if [[ -z "$all" ]] && ! reads_moved_input rattle_miri && ! edited rattle_miri &&
+        ! grep -qE "$rattle_miri_full" "$selecting"; then
         rattle_crates
         if ((${#crates[@]} == 0)); then
             say "rattle_miri: no crate changed; skipping"

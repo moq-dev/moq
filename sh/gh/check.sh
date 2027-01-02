@@ -12,7 +12,7 @@ source sh/workers.sh
 
 list=sh/gh/check.txt
 for group; do
-    grep -qE "^$group " "$list" || {
+    GROUP="$group" awk 'NF > 1 && $1 !~ /^#/ && $1 == ENVIRON["GROUP"] { found=1 } END { exit !found }' "$list" || {
         echo "error: no check in $list is in group '$group'" >&2
         exit 2
     }

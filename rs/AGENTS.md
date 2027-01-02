@@ -8,7 +8,7 @@ Generic Rust rules live in `quest context rust`.
 - `moq-tokio` and `moq-uring` hold runtime plumbing only (dialing, reconnect loops); shared logic belongs in `moq-net`.
 - `kio` is published on its own and used outside moq: keep it free of MoQ names, epochs, and protocol rules.
 - Every pure-Rust `unsafe` block (including `kio`) has tests (under Miri where applicable) exercising the aliasing, ordering, or lifetime invariant it relies on; platform/hardware FFI `unsafe` blocks carry an accurate `// SAFETY:` comment.
-- Any file with `verus_spec`, `verus!`, `proof!`, `#[kani::proof]`, or Agda route-algebra coverage carries a formal proof: read its `verify*/README.md` when present, update the proof in the same PR, and verify it locally on Linux (`just ci` runs diff-scoped proofs).
+- Any file with `verus_spec`, `verus!`, `proof!`, `#[kani::proof]`, or Agda route-algebra coverage carries a formal proof: read its `verify*/README.md` when present, update the proof in the same PR, and verify it locally on Linux (`just ci` runs Kani on proof or setup edits, with all Kani suites weekly and on `release`).
 
 # Producer / Consumer & Async (`kio`)
 

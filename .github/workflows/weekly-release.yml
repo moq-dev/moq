@@ -10,7 +10,7 @@ permissions:
 on:
   workflow_dispatch:
   schedule:
-    # Saturday, clear of Sunday's Weekly.
+    # Saturday, a day after Friday's Weekly.
     - cron: "0 12 * * 6"
 
 concurrency:
