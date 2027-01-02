@@ -259,8 +259,7 @@ pub extern "C" fn moq_session_grants_cancel(watcher: u32) -> i32 {
 pub unsafe extern "C" fn moq_grant_info(grant: u32, dst: *mut moq_grant) -> i32 {
 	ffi::enter(move || {
 		let grant = ffi::parse_id(grant)?;
-		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
-		let dst = unsafe { ffi::out_ptr(dst)? };
+		let dst = ffi::out_ptr(dst)?;
 		let info = State::lock().auth.grant_info(grant)?;
 		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
 		unsafe { dst.write(info) };

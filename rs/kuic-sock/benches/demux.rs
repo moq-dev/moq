@@ -68,19 +68,31 @@ fn table(case: Case) -> Table {
 }
 
 /// Times itself so each shard's thread starts once per sample and routes a batch per iteration.
-#[bench(args = cases(), setup = table, items = |case: Case| BATCH * case.shards)]
+#[bench(self_timed, args = cases(), setup = table, items = |case: Case| BATCH * case.shards)]
 fn demux_route(table: &Table, iterations: Iterations) -> Duration {
+	let count = iterations.remaining();
+	let mut iterations = Some(iterations);
 	let quic = [0x40u8; 1200];
 	let start = Instant::now();
 	std::thread::scope(|scope| {
 		for shard in 0..table.shards {
 			let flows = &table.flows;
 			let quic = &quic;
+			let owned = iterations.take();
 			scope.spawn(move || {
-				for _ in iterations {
+				let route_batch = || {
 					for i in 0..BATCH {
 						let route = flows.route(remote(shard * BATCH + i), quic);
 						assert_eq!(black_box(route), Route::Quic);
+					}
+				};
+				if let Some(iterations) = owned {
+					for _ in iterations {
+						route_batch();
+					}
+				} else {
+					for _ in 0..count {
+						route_batch();
 					}
 				}
 			});
@@ -99,7 +111,7 @@ fn holding(pins: usize) -> usize {
 }
 
 /// Times retiring an SRT owner holding `pins` pins, which republishes the table once.
-#[bench(args = sessions(), setup = holding, items = |pins: usize| pins)]
+#[bench(self_timed, args = sessions(), setup = holding, items = |pins: usize| pins)]
 fn demux_retire(pins: &usize, iterations: Iterations) -> Duration {
 	let flows = Flows::default();
 	let mut elapsed = Duration::ZERO;

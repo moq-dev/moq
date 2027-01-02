@@ -80,7 +80,7 @@ fn header(window: &mut Window) {
 
 /// A push needs its group positioned by the header first, and the group borrows its decoder, so
 /// no step outside the call can leave one ready: this times the pushes alone.
-#[bench(args = RECORDS, setup = window, items = |records| records)]
+#[bench(self_timed, args = RECORDS, setup = window, items = |records| records)]
 fn push(window: &Window, iterations: Iterations) -> Duration {
 	let mut elapsed = Duration::ZERO;
 	for _ in iterations {

@@ -164,14 +164,18 @@ mod demand {
 		}
 	}
 
+	/// Defers dropping the returned subscription handle to the harness outside measurement.
+	/// `kio::Pending` implements `Future`, which `#[bench]` rejects to guard against unpolled async fns.
+	struct Held(#[expect(dead_code, reason = "dropped outside measurement")] kio::Pending<track::Subscribing>);
+
 	#[bench(args = shapes([(1, 1), (100, 1), (10_000, 1), (1, 100), (100, 100)]), setup = excluded_setup)]
-	fn excluded(input: &mut Excluded) -> kio::Pending<track::Subscribing> {
+	fn excluded(input: &mut Excluded) -> Held {
 		let waiter = kio::Waiter::noop();
 		let reader = input.consumer.track(".status").unwrap().subscribe(None);
 		for demand in &mut input.demands {
 			assert_eq!(changed(demand, &waiter), None);
 		}
-		reader
+		Held(reader)
 	}
 
 	struct Churn {
@@ -245,11 +249,11 @@ mod demand {
 	}
 
 	#[bench(args = LOOKUPS.map(|(tracks, readers)| Lookup { tracks, readers }), setup = lookup_setup, after = unwoken)]
-	fn lookup(input: &mut Looking) -> kio::Pending<track::Subscribing> {
+	fn lookup(input: &mut Looking) -> Held {
 		let subscriber = input.consumer.track("t0").unwrap().subscribe(None);
 		// Re-arm like a driver would, so every wake a lookup causes counts.
 		assert_eq!(changed(&mut input.demand, &input.waiter), None);
-		subscriber
+		Held(subscriber)
 	}
 }
 

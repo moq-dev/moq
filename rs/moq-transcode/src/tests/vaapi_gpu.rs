@@ -28,6 +28,7 @@ fn config() -> Config {
 #[ignore = "requires VA-API H.265 encode and decode; run just rs gpu"]
 #[tokio::test]
 async fn an_hevc_source_feeds_h264_fallback_rungs() {
+	let _logs = hardware_logs();
 	use moq_video::encode::Codec::{Av1, H264, H265};
 	kio::clock::host_time(); // Real hardware codecs, timed on the host clock.
 	const FPS: u64 = 60;
@@ -167,6 +168,7 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 #[ignore = "requires VA-API H.264 decode; run just rs gpu"]
 #[tokio::test(start_paused = true)]
 async fn vaapi_fetch_keeps_the_buffered_tail() {
+	let _logs = hardware_logs();
 	let source = source_broadcast(1, 5);
 	let output = moq_net::broadcast::Info::default().produce();
 	let consumer = output.consume();
@@ -188,6 +190,7 @@ async fn vaapi_fetch_keeps_the_buffered_tail() {
 #[ignore = "requires VA-API H.264 decode; run just rs gpu"]
 #[tokio::test(start_paused = true)]
 async fn vaapi_live_keeps_the_buffered_tail_in_its_group() {
+	let _logs = hardware_logs();
 	live_groups(config(), &["video/120p"]).await;
 }
 
@@ -197,6 +200,7 @@ async fn vaapi_live_keeps_the_buffered_tail_in_its_group() {
 #[ignore = "requires VA-API H.264 decode; run just rs gpu"]
 #[tokio::test(start_paused = true)]
 async fn vaapi_pull_holds_no_more_than_the_newest_surface() {
+	let _logs = hardware_logs();
 	let source = source_catalog(320, 240);
 	let wanted = source._track.demand();
 	let output = moq_net::broadcast::Info::default().produce();

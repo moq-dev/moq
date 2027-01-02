@@ -155,7 +155,8 @@ fn progressive(deinterlace: Deinterlace, source: &VideoConfig) -> bool {
 
 /// Whether a serving `rung` still encodes what it advertises from `source`, the rendition it
 /// decodes, under `context`: it is no larger than the source's known size, so it never upscales,
-/// a smaller one still undercuts the source's known bitrate, the source's groups still span a
+/// it undercuts the source's known bitrate unless it is a fallback or deinterlaces at the same
+/// size, the source's groups still span a
 /// capped rung's divisor, and its cadence is still the one the source's current rate gives. Checked on every snapshot before any resolve, which a failed probe
 /// can abandon, so a rung never outlives the snapshot that broke it.
 pub(crate) fn holds(
@@ -172,7 +173,7 @@ pub(crate) fn holds(
 			.zip(source.bitrate)
 			.is_some_and(|((width, height), rate)| {
 				if u64::from(rung.short_side) == width.min(height) {
-					!progressive(deinterlace, source) && rung.bitrate.as_bps() > rate
+					!progressive(deinterlace, source) && rung.bitrate.as_bps() >= rate
 				} else {
 					rung.bitrate.as_bps() >= rate
 				}
@@ -646,16 +647,20 @@ pub(crate) fn resolve_configured<'a>(
 		}
 	}
 
+	let caps: HashMap<_, _> = tops
+		.into_iter()
+		.filter_map(|(codec, top)| {
+			let cap = Cap::new(source.bitrate?, top, held.get(&codec).copied())?;
+			Some((codec, cap))
+		})
+		.collect();
+
 	let mut resolved: Vec<(u64, Configured<'a>)> = Vec::new();
 	// The cheapest bitrate the next rung may take, per codec.
 	let mut floors = HashMap::new();
 	for (rung, size, fallback, capped) in fits {
 		let codec = rung.output_codec();
-		let cap = source
-			.bitrate
-			.zip(tops.get(&codec).copied())
-			.and_then(|(source, top)| Cap::new(source, top, held.get(&codec).copied()))
-			.filter(|_| capped);
+		let cap = if capped { caps.get(&codec).copied() } else { None };
 		let bitrate = cap.map_or(rung.bitrate.as_bps(), |cap| cap.apply(rung.bitrate.as_bps()));
 		if let Some(cap) = cap {
 			// Too little to encode, or rounded onto the rung below.

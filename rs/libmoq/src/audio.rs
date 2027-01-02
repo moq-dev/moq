@@ -810,7 +810,7 @@ pub extern "C" fn moq_decode_audio_cancel(consumer: u32) -> i32 {
 pub unsafe extern "C" fn moq_decode_audio_read(id: u32, dst: *mut moq_audio_read) -> i32 {
 	ffi::enter(move || {
 		let id = ffi::parse_id(id)?;
-		let dst = unsafe { ffi::out_ptr(dst)? };
+		let dst = ffi::out_ptr(dst)?;
 		let read = State::lock().audio.read_info(id)?;
 		unsafe { dst.write(read) };
 		Ok(())

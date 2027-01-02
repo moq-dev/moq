@@ -131,9 +131,14 @@ impl<R: Send + 'static, I: Send + 'static> Worker<R, I> {
 		let (req_tx, req_rx) = mpsc::unbounded_channel::<R>();
 		let (ready_tx, ready_rx) = oneshot::channel::<Result<I, Error>>();
 
+		// The executor's scoped subscriber does not follow a codec onto its OS thread.
+		let dispatcher = tracing::dispatcher::get_default(Clone::clone);
 		let handle = std::thread::Builder::new()
 			.name(thread_name.into())
-			.spawn(move || run(Ready(ready_tx), req_rx))
+			.spawn(move || {
+				let _guard = tracing::dispatcher::set_default(&dispatcher);
+				run(Ready(ready_tx), req_rx)
+			})
 			.map_err(|err| Error::CodecGone(format!("failed to spawn the {thread_name} thread: {err}")))?;
 
 		// Built before the await, so a cancelled open tears the thread down too.

@@ -12,6 +12,11 @@ distribution-mechanism matrix.
 
 It stands up a `moq-relay`, then for each publisher language publishes an H.264
 broadcast and confirms every subscriber sees data flowing before the timeout.
+Before a media or swapped-tone round, `interop-ready` waits for the exact
+broadcast announcement at the subscriber relay, then closes without pulling
+tracks. Subscribers get one attempt. The missing and denied publisher controls
+start subscribers directly so they still test the absence of media.
+
 Most subscribers check for a non-empty video frame. The browser additionally verifies
 WebCodecs output painted to a canvas and drives the player's pause/resume controls.
 
@@ -422,7 +427,9 @@ decodes audio through the libav fallback: the released `@moq/hang/util`'s up to 
 decoder's own layout, since the released fallback garbles every channel past
 the first when converting to planar. The FETCH lanes keep a video-only publisher.
 Before cross-version sessions, current and released media controls each run
-with their own relay, publisher, and Rust/JS readers on moq-lite-06. These
+with their own relay, publisher, and Rust/JS readers on moq-lite-06. The staged
+compat client observes the announcement with that control's own packages, so
+the released control is independent of the checkout's discovery code. These
 controls always run, including when a planned break skips cross-version lanes,
 so a broken reader cannot make compatibility failures ambiguous.
 
@@ -518,8 +525,7 @@ Each run covers, against a real local relay:
 - **capabilities** - probes native APIs separately for the publisher and player, and fails
   naming what is missing rather than skipping a case.
 - **cold start** - the publisher reports when it is announced and encoding, then
-  a fresh page joins. No reload, unlike the matrix driver: a subscriber that
-  needs a second page load is an initialization bug, not a race.
+  a fresh page joins. As in the matrix, playback must start on the first page load.
 - **user gesture** - Chromium is launched with
   `--autoplay-policy=document-user-activation-required`, which applies to
   top-level Web Audio contexts. The fixture and player graphs must be suspended
@@ -613,7 +619,8 @@ identities. Both publishers use lite-07. Each switch must present within a bound
 derived from its parts, counted from B's readiness (connected, with catalogs) or
 B's withdrawal: the relay's 300 ms announcement hold, five loopback round trips
 at QUIC's 1 ms timer granularity, the 500 ms GOP, one frame to decode, the 50 ms
-playback delay, and one page sample plus one driver poll. Publisher preparation
+playback delay, and the original observation allowance of one page sample plus
+100 ms for the driver. Publisher preparation
 is not part of it.
 
 The fallback rejoins an incumbent that encodes its audio on demand, so it replays the
@@ -664,6 +671,7 @@ tone.py                 judges a subscriber's decoded audio against its publishe
 bare-fin.ts             the JS side of `just test bare-fin`, driven by moq-net's tests
 varint.ts               the JS side of the varint check, driven by moq-net's tests
 clients/
+  rust/ready.rs           exact broadcast announcement observer (`interop-ready`)
   rust/audio.rs           the Rust subscriber's audio decode via rs/moq-audio (`interop-audio`)
   rust/tail.rs            the finite raw-track client (`interop-tail`)
   rust/catalog.rs         the compressed-catalog publisher (`interop-catalog`)

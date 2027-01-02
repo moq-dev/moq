@@ -591,5 +591,5 @@ fn seal(finished: bool, end: Option<End>) -> Seal {
 }
 
 fn source(err: moq_net::Error) -> Error {
-	Error::Source(err.to_string())
+	Error::Source(format!("source: {err}"))
 }

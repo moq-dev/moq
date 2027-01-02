@@ -854,6 +854,9 @@ fn headless_workers_and_cluster_dials() {
 		&format!("{disabled}{cluster}{peers}connect.bind = '127.0.0.1:0'"),
 		"connect.bind does not apply",
 	);
+	resolve(&format!(
+		"{disabled}{cluster}listen.version = ['moq-lite-07']\nlisten.timeout = '1s'"
+	));
 	// Neither type of peer config implicitly disables the default public port.
 	for setting in [cluster, peers] {
 		assert!(resolve(setting).listen.config.serves_quic());
@@ -1114,4 +1117,36 @@ fn a_custom_controller_in_the_config_refuses_a_file() {
 	let env = usage_rs::config::EnvLayer::from_process();
 	let err = config.merge_into(&cli, &env, Some(file)).unwrap_err().to_string();
 	assert!(err.contains("Builder::with_congestion_control"), "{err}");
+}
+
+#[test]
+fn headless_version_requires_a_session_listener() {
+	refuse(
+		"listen.enabled = false\nlisten.version = ['moq-lite-07']",
+		"listen.version",
+	);
+}
+
+#[test]
+fn headless_timeout_requires_a_listener() {
+	refuse("listen.enabled = false\nlisten.timeout = '1s'", "listen.timeout");
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn headless_http_listeners_use_shared_settings() {
+	let web = "listen.enabled = false\nweb.http.listen = '127.0.0.1:0'";
+	resolve(&format!(
+		"{web}\nlisten.version = ['moq-lite-07']\nlisten.timeout = '1s'"
+	));
+	resolve(&format!("{web}\nweb.ws = false\nlisten.timeout = '1s'"));
+	resolve("listen.enabled = false\ninternal.listen = '127.0.0.1:0'\nlisten.timeout = '1s'");
+	refuse(
+		&format!("{web}\nweb.ws = false\nlisten.version = ['moq-lite-07']"),
+		"listen.version",
+	);
+	refuse(
+		"listen.enabled = false\ninternal.listen = '127.0.0.1:0'\nlisten.version = ['moq-lite-07']",
+		"listen.version",
+	);
 }

@@ -4,7 +4,7 @@
 
 Migrate `moq-relay` benchmark and test startup harnesses (`bench/relay.sh`, `test/lib/harness.sh`'s `harness_ready`, and `rs/xtask/src/harness.rs` where it waits on local `moq-relay` startup) onto `moq-relay`'s `--ready-file` JSON contract from [relay-listener-and-peer-telemetry.md](/quest/0.23.x/relay-listener-and-peer-telemetry.md) with `:0` ephemeral listener binds, deleting `bench/relay.sh`'s `RANDOM` port collision retries and `lsof` / `/dev/tcp` `sleep 0.1` polling loops.
 
-Non-goals: adding a second readiness CLI flag or schema to `moq-relay` (`--ready-file` / `MOQ_READY_FILE` is already settled and owned by [relay-listener-and-peer-telemetry.md](/quest/0.23.x/relay-listener-and-peer-telemetry.md), alongside existing `sd_notify::NotifyState::Ready` and `Ready` watch channel at `rs/moq-relay/src/relay.rs:932-936`); changing non-relay HTTP waits (such as `test/transcode/run.sh:79` HLS playlist readiness, `test/whip-whep.sh:36` WebRTC signaling readiness, or `test/smoke/cloudflare.sh` external relay waits); modifying JS interop driver retries (split into parallel [harness-remove-js-throttle-and-test-retries.md](/quest/0.22.0/harness-remove-js-throttle-and-test-retries.md)).
+Non-goals: adding a second readiness CLI flag or schema to `moq-relay` (`--ready-file` / `MOQ_READY_FILE` is already settled and owned by [relay-listener-and-peer-telemetry.md](/quest/0.23.x/relay-listener-and-peer-telemetry.md), alongside existing `sd_notify::NotifyState::Ready` and `Ready` watch channel at `rs/moq-relay/src/relay.rs:932-936`); changing non-relay HTTP waits (such as `test/transcode/run.sh:79` HLS playlist readiness, `test/whip-whep.sh:36` WebRTC signaling readiness, or `test/smoke/cloudflare.sh` external relay waits); changing publisher readiness (covered by [#15295](https://github.com/moq-dev/moq/pull/15295)).
 
 ## Plan
 
@@ -33,4 +33,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Remove interop reload retries, test sleep polls, and JS load-average throttling](/quest/0.22.0/harness-remove-js-throttle-and-test-retries.md) - sibling JS/interop harness cleanup quest
+- [Remove load-average throttling from JS test scheduling](/quest/0.22.0/harness-remove-js-throttle-and-test-retries.md) - sibling JS scheduling quest

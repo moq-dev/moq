@@ -81,8 +81,8 @@ pub enum Error {
 	#[error("frame timing does not match the track")]
 	Timing,
 
-	/// The source broadcast or one of its tracks failed.
-	#[error("source: {0}")]
+	/// Reading the recording input failed, or a local finish interrupted its resume.
+	#[error("{0}")]
 	Source(String),
 
 	/// [`producer::Config::info_refresh`](crate::producer::Config::info_refresh) is zero, which

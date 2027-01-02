@@ -15,8 +15,8 @@ doctest = false
 
 [dev-dependencies]
 klaw = "0.7.0"
-# The same revision as the root's.
-swole = { git = "https://github.com/kixel-ai/swole", rev = "0cc50d407c662049f350a50a5abe9fd65b2dbdea" }
+# The same revision as the root's (cargo-swole-v0.6.1).
+swole = { git = "https://github.com/kixel-ai/swole", rev = "a13da59cec92e62838ba4a423fc450dacda48017" }
 
 [[bench]]
 name = "fanout"

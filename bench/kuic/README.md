@@ -72,8 +72,13 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    `ic_cache_fill_sys`) per instruction, with branch misses,
    `stalled-cycles-frontend`, and `iTLB-load-misses` reported but not judged.
    Then `swole bench` times each of those rows and `connection_blocked`
-   paired, the counted base against the head, and a row misses when swole's
-   verdict, which flags a change whose interval lies past 2%, is `slower`. Last, `bench/run.sh <base>` over QUIC runs
+   paired, the counted base against the head, and a row misses only when swole's
+   verdict, which flags a change whose 95% interval lies past 2%, is `slower`
+   (`faster` and `slower` indicate direction; intervals wholly inside ±2% are
+   `unchanged`, intervals crossing ±2% are `inconclusive`, and `unresolved` rows
+   with reasons `mixed_window`, `short_per_call_window`, `timer_changed`, or
+   `throughput_changed` are reported without failing, rendering `-` for the
+   ratio and 95% interval when `timer_changed` omits them). Last, `bench/run.sh <base>` over QUIC runs
    the paired relay rounds, then `bench/run.sh <head>` runs them again
    with the head's commit on both sides as their A/A. A figure's A/A is the
    wider spread between the copies of one side; the head's median over its

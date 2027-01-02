@@ -193,7 +193,56 @@ rm -rf "$TARGET_BASE"
 "$RELAY"
 "$MOQ"
 "$INTEROP_SUB_MOQ"
+"$EXAMPLES/interop-ready"
 """
+        )
+
+    def test_compat_control_needs_no_checkout_build(self):
+        source, _, _ = self.interop()
+        self.env.update(
+            RELAY_BIN=str(self.profile / "moq-relay"),
+            CLI_BIN=str(self.profile / "moq"),
+            INTEROP_COMPAT_CLIENT=str(self.root / "released"),
+        )
+        self.run_script(
+            source
+            + """
+require_tools
+build_cargo
+[[ -z "$CARGO_JSON" && ! -e "$EXAMPLES/interop-ready" ]]
+"""
+        )
+
+    def test_compat_reader_isolation(self):
+        # A planned break in the opposite JS reader must leave the Rust reader runnable.
+        source = (ROOT / "test/interop/compat.sh").read_text()
+        matrix = source[source.index("while read -r version <&3; do") : source.index('echo "session cells:')]
+        result = self.run_script(
+            """
+DIR=current HARNESS_RUN=released
+CURRENT=moq RELEASED=old current_relay=relay released_relay=old-relay skipped=0
+live_publisher() { echo 0; }
+cell() {
+    local lane="$1" publisher="$4" arg
+    [[ "$lane" == media-* ]] || return 0
+    for arg in "$@"; do
+        if [[ "$arg" == INTEROP_COMPAT_CLIENT=* ]]; then
+            echo "$publisher $lane ${arg#*=}"
+        fi
+    done
+}
+"""
+            + matrix.replace('3<"$HARNESS_RUN/shared"', '3<<<"moq-lite-06"')
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [
+                "current media-rust current/compat",
+                "current media-js-native-node released/js",
+                "released media-rust released/js",
+                "released media-js-native-node current/compat",
+            ]
+            * 2,
         )
 
     def test_diff_scope_and_shared_preflight(self):
@@ -250,9 +299,15 @@ rm -rf "$TARGET_BASE"
         for tool in ("gst-launch-1.0", "gst-inspect-1.0"):
             executable(self.tools / tool, "exit 0\n")
         executable(self.tools / "pkg-config", "exit 1\n")
-        # moq-gst must stay out of the shared build, which would abort the whole run.
+        # With both binaries overridden, the observer must be the only package built.
+        # Pulling in moq-gst here would abort the whole run.
         stub = self.tools / "cargo"
-        stub.write_text(stub.read_text().replace("    build)", "    build) exit 1 ;;\n    unused)"))
+        stub.write_text(
+            stub.read_text().replace(
+                "    build)",
+                '    build) printf "%s\\n" "$*" >>"$FIXTURE_TARGET/builds" ;;\n    unused)',
+            )
+        )
         result = self.run_script(
             source
             + """
@@ -262,6 +317,10 @@ build_cargo
 prepare_gst
 [[ "$BROKEN_LANGS" == " gst" ]]
 """
+        )
+        self.assertEqual(
+            (self.target / "builds").read_text().splitlines(),
+            ["build --locked -p moq-interop --message-format=json-render-diagnostics"],
         )
         self.assertIn("GStreamer development files", result.stdout)
 

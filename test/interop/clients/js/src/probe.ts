@@ -14,7 +14,7 @@
  * @module
  */
 import type MoqWatch from "@moq/watch/element";
-import { AUDIBLE_RMS, SAMPLE_EVENT, SAMPLE_MS, type Sample, TONE_FLOOR_DB } from "./contract";
+import { AUDIBLE_RMS, RESOURCES_EVENT, SAMPLE_EVENT, SAMPLE_MS, type Sample, TONE_FLOOR_DB } from "./contract";
 import { stage } from "./holds";
 import { resources, speaker } from "./instrument";
 import * as Pattern from "./pattern";
@@ -156,14 +156,14 @@ function readCanvas(canvas: HTMLCanvasElement | null) {
 }
 
 /**
- * Publish the page's live resource counts on `document.body`, forever.
+ * Publish the page's live resource counts alongside the player samples.
  *
  * Separate from {@link attach} because the interesting reading is the one taken after the player is
  * gone, when there is no element left to hang state off.
  */
 export function watchResources(): void {
 	const sample = () => {
-		document.body.dataset.interopResources = JSON.stringify(resources());
+		console.debug(RESOURCES_EVENT + JSON.stringify(resources()));
 	};
 	sample();
 	self.setInterval(sample, SAMPLE_MS);

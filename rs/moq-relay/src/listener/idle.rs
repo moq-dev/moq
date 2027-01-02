@@ -102,10 +102,8 @@ where
 					.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP connection idle deadline"))??,
 				None => accepted.await?,
 			};
-			// Classification (including TLS) may have been in progress at shutdown.
-			// That admitted handshake still gets its first request, possibly an
-			// upgrade. A connection already idle when shutdown starts can close.
-			let reading = shutdown.as_ref().is_some_and(Observer::is_draining);
+			// The connection is polled before shutdown. Only an actual HTTP byte
+			// starts a request, even if TLS completed during the drain.
 			let state = Arc::new(State {
 				timeout,
 				shutdown,
@@ -114,7 +112,8 @@ where
 					since,
 					http1: false,
 					http2_started: false,
-					reading,
+					reading: false,
+					buffered: false,
 					body_left: Some(0),
 					unflushed: None,
 					unsent: Vec::new(),
@@ -147,8 +146,11 @@ struct Activity {
 	http1: bool,
 	/// Whether HTTP/2 has completed a request on this connection.
 	http2_started: bool,
-	/// An admitted handshake or HTTP/1 request is still awaiting dispatch.
+	/// An HTTP/1 request is still awaiting dispatch.
 	reading: bool,
+	/// Hyper read bytes and has not yet asked the socket for more. At body EOF
+	/// this distinguishes a buffered pipelined head from an empty read buffer.
+	buffered: bool,
 	/// Bytes left to read from a fixed-length body. Hyper reports the end
 	/// of a chunked body (None) through RequestBody instead.
 	body_left: Option<u64>,
@@ -209,6 +211,7 @@ impl Active {
 		activity.http1 = version < Version::HTTP_2;
 		activity.http2_started |= version == Version::HTTP_2;
 		activity.reading = false;
+		activity.body_left = Some(0);
 		drop(activity);
 		state.wake.wake();
 		state.changed.notify_waiters();
@@ -228,7 +231,7 @@ impl Drop for Active {
 			activity.since = Instant::now();
 		}
 		if activity.http1 {
-			activity.body_left = Some(0);
+			// Hyper may still drain a rejected request body after sending the response.
 			activity.unflushed = self.serving.take();
 			activity.unsent.extend(self.held.take());
 		}
@@ -245,7 +248,7 @@ pub(crate) struct Requests<S> {
 }
 impl<S, B> Service<Request<B>> for Requests<S>
 where
-	B: http_body::Body,
+	B: http_body::Body + Unpin,
 	S: Service<Request<RequestBody<B>>, Response = Response<Body>>,
 	S::Future: Send + 'static,
 	S::Error: 'static,
@@ -278,6 +281,7 @@ where
 			if version < Version::HTTP_2
 				&& response.status() != StatusCode::SWITCHING_PROTOCOLS
 				&& state.shutdown.as_ref().is_some_and(Observer::is_draining)
+				&& !state.lock().reading
 			{
 				let close = HeaderValue::from_static("close");
 				response.headers_mut().insert(header::CONNECTION, close);
@@ -309,13 +313,33 @@ where
 }
 
 /// A request body that fails once its reader has waited the whole timeout for the next frame.
-pub(crate) struct RequestBody<B> {
+pub(crate) struct RequestBody<B: http_body::Body + Unpin> {
 	body: B,
 	reading: Option<Arc<State>>,
 	timeout: Option<Duration>,
 	/// Runs while the reader waits on the client.
 	timer: Option<Pin<Box<Sleep>>>,
 }
+
+impl<B: http_body::Body + Unpin> Drop for RequestBody<B> {
+	fn drop(&mut self) {
+		let Some(state) = &self.reading else { return };
+		if self.body.size_hint().exact().is_none() {
+			return;
+		}
+		// Hyper can queue a fixed-length frame alongside the head before the
+		// handler rejects it. Account for that frame without waiting for data.
+		// The HTTP/1 body channel holds only one frame ahead of its reader.
+		let mut cx = Context::from_waker(std::task::Waker::noop());
+		if Pin::new(&mut self.body).poll_frame(&mut cx).is_ready()
+			&& let Some(left) = self.body.size_hint().exact()
+		{
+			let mut activity = state.lock();
+			activity.body_left = activity.body_left.map(|remaining| remaining.min(left));
+		}
+	}
+}
+
 impl<B: http_body::Body<Error: Into<axum::BoxError>> + Unpin> http_body::Body for RequestBody<B> {
 	type Data = B::Data;
 	type Error = axum::BoxError;
@@ -327,7 +351,13 @@ impl<B: http_body::Body<Error: Into<axum::BoxError>> + Unpin> http_body::Body fo
 		if let Poll::Ready(frame) = Pin::new(&mut this.body).poll_frame(cx) {
 			if let Some(state) = &this.reading {
 				if frame.is_none() || this.body.is_end_stream() {
-					state.lock().body_left = Some(0);
+					// Hyper probes for EOF while a response is in progress only if
+					// it has no buffered input. Its final body poll has already
+					// done that probe, unless it read ahead into another request.
+					let mut activity = state.lock();
+					activity.reading |= activity.buffered;
+					activity.body_left = Some(0);
+					drop(activity);
 					this.reading = None;
 				} else if let Some(left) = this.body.size_hint().exact() {
 					// Some body bytes may have arrived with the head before dispatch.
@@ -659,16 +689,16 @@ impl<I: AsyncRead + Unpin> AsyncRead for Io<I> {
 		self.poll_deadline(cx)?;
 		let before = buf.filled().len();
 		let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-		if result.is_ready() && buf.filled().len() > before {
-			let mut activity = self.state.lock();
-			if !activity.http2_started
-				&& let Some(left) = activity.body_left
-			{
-				// A single read can end the body and start a pipelined head.
-				let received = (buf.filled().len() - before) as u64;
-				activity.body_left = Some(left.saturating_sub(received));
-				activity.reading |= received > left;
-			}
+		let mut activity = self.state.lock();
+		activity.buffered = buf.filled().len() > before;
+		if activity.buffered
+			&& !activity.http2_started
+			&& let Some(left) = activity.body_left
+		{
+			// A single read can end the body and start a pipelined head.
+			let received = (buf.filled().len() - before) as u64;
+			activity.body_left = Some(left.saturating_sub(received));
+			activity.reading |= received > left;
 		}
 		result
 	}

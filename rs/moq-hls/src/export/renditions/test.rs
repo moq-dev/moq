@@ -91,3 +91,33 @@ fn wait_ignores_windowed_renditions() {
 	assert!(state.waiting.contains_key(&(Kind::Audio, "live".into())));
 	assert!(!state.waiting.contains_key(&(Kind::Audio, "ended".into())));
 }
+
+#[test]
+fn waiting_skips_unservable_paths() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let (origin, _driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+	let source = moq_mux::Source::new(origin.consume(), broadcast.consume());
+	let (spawner, _driver) = Spawner::new();
+	let producer = Producer::new(Duration::from_secs(30), spawner, false);
+	let _watching = producer.subscribe();
+	let mut catalog = Catalog::default();
+	for name in ["valid", ".."] {
+		let mut audio = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+		audio.autoselect = true;
+		catalog.audio.renditions.insert(name.into(), audio);
+		catalog.video.renditions.insert(
+			name.into(),
+			hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
+		);
+		catalog.text.renditions.insert(
+			name.into(),
+			hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8),
+		);
+	}
+	producer.sync(&source, &catalog);
+	let state = producer.state.read();
+	for kind in [Kind::Video, Kind::Audio, Kind::Text] {
+		assert!(state.waiting.contains_key(&(kind, "valid".into())));
+		assert!(!state.waiting.contains_key(&(kind, "..".into())));
+	}
+}

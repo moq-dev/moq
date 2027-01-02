@@ -7,6 +7,7 @@
  * @module
  */
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -22,9 +23,11 @@ import {
 	CAPTURE_EVENT,
 	type CaptureState,
 	CONTROL,
+	FINISH_EVENT,
 	FIXTURE_EVENT,
 	type FixtureState,
 	type InteropControl,
+	RESOURCES_EVENT,
 	type Resources,
 	SAMPLE_EVENT,
 	type Sample,
@@ -171,15 +174,15 @@ export function launch(
 // The console lines that carry a page's state instead of a log message. Pages report rather than
 // being read, since Playwright's page reads grant user activation and would unlock Web Audio before
 // the deliberate click the gesture checks make.
-const REPORTS = [SAMPLE_EVENT, FIXTURE_EVENT, CAPTURE_EVENT];
+const REPORTS = [SAMPLE_EVENT, FIXTURE_EVENT, CAPTURE_EVENT, RESOURCES_EVENT, FINISH_EVENT];
 
 // The latest report of each kind every page logged, unparsed. Cleared on navigation so a reload
 // cannot read the previous document's state.
-const reports = new WeakMap<Page, Map<string, string>>();
+const reports = new WeakMap<Page, { latest: Map<string, string>; events: EventEmitter }>();
 
 /** The page's latest report with `prefix`, or undefined when it has reported none (or `null`). */
 function report<T>(page: Page, prefix: string): T | undefined {
-	const latest = reports.get(page)?.get(prefix);
+	const latest = reports.get(page)?.latest.get(prefix);
 	return latest === undefined ? undefined : ((JSON.parse(latest) as T | null) ?? undefined);
 }
 
@@ -229,7 +232,9 @@ export async function open(
 	const page = await browser.newPage(options);
 	const errors: BrowserErrors = { page: [], console: [], warnings: [] };
 	const latest = new Map<string, string>();
-	reports.set(page, latest);
+	const events = new EventEmitter();
+	reports.set(page, { latest, events });
+	page.on("close", () => events.emit("closed"));
 	page.on("framenavigated", (frame) => {
 		if (frame === page.mainFrame()) latest.clear();
 	});
@@ -238,20 +243,26 @@ export async function open(
 		const prefix = REPORTS.find((prefix) => text.startsWith(prefix));
 		if (prefix) {
 			latest.set(prefix, text.slice(prefix.length));
+			events.emit(prefix);
 			return;
 		}
 		console.error(`[${label}] ${text}`);
-		if (message.type() === "error") errors.console.push(text);
+		if (message.type() === "error") {
+			errors.console.push(text);
+			events.emit("failed");
+		}
 		if (message.type() === "warning") errors.warnings.push(text);
 	});
 	page.on("pageerror", (error) => {
 		console.error(`[${label} error] ${error.message}`);
 		errors.page.push(error.message);
+		events.emit("failed");
 	});
 	// A crashed WebKit page never settles a pending call, so close it: that rejects them.
 	page.on("crash", () => {
 		console.error(`[${label} error] page crashed`);
 		errors.page.push("page crashed");
+		events.emit("failed");
 		void page.close().catch(() => {});
 	});
 	if (trace) await startTrace(page, label);
@@ -269,13 +280,12 @@ export function throwPageErrors(errors: BrowserErrors): void {
 }
 
 /** Wait until the player element exists and has published its first sample. */
-export async function waitForWatch(page: Page): Promise<void> {
-	const deadline = Date.now() + 30_000;
-	while (Date.now() < deadline) {
-		if (report(page, SAMPLE_EVENT)) return;
-		await sleep(POLL_INTERVAL_MS);
-	}
-	throw new Error("the player did not publish its first sample");
+export async function waitForWatch(page: Page, errors: BrowserErrors): Promise<void> {
+	await waitForReport<Sample>(page, errors, SAMPLE_EVENT, {
+		deadline: Date.now() + 30_000,
+		description: "the player's first sample",
+		predicate: () => true,
+	});
 }
 
 /** Read the latest player sample. Throws until the page has sampled at least once. */
@@ -314,13 +324,6 @@ export async function command<K extends keyof InteropControl>(
 	)) as Awaited<ReturnType<InteropControl[K]>>;
 }
 
-/** Read the page's live resource counts, which outlive the player element. */
-export async function readResources(page: Page): Promise<Resources> {
-	const state = await page.evaluate(() => document.body.dataset.interopResources);
-	if (!state) throw new Error("the page has not published resource counts");
-	return JSON.parse(state) as Resources;
-}
-
 /** What to wait for: a predicate over the page state, plus what to say when it never happens. */
 export type WaitProps<T> = {
 	deadline: number;
@@ -350,21 +353,63 @@ export async function waitFor<T>(
 	throw new Failure(props.assertion ?? "timeout", `waiting for ${props.description}: ${JSON.stringify(last)}`);
 }
 
-/** Poll the player until `predicate` holds. See {@link waitFor}. */
-export function waitForState(page: Page, errors: BrowserErrors, props: WaitProps<Sample>): Promise<Sample> {
-	return waitFor(page, errors, readPlayerState, props);
+/** Consume the latest report and every subsequent one without evaluating in the page. */
+export async function waitForReport<T>(
+	page: Page,
+	errors: BrowserErrors | undefined,
+	prefix: string,
+	props: WaitProps<T>,
+): Promise<T> {
+	const stream = reports.get(page);
+	if (!stream) throw new Error("page was not opened by the harness");
+	const { events } = stream;
+	const { promise, resolve, reject } = Promise.withResolvers<T>();
+	let last: T | undefined;
+	const expired = () =>
+		reject(new Failure(props.assertion ?? "timeout", `waiting for ${props.description}: ${JSON.stringify(last)}`));
+	const closed = () => reject(new Error(`page closed while waiting for ${props.description}`));
+	let done = false;
+	const check = () => {
+		if (done) return;
+		try {
+			if (errors) throwPageErrors(errors);
+			if (page.isClosed()) return closed();
+			if (Date.now() >= props.deadline) return expired();
+			last = report<T>(page, prefix);
+			if (last === undefined || !props.predicate(last)) return;
+			resolve(last);
+		} catch (error) {
+			reject(error);
+		}
+		// Another sample can arrive before the promise continuation cleans up.
+		done = true;
+	};
+	const timer = setTimeout(expired, Math.max(0, props.deadline - Date.now()));
+	events.on(prefix, check).on("failed", check).on("closed", closed);
+	try {
+		check();
+		return await promise;
+	} finally {
+		clearTimeout(timer);
+		events.off(prefix, check).off("failed", check).off("closed", closed);
+	}
 }
 
-/** Poll the fixture publisher until `predicate` holds. See {@link waitFor}. */
+/** Wait for a player sample matching the predicate. */
+export function waitForState(page: Page, errors: BrowserErrors, props: WaitProps<Sample>): Promise<Sample> {
+	return waitForReport(page, errors, SAMPLE_EVENT, props);
+}
+
+/** Wait for the fixture publisher to report a matching state. */
 export function waitForFixture(
 	page: Page,
 	errors: BrowserErrors,
 	props: WaitProps<FixtureState>,
 ): Promise<FixtureState> {
-	return waitFor(page, errors, readFixtureState, props);
+	return waitForReport(page, errors, FIXTURE_EVENT, props);
 }
 
-/** Poll the page's resource counts until `predicate` holds. See {@link waitFor}. */
+/** Wait for matching resource counts, which outlive the player element. */
 export function waitForResources(page: Page, errors: BrowserErrors, props: WaitProps<Resources>): Promise<Resources> {
-	return waitFor(page, errors, readResources, props);
+	return waitForReport(page, errors, RESOURCES_EVENT, props);
 }

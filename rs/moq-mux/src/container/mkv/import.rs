@@ -1809,12 +1809,7 @@ fn build_av1_config(codec_private: Option<&Bytes>) -> Result<VideoConfig> {
 		return Err(Error::UnsupportedCodecPrivate("V_AV1".to_string()).into());
 	}
 
-	let mut description = BytesMut::new();
-	av1c.encode_body(&mut description).map_err(crate::Error::mp4)?;
-
-	let mut config = crate::codec::av1::config_from_av1c(av1c_data)?;
-	config.description = Some(description.freeze());
-	Ok(config)
+	Ok(crate::codec::av1::config_from_record(&av1c, av1c_data.clone()))
 }
 
 impl Lacing {
@@ -1892,6 +1887,14 @@ impl Lacing {
 mod tests {
 	use super::*;
 	use webm_iterable::{WebmWriter, WriteOptions};
+
+	#[test]
+	fn mkv_reuses_the_decoded_av1_record() {
+		let data = Bytes::from_static(&[0x81, 4, 0x0c, 0]);
+		let config = build_av1_config(Some(&data)).unwrap();
+		assert_eq!(config.description.as_ref(), Some(&data));
+		assert_eq!(config.description.unwrap().as_ptr(), data.as_ptr());
+	}
 
 	#[test]
 	fn ignored_payload_does_not_accumulate_under_a_large_metadata_master() {

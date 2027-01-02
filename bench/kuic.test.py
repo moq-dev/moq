@@ -258,6 +258,7 @@ class Hardware(unittest.TestCase):
         reasons = [None, "mixed_window", "short_per_call_window", None, None]
         report = {
             "schema_version": 4,
+            "mode": "bench",
             "clock_resolution_ns": 100,
             "benchmarks": {name: benchmark(v, r) for name, v, r in zip(kuic.TIMING_ROWS, verdicts, reasons)},
         }
@@ -277,15 +278,130 @@ class Hardware(unittest.TestCase):
             )
         self.assertIn("unresolved (mixed_window) [base: call, head: call]", text)
 
-    def test_timed_refuses_unknown_verdict(self):
-        def benchmark(verdict):
-            side = {"time": {"value": 100.0, "unit": "ns"}}
-            change = {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": verdict}
-            return {"base": side, "head": side, "change": change}
+    def test_timed_rows_accept_v6_inconclusive_timer_changed_and_throughput_changed(self):
+        side = {"time": {"value": 100.0, "unit": "ns"}}
+        entries = [
+            {
+                "base": side,
+                "head": side,
+                "change": {"value": 1.03, "lower": 0.99, "upper": 1.07, "unit": "head/base", "verdict": "inconclusive"},
+                "windows": {"base": {"window": "sample"}, "head": {"window": "sample"}},
+            },
+            {
+                "base": side,
+                "head": {"time": {"value": 120.0, "unit": "ns"}},
+                "change": {"verdict": "unresolved", "reason": "timer_changed"},
+                "windows": {"base": {"window": "sample"}, "head": {"window": "own"}},
+            },
+            {
+                "base": side,
+                "head": {"time": {"value": 150.0, "unit": "ns"}},
+                "change": {
+                    "value": 1.5,
+                    "lower": 1.4,
+                    "upper": 1.6,
+                    "unit": "head/base",
+                    "verdict": "unresolved",
+                    "reason": "throughput_changed",
+                },
+                "windows": {"base": {"window": "sample"}, "head": {"window": "sample"}},
+            },
+            {
+                "base": side,
+                "head": side,
+                "change": {
+                    "value": 1.05,
+                    "lower": 0.98,
+                    "upper": 1.12,
+                    "unit": "head/base",
+                    "verdict": "unresolved",
+                    "reason": "short_per_call_window",
+                },
+                "windows": {"base": {"window": "call", "reasons": ["output_drop"]}, "head": {"window": "call"}},
+            },
+            {
+                "base": side,
+                "head": side,
+                "change": {"value": 1.0, "lower": 0.99, "upper": 1.01, "unit": "head/base", "verdict": "unchanged"},
+            },
+        ]
+        report = {
+            "schema_version": 6,
+            "mode": "bench",
+            "clock_resolution_ns": 1,
+            "clock_overhead_ns": 18,
+            "benchmarks": dict(zip(kuic.TIMING_ROWS, entries)),
+        }
+        timed = kuic.timed(report)
+        self.assertEqual([t.miss for t in timed], [False] * len(kuic.TIMING_ROWS))
+        self.assertEqual(timed[0].verdict, "inconclusive")
+        self.assertEqual((timed[1].verdict, timed[1].reason), ("unresolved", "timer_changed"))
+        self.assertEqual((timed[1].change, timed[1].lower, timed[1].upper), (None, None, None))
+        self.assertEqual(
+            (timed[2].verdict, timed[2].reason, timed[2].change), ("unresolved", "throughput_changed", 1.5)
+        )
+        self.assertEqual(timed[4].windows, {})
+        with mock.patch.object(kuic, "host", return_value="host"):
+            text = kuic.markdown(
+                kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False),
+                [],
+                {},
+                {"cpu": 0, "copies": 2, "repetitions": 3, "figures": [], "timed": timed},
+                [],
+                [],
+                "test",
+            )
+        self.assertIn("| 100 | 120 | - | - | unresolved (timer_changed) [base: sample, head: own] |", text)
+        self.assertIn("inconclusive [base: sample, head: sample]", text)
+        self.assertIn("unresolved (throughput_changed) [base: sample, head: sample]", text)
 
-        report = {"benchmarks": {name: benchmark("mystery") for name in kuic.TIMING_ROWS}}
-        with self.assertRaisesRegex(kuic.Refused, "unknown verdict"):
-            kuic.timed(report)
+    def test_timed_refuses_unknown_verdicts_reasons_schemas_and_malformed_numbers(self):
+        side = {"time": {"value": 100.0, "unit": "ns"}}
+
+        def make_report(change, **top):
+            base = {
+                "schema_version": 6,
+                "mode": "bench",
+                "clock_resolution_ns": 1,
+                "clock_overhead_ns": 18,
+                "benchmarks": {name: {"base": side, "head": side, "change": change} for name in kuic.TIMING_ROWS},
+            }
+            base.update(top)
+            return base
+
+        valid_change = {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": "unchanged"}
+        for bad_top in (
+            {"schema_version": 1},
+            {"schema_version": 7},
+            {"schema_version": True},
+            {"schema_version": None},
+            {"mode": "sim"},
+            {"clock_overhead_ns": -1},
+            {"clock_overhead_ns": True},
+            {"clock_overhead_ns": float("nan")},
+            {"clock_overhead_ns": float("inf")},
+            {"clock_resolution_ns": "1"},
+            {"clock_resolution_ns": None},
+        ):
+            with self.assertRaises(kuic.Refused, msg=f"top={bad_top!r}"):
+                kuic.timed(make_report(valid_change, **bad_top))
+
+        for bad_change in (
+            {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": "mystery"},
+            {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": "unresolved"},
+            {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": "unresolved", "reason": "mystery"},
+            {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": "unchanged", "reason": "mixed_window"},
+            {"verdict": "unresolved", "reason": "throughput_changed"},
+            {"verdict": "unresolved", "reason": "timer_changed", "value": 1.0},
+            {"verdict": "unresolved", "reason": "timer_changed", "value": True, "lower": 0.9, "upper": 1.1},
+            {"verdict": "inconclusive", "value": 1.0, "lower": 1.1, "upper": 0.9},
+            {"verdict": "inconclusive", "value": float("nan"), "lower": 0.9, "upper": 1.1},
+            {"verdict": "inconclusive", "value": float("inf"), "lower": 0.9, "upper": 1.1},
+            {"verdict": "inconclusive", "value": -1.0, "lower": 0.9, "upper": 1.1},
+            {"verdict": "inconclusive", "value": 1.0, "lower": False, "upper": 1.1},
+        ):
+            with self.assertRaises(kuic.Refused, msg=f"change={bad_change!r}"):
+                kuic.timed(make_report(bad_change))
 
     def test_timed_rows_miss_only_when_swole_finds_them_slower(self):
         side = {"time": {"value": 100.0, "unit": "ns"}}
@@ -297,8 +413,12 @@ class Hardware(unittest.TestCase):
                 "change": {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": verdict},
             }
 
-        verdicts = ["slower"] + ["unchanged"] * (len(kuic.TIMING_ROWS) - 1)
-        report = {"benchmarks": {name: benchmark(v) for name, v in zip(kuic.TIMING_ROWS, verdicts)}}
+        verdicts = ["slower", "inconclusive", "faster", "unchanged", "unchanged"]
+        report = {
+            "schema_version": 6,
+            "mode": "bench",
+            "benchmarks": {name: benchmark(v) for name, v in zip(kuic.TIMING_ROWS, verdicts)},
+        }
         self.assertEqual([t.miss for t in kuic.timed(report)], [v == "slower" for v in verdicts])
         del report["benchmarks"][kuic.TIMING_ROWS[0]]["change"]["verdict"]
         with self.assertRaisesRegex(kuic.Refused, "no change with a verdict"):
