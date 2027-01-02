@@ -25,7 +25,7 @@ kani_changed() {
     local crate=${1#kani_} path
     crate=${crate//_/-}
     # Match kani as a cfg argument, including cfg(all(kani, target_os = "linux")).
-    local paths=() markers=(-E -e 'kani::proof' -e 'cfg\((.*[(,])?[[:space:]]*kani[[:space:]]*[,)]')
+    local paths=() markers=(-E -e 'kani::proof' -e 'cfg(_attr)?\((.*[(,])?[[:space:]]*kani[[:space:]]*[,)]')
     while IFS= read -r path; do
         case "$path" in
             rs/manual.just | nix/kani.nix | rs/"$crate"/verify*/*) return 0 ;;

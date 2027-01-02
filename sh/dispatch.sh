@@ -525,8 +525,14 @@ snapshot_for() (
     git diff-files -z --name-only --diff-filter=D | git update-index --force-remove -z --stdin
     git ls-files -z --cached --others --exclude-standard >"$index.paths"
     git rm -r --cached -f --ignore-unmatch -- quest/ >/dev/null
-    { grep -zEv "$filter" "$index.paths" || [[ $? == 1 ]]; } | git update-index --force-remove -z --stdin
-    grep -zE "$filter" "$index.paths" | grep -zv '^quest/' | git update-index --add --remove -z --stdin
+    # Either stage can legitimately select no paths. Keep real errors visible to pipefail.
+    paths() {
+        local status=0
+        grep -z "$@" || status=$?
+        ((status <= 1)) || return "$status"
+    }
+    paths -Ev "$filter" "$index.paths" | git update-index --force-remove -z --stdin
+    paths -E "$filter" "$index.paths" | paths -v '^quest/' | git update-index --add --remove -z --stdin
     git write-tree
 )
 

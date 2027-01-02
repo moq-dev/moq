@@ -10,10 +10,10 @@ module gh '' \
     tools='actionlint zizmor bun python3 uv cargo jq'
 # What each other group reads, its tools' pins included.
 declare -A gh_groups=(
-    [workflows]='^(\.github/|sh/gh/|sh/jq\.sh$|(package\.json|bunfig\.toml)$|\.gitignore$|flake\.(nix|lock)$|nix/)'
+    [workflows]='^(\.github/|sh/gh/|sh/jq\.sh$|(package\.json|bunfig\.toml|bun\.lock)$|\.gitignore$|flake\.(nix|lock)$|nix/)'
     # The selector's inputs are the `rs` module's, which its own tests hold to
     # every path a Rust source reads, the scripts it runs, and what it names itself.
-    [rust]="${scope[rs]}|^(sh/dispatch\.d/rust\.sh$|sh/(jq|workers)\.sh$|sh/parallel_tests\.py$|sh/gh/queue-nvidia-paths\.test\.ts$|\.github/(actions/rust-cache/|workflows/queue(-nvidia|-build)?\.yml$)|(package\.json|bunfig\.toml)$|\.git(ignore|attributes)$|flake\.(nix|lock)$|nix/)"
+    [rust]="${scope[rs]}|^(sh/dispatch\.d/rust\.sh$|sh/(jq|workers)\.sh$|sh/parallel_tests\.py$|sh/gh/queue-nvidia-paths\.test\.ts$|\.github/(actions/rust-cache/|workflows/queue(-nvidia|-build)?\.yml$)|(package\.json|bunfig\.toml|bun\.lock)$|\.git(ignore|attributes)$|flake\.(nix|lock)$|nix/)"
 )
 # `just gh test`, the repository tooling tests, follow what they run and read,
 # including the selectors under sh/, the release-plz configuration, the nfpm
@@ -21,7 +21,7 @@ declare -A gh_groups=(
 # that pins their tools. Local checks let
 # Quest select and cache individual tests. The merge queue and host toolchains
 # keep the uncached xtask runner.
-module tooling '^(rs/moq-net/INTEROP\.md$|rs/xtask/|quest\.toml$|sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|test/interop/((staging|scope)\.test\.py|scope\.py|(interop|run|compat)\.sh|compat/container\.rs)$|test/lib/(harness|release)\.sh$|rs/moq-gst/smoke\.sh$|rs/libmoq/native-libs/|rs/manual\.just$|packaging/|nix/|\.github/workflows/(cache|features|interop|nightly|release-(remeasure|winget)|suite-(kani|tests)|weekly)\.yml$|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|go/wrapper/|infra/maven/|infra/go/|rs/[^/]+/Cargo\.toml$|js/[^/]+/package\.json$|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+module tooling '^(rs/moq-net/INTEROP\.md$|rs/xtask/|quest\.toml$|sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|test/interop/((staging|scope)\.test\.py|scope\.py|(interop|run|compat)\.sh|compat/container\.rs)$|test/lib/(harness|release)\.sh$|rs/moq-gst/smoke\.sh$|rs/libmoq/native-libs/|rs/manual\.just$|packaging/|nix/|\.github/workflows/(cache|features|instructions|interop|nightly|release-(remeasure|winget)|suite-(kani|tests)|weekly(-release)?)\.yml$|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|go/wrapper/|infra/maven/|infra/go/|rs/[^/]+/Cargo\.toml$|js/[^/]+/package\.json$|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
     tools='bun python3 uv cargo cc release-plz dpkg-deb nfpm rpm shellcheck shfmt' compiles=check
 # swole's Valgrind counts the benches' instructions.
 module bench '^bench/' \

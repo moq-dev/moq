@@ -47,6 +47,26 @@ class ToolchainTest(unittest.TestCase):
             env["PKG_CONFIG_PATH"] = "two"
             configure(False)
 
+            for name in (
+                "NIX_CFLAGS_COMPILE",
+                "NIX_LDFLAGS",
+                "CFLAGS",
+                "CXXFLAGS",
+                "LDFLAGS",
+                "CMAKE_C_FLAGS",
+                "CMAKE_CXX_FLAGS",
+            ):
+                with self.subTest(flag=name):
+                    env[name] = "-DCHANGED"
+                    configure(False)
+            for name in ("sh/cpp/in-tree/toolchain.sh", "sh/build-ffi.sh", ".cargo/config.toml"):
+                with self.subTest(input=name):
+                    path = root.parent / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("changed")
+                    subprocess.run(["git", "add", name], cwd=root.parent, check=True)
+                    configure(False)
+
             # Reconfiguring after dropping a target can leave its old executable runnable.
             definition = root / "moq/test/CMakeLists.txt"
             definition.parent.mkdir()
@@ -57,6 +77,7 @@ class ToolchainTest(unittest.TestCase):
                 build / path
                 for path in (
                     "test/probe",
+                    "test-26/nested/new-client",
                     "test-17/probe",
                     "test-17/probe-cxx23",
                     "test-23/probe",

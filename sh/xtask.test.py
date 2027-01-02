@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check when sh/xtask reuses the binary it built, and when it asks Cargo again."""
 
+import json
 import os
 import re
 import shutil
@@ -22,6 +23,21 @@ chmod +x "$2/debug/xtask"
 eval "${DURING_BUILD:-}"
 cd "$2/debug" && echo "$PWD/xtask"
 """
+
+
+def build_inputs(packages):
+    """Cargo resolves inherited, renamed and target-specific path dependencies."""
+    deps = {Path(pkg["manifest_path"]).parent: pkg["dependencies"] for pkg in packages}
+    reached = {ROOT / "rs/xtask"}
+    pending = list(reached)
+    while pending:
+        for dep in deps[pending.pop()]:
+            if dep["kind"] != "dev" and dep.get("path"):
+                path = Path(dep["path"])
+                if path not in reached:
+                    reached.add(path)
+                    pending.append(path)
+    return {path.relative_to(ROOT).as_posix() for path in reached}
 
 
 class XtaskTest(unittest.TestCase):
@@ -147,11 +163,28 @@ class XtaskTest(unittest.TestCase):
         self.assertEqual(self.run_xtask(CARGO_TARGET_DIR=inside)[1], 1)
         self.assertEqual(self.run_xtask(CARGO_TARGET_DIR=inside)[1], 0)
 
+    def test_transitive_build_inputs(self):
+        def package(name, *dependencies):
+            return {"manifest_path": str(ROOT / "rs" / name / "Cargo.toml"), "dependencies": dependencies}
+
+        inputs = build_inputs(
+            [
+                package("xtask", {"kind": None, "path": str(ROOT / "rs/direct")}, {"kind": "dev", "path": "ignored"}),
+                package("direct", {"kind": "build", "path": str(ROOT / "rs/transitive")}),
+                package("transitive", {"kind": None}),
+            ]
+        )
+        self.assertEqual(inputs, {"rs/xtask", "rs/direct", "rs/transitive"})
+
     def test_the_inputs_cover_what_the_sources_read(self):
         inputs = re.search(r"^inputs=\((.*)\)$", (ROOT / "sh/xtask").read_text(), re.M)[1].split()
         reads = subprocess.check_output(["bash", "sh/rs/reads.sh"], cwd=ROOT, text=True).splitlines()
         reads = [line.split()[1] for line in reads if line.startswith("rs/xtask ")]
         self.assertIn("rs/libmoq/header.rs", reads)
+        metadata = json.loads(
+            subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT)
+        )
+        reads.extend(build_inputs(metadata["packages"]))
         for read in reads:
             with self.subTest(read=read):
                 self.assertTrue(any(read == path or read.startswith(f"{path}/") for path in inputs))

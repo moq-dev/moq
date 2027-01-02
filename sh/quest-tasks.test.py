@@ -185,7 +185,7 @@ class QuestTasksTest(unittest.TestCase):
                 self.assertTrue(self.covers("rattle", manifest))
                 deps = tomllib.loads((ROOT / manifest).read_text()).get("dev-dependencies", {})
                 self.assertEqual(self.covers(task, "rattle/test-support/src/lib.rs"), "rattle-test-support" in deps)
-                for test in (ROOT / manifest).parent.glob("tests/*.rs"):
+                for test in (ROOT / manifest).parent.joinpath("tests").rglob("*.rs"):
                     for fixture in re.findall(r'fixture!\("([^"]+)"\)', test.read_text()):
                         self.assertTrue(self.covers(task, fixture), fixture)
                         self.assertTrue(self.covers("rattle", fixture), fixture)
