@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.6...moq-tokio-v0.22.7) - 2027-01-02
+
+### Other
+
+- updated the following local packages: kuic, qmux
+
 ## [0.22.6](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.5...moq-tokio-v0.22.6) - 2026-12-24
 
 ### Fixed
