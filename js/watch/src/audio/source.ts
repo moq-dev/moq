@@ -152,10 +152,6 @@ export class Source {
 		const begun = this.#openings.following(effect, available, playhead);
 		const showing = keep(available, playhead, begun, this.#last, timeline);
 		const track = choose(showing, target, globalThis.navigator?.languages ?? []);
-		// Even an empty selection belongs to its catalog, so a seek to it moves on.
-		effect.set(this.#from, broadcast);
-		effect.set(this.#origin, origin);
-		effect.set(this.#snapshot, snapshot);
 		if (track === undefined) {
 			// A support probe can briefly have no available rendition while it replaces its result.
 			// Keep the running unwindowed selection through that transient state, but clear a genuine
@@ -165,6 +161,10 @@ export class Source {
 				effect.set(this.#out.config, undefined);
 				effect.set(this.#out.jitter, undefined);
 			}
+			// Even an empty selection belongs to its catalog, so a seek to it moves on.
+			effect.set(this.#from, broadcast);
+			effect.set(this.#origin, origin);
+			effect.set(this.#snapshot, snapshot);
 			return;
 		}
 
@@ -173,6 +173,9 @@ export class Source {
 		effect.set(this.#out.track, track);
 		effect.set(this.#out.config, config);
 		effect.set(this.#out.jitter, config.jitter !== undefined ? Duration.millis(config.jitter) : undefined);
+		effect.set(this.#from, broadcast);
+		effect.set(this.#origin, origin);
+		effect.set(this.#snapshot, snapshot);
 	}
 
 	#runOpenings(effect: Effect): void {

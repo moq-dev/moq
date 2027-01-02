@@ -54,7 +54,9 @@ export function subscribeMedia(
 		order?: GetterInit<Moq.Track.Order>;
 	},
 ): Moq.Track.Subscriber | undefined {
-	if (effect.get(props.broadcast.closed) !== undefined) return;
+	// Do not open a subscription on an already-closed handle, and do not tear down an
+	// active reader when the broadcast closes later so buffered lookahead can finish draining.
+	if (props.broadcast.closed.peek() !== undefined) return;
 	const { seek } = props;
 	const priority = getter(props.priority);
 	const warmup = getter(props.warmup ?? Duration.ZERO);

@@ -572,6 +572,8 @@ export class BroadcastReader {
 	// Whether the publisher finished the catalog, which it does only when it ends the broadcast.
 	readonly #finished = new Signal(false);
 	readonly #manual = new Signal(false);
+	/** Whether the catalog is caller-supplied rather than fetched from the broadcast. @internal */
+	readonly manual: Getter<boolean> = this.#manual;
 
 	// A failed catalog request ends the read.
 	readonly #requestError = new Signal<Error | undefined>(undefined);

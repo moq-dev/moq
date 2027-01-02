@@ -574,10 +574,6 @@ export class Source {
 		this.#track = selected;
 		this.#context = { broadcast, origin, targetKey, rate };
 		this.#armBackoffTimer();
-		// Even an empty selection belongs to its catalog, so a seek to it can clear the picture.
-		effect.set(this.#from, broadcast);
-		effect.set(this.#origin, origin);
-		effect.set(this.#snapshot, snapshot);
 		if (!selected) {
 			// A support probe can briefly have no available rendition while it replaces its result.
 			// Keep the running unwindowed selection through that transient state, but clear a genuine
@@ -587,6 +583,10 @@ export class Source {
 				effect.set(this.#out.config, undefined);
 				effect.set(this.#playback, undefined);
 			}
+			// Even an empty selection belongs to its catalog, so a seek to it can clear the picture.
+			effect.set(this.#from, broadcast);
+			effect.set(this.#origin, origin);
+			effect.set(this.#snapshot, snapshot);
 			return;
 		}
 
@@ -595,6 +595,9 @@ export class Source {
 		const config = showing[selected];
 		effect.set(this.#out.config, config);
 		effect.set(this.#playback, playbackIdentity({ ...config, codec: this.#probe.codec(selected) }));
+		effect.set(this.#from, broadcast);
+		effect.set(this.#origin, origin);
+		effect.set(this.#snapshot, snapshot);
 	}
 
 	#runOpenings(effect: Effect): void {

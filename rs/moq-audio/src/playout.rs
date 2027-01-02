@@ -642,7 +642,18 @@ impl<O: Output> Playout<O> {
 					}
 				};
 				consumer.fold();
-				let read = read?;
+				let read = match read {
+					Ok(read) => read,
+					Err(err) => {
+						received.lock().push(Received {
+							audio: Duration::ZERO,
+							item: None,
+							delay: bound_delay(consumer.delay()),
+							queued: consumer.arrival().unwrap_or_else(Instant::now),
+						});
+						return Ok::<_, Error>((resume, Some(err)));
+					}
+				};
 				let read = match (read, control.end()) {
 					(Some(Read::Frame(frame)), Some(end)) => {
 						let frame = clipped(frame, end, sample_rate, stride)?;
@@ -735,7 +746,7 @@ impl<O: Output> Playout<O> {
 				});
 				if ended {
 					// A switch point no frame passed is still where the timeline was last heard.
-					return Ok::<_, Error>(resume);
+					return Ok::<_, Error>((resume, None));
 				}
 			}
 		};
@@ -1084,7 +1095,7 @@ impl<O: Output> Playout<O> {
 
 		// Run both until playback finishes, which outlasts the receiver unless the window closes on what
 		// the receiver already queued, or until either fails.
-		let (mut unpassed, mut tail) = (None, None);
+		let (mut unpassed, mut receive_err, mut tail) = (None, None, None);
 		{
 			let mut receive = std::pin::pin!(receive);
 			let mut play = std::pin::pin!(play);
@@ -1092,7 +1103,9 @@ impl<O: Output> Playout<O> {
 				if unpassed.is_none()
 					&& let Poll::Ready(result) = waiter.poll_future(receive.as_mut())
 				{
-					unpassed = Some(result?);
+					let (resume, err) = result?;
+					unpassed = Some(resume);
+					receive_err = err;
 				}
 				if tail.is_none()
 					&& let Poll::Ready(result) = waiter.poll_future(play.as_mut())
@@ -1123,6 +1136,37 @@ impl<O: Output> Playout<O> {
 			None
 		};
 		drop(role);
+		if let Some(err) = receive_err
+			&& !control.0.read().retired
+		{
+			let buffered = sink.buffered();
+			if !buffered.is_zero() {
+				let mut sleep = std::pin::pin!(kio::clock::sleep(buffered));
+				let mut retired = std::pin::pin!(control.0.wait(|control| {
+					if control.retired {
+						Poll::Ready(())
+					} else {
+						Poll::Pending
+					}
+				}));
+				kio::wait(|waiter| {
+					if waiter.poll_future(sleep.as_mut()).is_ready() || waiter.poll_future(retired.as_mut()).is_ready()
+					{
+						Poll::Ready(())
+					} else {
+						Poll::Pending
+					}
+				})
+				.await;
+			}
+			if !control.0.read().retired {
+				if !sink.buffered().is_zero() {
+					let _ = kio::clock::timeout(sink.buffered() + Duration::from_secs(1), sink.finish()).await;
+				}
+				drop(hold);
+				return Err(err);
+			}
+		}
 		// A replacement that wrote nothing hands on the switch point it inherited.
 		let end = end.or(unpassed.unwrap_or(resume));
 		let wrote_all = control

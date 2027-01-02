@@ -372,6 +372,8 @@ impl<O: Output> Video<O> {
 			// Whether the track finished with its last picture lasting to the window's end, which the
 			// clock has yet to pass.
 			let mut finished = false;
+			// Track error deferred until decode drains already-buffered encoded pictures.
+			let mut receive_err = None;
 
 			loop {
 				// Stop reading while media queued behind the front segment arrived more
@@ -421,7 +423,13 @@ impl<O: Output> Video<O> {
 					Some(read)
 				} else {
 					let read = tokio::select! {
-						read = track.read(), if !finished => read?,
+						read = track.read(), if !finished => match read {
+							Ok(read) => read,
+							Err(err) => {
+								receive_err = Some(err);
+								None
+							}
+						},
 						Ok(next) = delay_changed(&self.delay, encoder) => {
 							encoder = next;
 							target(encoder);
@@ -462,7 +470,8 @@ impl<O: Output> Video<O> {
 				// A finished track that filled its window leaves it at the end, as an open one does. Only
 				// one that finished sooner leaves the rest to another rendition.
 				if read.is_none()
-					&& !window && let Some((last, end)) = last.zip(declared_end)
+					&& !window && receive_err.is_none()
+					&& let Some((last, end)) = last.zip(declared_end)
 					&& last.saturating_add(step.unwrap_or_default().max(DECODE_AHEAD)) >= end
 				{
 					finished = true;
@@ -577,7 +586,7 @@ impl<O: Output> Video<O> {
 					break;
 				}
 			}
-			Ok::<_, anyhow::Error>(window)
+			Ok::<_, anyhow::Error>((window, receive_err))
 		};
 		let decode = async {
 			let mut between_segments = false;
@@ -796,7 +805,10 @@ impl<O: Output> Video<O> {
 			}
 			Ok::<_, anyhow::Error>(())
 		};
-		let (window, ()) = tokio::try_join!(receive, decode)?;
+		let ((window, receive_err), ()) = tokio::try_join!(receive, decode)?;
+		if let Some(err) = receive_err {
+			return Err(err.into());
+		}
 		Ok(window)
 	}
 }

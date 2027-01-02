@@ -391,9 +391,19 @@ export class Player {
 			this.sync.pause(parked);
 			if (resumed) this.#rewind.resume();
 		});
-		const identity = this.#signals.computed((effect) => effect.get(effect.get(playing).out.active)?.closed);
+		const identity = this.#signals.computed((effect) => {
+			const active = effect.get(effect.get(playing).out.active);
+			return active?.identity ?? active?.closed;
+		});
+		let dvrIdentity: unknown;
 		this.#signals.run((effect) => {
-			if (effect.get(mode) !== "dvr" || !effect.get(identity)) return;
+			if (effect.get(mode) !== "dvr") {
+				dvrIdentity = undefined;
+				return;
+			}
+			const current = effect.get(identity);
+			if (!current || dvrIdentity === current) return;
+			dvrIdentity = current;
 			this.sync.reset();
 			this.#caught.set(undefined);
 		});

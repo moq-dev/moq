@@ -107,7 +107,11 @@ export class Renderer {
 			frame: this.decoder.out.frame,
 			display: this.decoder.out.display,
 			presentation: new Derived(
-				[this.decoder.source.out.catalog, this.decoder.out.interlaced, this.decoder.still],
+				[
+					this.decoder.catalog ?? this.decoder.source.out.catalog,
+					this.decoder.out.interlaced,
+					this.decoder.still,
+				],
 				(catalog, interlaced, still) =>
 					still ? {} : { rotation: catalog?.rotation, flip: catalog?.flip, interlaced },
 			),

@@ -61,13 +61,16 @@ pub(super) enum Switch {
 	/// The receive estimate moved so that another rendition is the best it funds, so only one
 	/// ranked above the rendition playing under the new budget is better.
 	Bandwidth,
+	/// The same broadcast identity reconnected over a new session, so open a fresh rendition on
+	/// the new source while the old session's buffered media finishes draining.
+	Reconnect,
 }
 
 impl Switch {
 	/// Whether the rendition playing is still on its track, so its end is a finish: only a move
-	/// left it.
+	/// or a reconnect left it.
 	fn keeps_track(self) -> bool {
-		self != Self::Move
+		!matches!(self, Self::Move | Self::Reconnect)
 	}
 }
 
@@ -311,19 +314,19 @@ impl<D, O> Half<D, O> {
 	}
 
 	/// Give up the rendition being picked, which found nothing to open or is no longer wanted.
-	/// A turn's or an upgrade's switch ends with it, keeping what plays; a move's stays wanted,
-	/// so the next snapshot tries again.
+	/// A turn's or an upgrade's switch ends with it, keeping what plays; a move's or reconnect's
+	/// stays wanted, so the next snapshot tries again.
 	pub(super) fn give_up(&mut self) {
 		self.phase = match self.take() {
 			Phase::Idle { .. } => Phase::Idle { opening: None },
 			Phase::Switching { running, switch, .. } if switch.keeps_track() => Phase::Playing { running },
 			Phase::Switching {
 				running,
-				switch: Switch::Move,
+				switch: switch @ (Switch::Move | Switch::Reconnect),
 				..
 			} => Phase::Switching {
 				running,
-				switch: Switch::Move,
+				switch,
 				opening: None,
 			},
 			Phase::Stopping { task, .. } => Phase::Stopping { task, opening: None },
@@ -411,9 +414,33 @@ impl<D, O> Half<D, O> {
 		};
 	}
 
+	/// The same broadcast identity reconnected, so pick a fresh rendition on the new session while
+	/// what is draining plays on.
+	pub(super) fn reconnect(&mut self) {
+		self.read = Read::Unread;
+		self.join = Join::Continue;
+		self.phase = match self.take() {
+			Phase::Playing { running } | Phase::Switching { running, .. } => Phase::Switching {
+				running,
+				switch: Switch::Reconnect,
+				opening: None,
+			},
+			Phase::Idle { .. } => Phase::Idle { opening: None },
+			Phase::Stopping { task, .. } => Phase::Stopping { task, opening: None },
+			Phase::Retiring { running, .. } => Phase::Retiring { running, next: None },
+		};
+	}
+
 	/// Pick again from the snapshot on hand, as when the viewport changed under a pick.
 	pub(super) fn repick(&mut self) {
 		self.read = Read::Unread;
+	}
+
+	/// Treat the next pick as continuing a timeline that already played.
+	pub(super) fn set_continue(&mut self) {
+		if self.join == Join::Cold {
+			self.join = Join::Continue;
+		}
 	}
 
 	/// The catalog moved the rendition, which now plays out what it holds and ends, dropping any
@@ -431,15 +458,15 @@ impl<D, O> Half<D, O> {
 		retired
 	}
 
-	/// Retire the rendition an upgrade replaces, handing the half to `next`, its replacement
-	/// already opened, once it has played out what it holds. Returns whether it was upgrading,
-	/// and so is told to retire now; otherwise `next` is dropped.
+	/// Retire the rendition an upgrade or reconnect replaces, handing the half to `next`, its
+	/// replacement already opened, once it has played out what it holds. Returns whether it was
+	/// upgrading or reconnecting, and so is told to retire now; otherwise `next` is dropped.
 	pub(super) fn hand_over(&mut self, next: O) -> bool {
 		let mut retired = false;
 		self.phase = match self.take() {
 			Phase::Switching {
 				running,
-				switch: Switch::Upgrade,
+				switch: Switch::Upgrade | Switch::Reconnect,
 				..
 			} => {
 				retired = true;
@@ -518,6 +545,13 @@ pub(super) struct Playback {
 }
 
 impl Playback {
+	/// The same broadcast identity reconnected over a new session, so tracks that failed when the
+	/// old session dropped are available again.
+	pub(super) fn reconnected(&mut self) {
+		self.failed.clear();
+		self.catalog_ended = false;
+	}
+
 	/// Hold onto a snapshot, which may not be read until a track ends.
 	pub(super) fn received(&mut self, snapshot: catalog::hang::Catalog) {
 		self.snapshots += 1;

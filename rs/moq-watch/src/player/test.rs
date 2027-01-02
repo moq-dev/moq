@@ -25,6 +25,7 @@ const GOP: u64 = 10;
 use super::fakes::Fakes;
 
 mod delayed;
+mod session_loss;
 
 /// A broadcast at `room`, announced, with its catalog.
 fn publish(origin: &moq_net::origin::Producer) -> (moq_net::origin::Route, catalog::Producer) {

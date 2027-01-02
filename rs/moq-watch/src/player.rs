@@ -330,7 +330,7 @@ impl Shared {
 			}
 			Event::Online(source) => self.update(|state| {
 				let identity = source.broadcast().info().identity.clone();
-				if identity != state.broadcast_identity {
+				if identity.is_none() || identity != state.broadcast_identity {
 					state.identity_generation += 1;
 					state.broadcast_identity = identity;
 				}
