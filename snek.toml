@@ -1,27 +1,11 @@
-# The Rattle workspace: what every crate under rattle/ shares. Each crate has a snek.toml of its own.
-crates_dir = "rattle"
+# Each crate under rattle/ has its own snek.toml.
 repository = "moq-dev/moq"
 
-# The public store holding the standard library and each crate's proven MIR, by hash. Reads need no login.
-mir_url = "https://mir.moq.dev"
+# Public, content-addressed store for the proven MIR. Reads need no login.
+mir-url = "https://mir.moq.dev"
 
-# The `snek` release that checks them. .github/actions/snek installs it outside the dev shell, so
-# bump this with its SHA256SUMS, the `rattle2` input in flake.nix, and [rattle] below, which is
-# that release's own.
+# Use this release's bundled Rattle compiler, standard library and manifest pins.
+# Bump with .github/actions/snek/SHA256SUMS and the rattle2 flake input.
 [upstream.snek]
-url = "https://github.com/kixel-ai/rattle2"
-pins = { "snek-v0.2.0" = "b8be3f3bb5951f0e482e4121be6db2e2745bc4f5" }
-
-# The Rattle that proves them.
-[rattle]
-commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
-
-# Each proving host's compiler and proven standard library. Every crate's mir/sources.sha256
-# attests all of them, so either host writes the same records.
-[rattle.hosts.x86_64-linux]
-compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
-stdlib = "ed0eff63bc4401008137d0b09a4d79fef21ee8188d606429ac89f46112bdb6aa"
-
-[rattle.hosts.aarch64-linux]
-compiler = "26943cbedefc84d665db0a9440f908d2c5ba12fa1db990ce7d9839179cf78327"
-stdlib = "65942464a24bdfb82a41ad47abd37f12975e04d738e6b1383d905aec8e779a9d"
+url = "https://github.com/kixel-ai/snek"
+pins = { "snek-v0.3.0" = "d365086ff6a24bdb2ec04ad92686643d0d7663aa" }

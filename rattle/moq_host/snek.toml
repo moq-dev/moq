@@ -27,6 +27,8 @@ deps = [
 ]
 
 [rs]
+no-interp-reason = "Rust tests connect origins, sessions and tracks to each other and to moq-net peers."
+
 # What safe Rust can call.
 exports = [
     "moq_host::cast::impl-Cast::accept",

@@ -22,6 +22,8 @@ deps = [
 
 # The Rust that `snek rs` makes of its MIR.
 [rs]
+no-interp-reason = "Rust tests connect Node and Tap instances and vary stream delivery order."
+
 # What safe Rust can call.
 exports = [
     "lite08_cases::node::impl-Node::close",

@@ -1366,6 +1366,7 @@ esac
             ("snek.toml", ""),
             ("sh/rattle.sh", ""),
             ("sh/rattle-rust.sh", ""),
+            ("rattle/build.rs", ""),
             ("rattle/mid/ported.txt", ""),
             ("rs/pinned.rs", ""),
             ("rs/moq-net/src/client.rs", ""),
@@ -1415,6 +1416,7 @@ esac
             ("rattle/README.md", None, []),
             ("snek.toml", "", everything),
             ("sh/rattle-rust.sh", "", everything),
+            ("rattle/build.rs", "", everything),
             ("flake.nix", "", everything),
         ):
             with self.subTest(path=path):

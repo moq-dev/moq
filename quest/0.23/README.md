@@ -14,7 +14,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
 - **Wave 1 (Core Model, Wire, & Relay/Auth/Tokio)**: `moq-net-redesign/*` (clean-slate
   native-Rattle `moq-net` + `moq-wire*` + `moq-lite-08` unified streaming
   `SUBSCRIBE` redesign across Rust and JS, including
-  `cutover-rs`, `bump-snek-v0-3-0`, and `cutover-js`;
+  `cutover-rs`, [Snek 0.3.0](https://github.com/moq-dev/moq/pull/15179), and `cutover-js`;
   `moq-auth-rattle` cutovers live in [0.24](/quest/0.24/moq-auth-rattle/README.md)), `origin-scope/*` (with settled `origin::View`,
   listing options, `RouteMeta`, and route-drop closes broadcast),
   `path-rtt/*` (non-ranking `min_rtt` + `hops` across `ROUTE`/`CLAIM`/`ANNOUNCE`,
