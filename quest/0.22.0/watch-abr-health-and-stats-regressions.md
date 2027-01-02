@@ -39,5 +39,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Apply connection bandwidth changes arriving during a viewport turn in moq-watch](/quest/0.22.0/watch-bandwidth-change-during-turn.md) - sibling `moq-watch` ABR quest
 - [#15185](https://github.com/moq-dev/moq/pull/15185), [#15191](https://github.com/moq-dev/moq/pull/15191), [#15209](https://github.com/moq-dev/moq/pull/15209), [#15245](https://github.com/moq-dev/moq/pull/15245) - source PRs audited
