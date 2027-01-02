@@ -5,16 +5,20 @@ import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { readFinish } from "../../js-native/finish";
+import { FINISH_EVENT } from "./contract";
 
 /** How long the publisher keeps its finished broadcast up for the late readers. */
 const LINGER = Duration.millis(10_000);
 
-interface State {
+export interface FinishState {
 	ready: boolean;
 	ended: boolean;
 	lingerUs?: number;
 	result?: string;
 	error?: string;
+}
+
+interface Control {
 	read(): void;
 	acknowledge(): void;
 	close(): void;
@@ -22,7 +26,7 @@ interface State {
 
 declare global {
 	interface Window {
-		interopFinish?: State;
+		interopFinish?: Control;
 	}
 }
 
@@ -44,9 +48,11 @@ export function finish(
 	});
 	const origin = new Moq.Origin.Producer();
 	let connection: Moq.Connection.Session | undefined;
-	const state: State = {
-		ready: false,
-		ended: false,
+	const state: FinishState = { ready: false, ended: false };
+	const report = (update: Partial<FinishState>) => {
+		console.debug(FINISH_EVENT + JSON.stringify(Object.assign(state, update)));
+	};
+	window.interopFinish = {
 		read: () => releaseRead(),
 		acknowledge: () => releaseAck(),
 		close: () => {
@@ -54,7 +60,6 @@ export function finish(
 			origin.close();
 		},
 	};
-	window.interopFinish = state;
 	void (async () => {
 		connection = await Moq.Connection.connect({
 			url: new URL(url),
@@ -64,9 +69,9 @@ export function finish(
 			...(version ? { versions: [version] } : {}),
 		});
 		if (role === "finish-subscribe") {
-			state.ready = true;
+			report({ ready: true });
 			await read;
-			state.result = await readFinish(origin, path, frames, Duration.millis(timeout));
+			report({ result: await readFinish(origin, path, frames, Duration.millis(timeout)) });
 			return;
 		}
 		const broadcastRoute = origin.route(Moq.Path.from(path), { hidden: true });
@@ -134,8 +139,7 @@ export function finish(
 		catalog.finish();
 		broadcastRoute.announce();
 		// Keep the finished broadcast up for the late readers, then take it offline.
-		state.lingerUs = LINGER.asMicros();
-		state.ready = true;
+		report({ ready: true, lingerUs: LINGER.asMicros() });
 		await sleep(LINGER);
 		broadcast.close();
 		const healthRoute = origin.route(Moq.Path.from(`${path}.health`), { hidden: true });
@@ -150,11 +154,11 @@ export function finish(
 		healthTrack.finish();
 		healthTrack.close();
 		healthRoute.announce();
-		state.ended = true;
+		report({ ended: true });
 		await ack;
 		health.close();
-		state.result = "finish acknowledged";
+		report({ result: "finish acknowledged" });
 	})().catch((error) => {
-		state.error = error instanceof Error ? error.message : String(error);
+		report({ error: error instanceof Error ? error.message : String(error) });
 	});
 }

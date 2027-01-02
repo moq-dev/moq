@@ -673,7 +673,7 @@ pub unsafe fn parse_slice<'a, T>(data: *const T, size: usize) -> Result<&'a [T],
 }
 
 /// Validate an uninitialized C out-parameter without creating a reference to it.
-pub unsafe fn out_ptr<T>(dst: *mut T) -> Result<*mut T, Error> {
+pub fn out_ptr<T>(dst: *mut T) -> Result<*mut T, Error> {
 	if dst.is_null()
 		|| !(dst as usize).is_multiple_of(std::mem::align_of::<T>())
 		|| (dst as usize).checked_add(std::mem::size_of::<T>()).is_none()
@@ -692,7 +692,7 @@ pub unsafe fn out_array<T>(dst: *mut T, count: usize) -> Result<*mut T, Error> {
 		.checked_mul(std::mem::size_of::<T>())
 		.filter(|bytes| *bytes <= isize::MAX as usize)
 		.ok_or(Error::InvalidPointer)?;
-	let dst = unsafe { out_ptr(dst)? };
+	let dst = out_ptr(dst)?;
 	if (dst as usize).checked_add(bytes).is_none() {
 		return Err(Error::InvalidPointer);
 	}
@@ -829,10 +829,10 @@ mod tests {
 
 	#[test]
 	fn writable_out_pointers_reject_null_and_misaligned_storage() {
-		assert!(unsafe { out_ptr::<u64>(std::ptr::null_mut()) }.is_err());
-		assert!(unsafe { out_ptr::<bool>(std::ptr::null_mut()) }.is_err());
+		assert!(out_ptr::<u64>(std::ptr::null_mut()).is_err());
+		assert!(out_ptr::<bool>(std::ptr::null_mut()).is_err());
 		let unaligned = std::ptr::dangling::<u8>().wrapping_add(1).cast::<u64>();
-		assert!(unsafe { out_ptr(unaligned.cast_mut()) }.is_err());
+		assert!(out_ptr(unaligned.cast_mut()).is_err());
 		assert!(unsafe { out_array::<u64>(std::ptr::null_mut(), 0) }.is_ok());
 		assert!(unsafe { out_array::<u64>(std::ptr::null_mut(), usize::MAX) }.is_err());
 	}
@@ -840,12 +840,12 @@ mod tests {
 	#[test]
 	fn out_pointer_writes_uninitialized_storage_only_after_validation() {
 		let mut storage = std::mem::MaybeUninit::<u64>::uninit();
-		let dst = unsafe { out_ptr(storage.as_mut_ptr()) }.unwrap();
+		let dst = out_ptr(storage.as_mut_ptr()).unwrap();
 		unsafe { dst.write(42) };
 		assert_eq!(unsafe { storage.assume_init() }, 42);
 
 		let mut present = std::mem::MaybeUninit::<bool>::uninit();
-		let dst = unsafe { out_ptr(present.as_mut_ptr()) }.unwrap();
+		let dst = out_ptr(present.as_mut_ptr()).unwrap();
 		unsafe { dst.write(true) };
 		assert!(unsafe { present.assume_init() });
 	}

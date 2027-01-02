@@ -54,18 +54,27 @@ fn admitting(case: Case) -> Admitting {
 }
 
 /// Times from the barrier's release to the last worker's finish, leaving thread spawn out.
-#[bench(args = cases(), setup = admitting, items = |case: Case| case.workers)]
+#[bench(self_timed, args = cases(), setup = admitting, items = |case: Case| case.workers)]
 fn server_admission(input: &Admitting, iterations: Iterations) -> Duration {
+	let count = iterations.remaining();
+	let mut iterations = Some(iterations);
 	let barrier = Barrier::new(input.workers + 1);
 	std::thread::scope(|scope| {
 		let barrier = &barrier;
 		let handles: Vec<_> = (0..input.workers)
 			.map(|_| {
 				let admission = &input.admission;
+				let owned = iterations.take();
 				scope.spawn(move || {
 					barrier.wait();
-					for _ in iterations {
-						drop(std::hint::black_box(admission.enter()));
+					if let Some(iterations) = owned {
+						for _ in iterations {
+							drop(std::hint::black_box(admission.enter()));
+						}
+					} else {
+						for _ in 0..count {
+							drop(std::hint::black_box(admission.enter()));
+						}
 					}
 				})
 			})

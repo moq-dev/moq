@@ -1299,3 +1299,36 @@ async fn write_banks_the_frames_that_reached_the_group() {
 	// One frame is still a start, so the rendition reads as encoding.
 	assert!(cursor.try_next().expect("edge").encoding);
 }
+
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn fetch_logs_codec_failure_before_refusal_wakes_the_reader() {
+	use std::sync::OnceLock;
+	struct Reader(OnceLock<bool>);
+	impl std::task::Wake for Reader {
+		fn wake(self: Arc<Self>) {
+			let _ = self
+				.0
+				.set(logs_contain("transcode fetch failed") && logs_contain("missing-test-codec"));
+		}
+	}
+
+	let (mut rung, source, _retire) = idle_rung();
+	rung.media.transcode.decoder.backend = moq_video::decode::Backend::Named("missing-test-codec".into());
+	let video = source_track(&source);
+	media_group(&video, Open::Append, frames(0, 1)).finish().unwrap();
+	let track = output_track(media());
+	let fills = track.requests();
+	let mut request = track.consume().fetch_group(0, None);
+	let reader = Arc::new(Reader(OnceLock::new()));
+	let waiter = kio::Waiter::new(reader.clone().into());
+	assert!(kio::Task::poll(&mut *request, &waiter).is_pending());
+	let fill = fills.requested_fill().await.unwrap().unwrap();
+	let err = fetch(&rung, &fill, 0, &Semaphore::new(1)).await.unwrap_err();
+	assert!(err.to_string().contains("missing-test-codec"), "{err}");
+	assert!(request.await.is_err());
+	assert!(
+		reader.0.get() == Some(&true),
+		"the first reader woke before the codec error was logged"
+	);
+}

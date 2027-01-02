@@ -38,7 +38,7 @@ export type FixtureState = {
 	audioState: AudioContextState;
 	/** True once the broadcast is announced with both a video and an audio config in its catalog. */
 	ready: boolean;
-	/** The page's `Date.now()` when {@link ready} first held, so a driver can time from it without its poll lag. */
+	/** The page's `Date.now()` when {@link ready} first held, so a driver can time from it without report delivery lag. */
 	readyAt?: number;
 	/** True while a subscriber is pulling video, i.e. the encoder's demand gate is open. */
 	videoActive: boolean;
@@ -374,6 +374,8 @@ export function publish(commands: Partial<InteropControl>): void {
 
 /** Prefix of the console line carrying each player {@link Sample} to the driver. */
 export const SAMPLE_EVENT = "__moqInteropSample:";
+export const RESOURCES_EVENT = "__moqInteropResources:";
+export const FINISH_EVENT = "__moqInteropFinish:";
 
 /**
  * Prefix of the console line carrying the fixture's {@link FixtureState}, or `null` once it closes.

@@ -91,17 +91,26 @@ fn logging(case: Case) -> Logging {
 impl Logging {
 	/// Time `work` on every thread at once, each in a connection span of its own.
 	fn time(&self, iterations: Iterations, work: impl Fn(&tracing::Span) + Sync) -> Duration {
+		let count = iterations.remaining();
+		let mut iterations = Some(iterations);
 		let start = Barrier::new(self.threads + 1);
 		thread::scope(|scope| {
 			let threads: Vec<_> = (0..self.threads)
 				.map(|id| {
 					let (start, work) = (&start, &work);
+					let owned = iterations.take();
 					scope.spawn(move || {
 						let _guard = tracing::dispatcher::set_default(&self.dispatch);
 						let span = tracing::info_span!("conn", id, remote = "192.0.2.1:4443", path = "demo");
 						start.wait();
-						for _ in 0..iterations.get() {
-							work(&span);
+						if let Some(iterations) = owned {
+							for _ in iterations {
+								work(&span);
+							}
+						} else {
+							for _ in 0..count {
+								work(&span);
+							}
 						}
 					})
 				})
@@ -116,19 +125,19 @@ impl Logging {
 	}
 }
 
-#[bench(args = cases(), setup = logging)]
+#[bench(self_timed, args = cases(), setup = logging)]
 fn log_poll(logging: &Logging, iterations: Iterations) -> Duration {
 	logging.time(iterations, |span| drop(std::hint::black_box(span.enter())))
 }
 
-#[bench(args = cases(), setup = logging)]
+#[bench(self_timed, args = cases(), setup = logging)]
 fn log_line(logging: &Logging, iterations: Iterations) -> Duration {
 	logging.time(iterations, |span| {
 		span.in_scope(|| tracing::info!(version = "moq-lite-07", transport = "quic", "negotiated"));
 	})
 }
 
-#[bench(args = cases(), setup = logging)]
+#[bench(self_timed, args = cases(), setup = logging)]
 fn log_refused(logging: &Logging, iterations: Iterations) -> Duration {
 	logging.time(iterations, |_| tracing::debug!(version = "moq-lite-07", "refused"))
 }

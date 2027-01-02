@@ -19,6 +19,7 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
+import { race } from "@moq/signals";
 import { format, joined, arrivals as readArrivals } from "./capture.ts";
 import type { Arrival } from "./schema.ts";
 
@@ -27,6 +28,9 @@ const MAX_DELAY = Duration.millis(10_000);
 
 /** What the recorder has, until the driver drains it. */
 export type Recorder = {
+	/** Each milestone wakes on failure too, so the driver can report the cause immediately. */
+	subscribed: Promise<void>;
+	firstArrival: Promise<void>;
 	/** Arrivals since the last drain, `at` on this page's `performance.now()`. */
 	drain(): Arrival[];
 	/** The session and rendition, once subscribed. */
@@ -49,14 +53,20 @@ const required = (name: string): string => {
 };
 
 const arrivals: Arrival[] = [];
+const subscribed = Promise.withResolvers<void>();
+const firstArrival = Promise.withResolvers<void>();
 let info: ReturnType<Recorder["info"]>;
 let failure: string | undefined;
 const fail = (err: unknown) => {
 	failure ??= err instanceof Error ? err.message : String(err);
+	subscribed.resolve();
+	firstArrival.resolve();
 	console.error("recorder:", failure);
 };
 
 globalThis.recorder = {
+	subscribed: subscribed.promise,
+	firstArrival: firstArrival.promise,
 	drain: () => arrivals.splice(0, arrivals.length),
 	info: () => info,
 	error: () => failure,
@@ -74,8 +84,17 @@ async function record(): Promise<void> {
 		rtt = rtt === null ? sample : Math.min(rtt, sample);
 	});
 
-	const request = origin.request(Moq.Path.from(required("broadcast")));
-	const broadcast = await request.broadcast();
+	// A local catalog can exist before the relay sees the publisher. Follow through that gap.
+	const request = origin.follow(Moq.Path.from(required("broadcast")));
+	let broadcast = request.active.peek();
+	while (!broadcast) {
+		await race([request.active.changed(), request.closed, connection.closed]);
+		const ended = connection.closed.peek();
+		if (ended !== undefined) throw ended ?? new Error("session closed before announcement");
+		const closed = request.closed.peek();
+		if (closed !== undefined) throw closed ?? new Error("broadcast follower closed");
+		broadcast = request.active.peek();
+	}
 
 	let root: Catalog.Root | undefined;
 	for await (const { value: update } of Catalog.watch(broadcast)) {
@@ -102,6 +121,7 @@ async function record(): Promise<void> {
 		},
 		config,
 	};
+	subscribed.resolve();
 	const tuned = Promise.withResolvers<void>();
 	joined(track, tuned.promise)
 		.then((n) => {
@@ -114,7 +134,10 @@ async function record(): Promise<void> {
 		if (!group) throw new Error("the track ended");
 		tuned.resolve();
 		(async () => {
-			for await (const arrival of readArrivals(group, { decoder, config })) arrivals.push(arrival);
+			for await (const arrival of readArrivals(group, { decoder, config })) {
+				arrivals.push(arrival);
+				firstArrival.resolve();
+			}
 		})().catch(fail);
 	}
 }

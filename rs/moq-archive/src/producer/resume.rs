@@ -278,10 +278,11 @@ async fn load_track<S: ObjectStore>(shared: &Shared<S>, dir: &Path) -> Result<Re
 	let next = match objects.last() {
 		Some(&Newest { start, size }) => {
 			let path = crate::path::push(dir, &start.name()?)?;
-			let _charge = shared
-				.charge(size.min(PART) as usize)
-				.await
-				.ok_or_else(|| Error::Store(format!("finish interrupted resume before reading {path}")))?;
+			let _charge = shared.charge(size.min(PART) as usize).await.ok_or_else(|| {
+				Error::Source(format!(
+					"Finisher::finish interrupted resume while waiting for memory to read {path}"
+				))
+			})?;
 			let table = summary(store, &path, size, timed).await?;
 			if table.start != start {
 				return Err(Error::Path(path.to_string()));

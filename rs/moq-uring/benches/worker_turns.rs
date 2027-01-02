@@ -203,19 +203,19 @@ mod request_reply {
 		}
 	}
 
-	/// Runs `rounds` request/reply rounds as one task, timing the worker until it completes, and
+	/// Runs `iterations` request/reply rounds as one task, timing the worker until it completes, and
 	/// records the worker's counter deltas over them.
 	#[expect(
 		clippy::disallowed_methods,
 		clippy::disallowed_types,
 		reason = "the benchmark times itself on the host clock"
 	)]
-	pub fn rounds(fixture: &mut Fixture, rounds: u64) -> Duration {
+	pub fn rounds(fixture: &mut Fixture, iterations: swole::Iterations) -> Duration {
 		let mut running = std::mem::take(&mut fixture.streams);
 		let mut answer = std::mem::take(&mut fixture.reply);
 		let done = fixture.completed.clone();
 		fixture.handle.spawn(async move {
-			for _ in 0..rounds {
+			for _ in iterations {
 				for (send, _) in &mut running {
 					send.write_all(&[0xa5; 64][..]).await.expect("request");
 				}
@@ -247,12 +247,13 @@ mod request_reply {
 /// Requests and replies, timing each run of rounds as one task.
 #[cfg(all(uring, feature = "quic"))]
 #[bench(
+	self_timed,
 	args = request_reply::cases(),
 	setup = request_reply::fixture,
 	bytes = |case: request_reply::Case| case.connections * (64 + case.bytes),
 )]
 fn worker_request_reply(fixture: &mut request_reply::Fixture, iterations: swole::Iterations) -> std::time::Duration {
-	request_reply::rounds(fixture, iterations.get())
+	request_reply::rounds(fixture, iterations)
 }
 
 /// Compare the same transport method before and after Local's thread guard.
