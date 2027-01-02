@@ -11,6 +11,7 @@ build = "../build.rs"
 
 [lib]
 name = "lite07_cases"
+test = false
 doctest = false
 
 [dev-dependencies]
@@ -19,3 +20,7 @@ bytes = "1"
 kio = { path = "../../rs/kio", features = ["sim"] }
 moq-net = { path = "../../rs/moq-net" }
 serde_json = "1"
+
+# Share the optimized compressor with moq_host.
+[profile.dev.package.zlib-rs]
+opt-level = 3

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Upgrade the five active standalone `rattle/*_cases` Cargo workspaces (`rattle/bridge_cases`, `rattle/cache_cases`, `rattle/lite08_cases`, `rattle/live_cases`, and `rattle/route_cases`) from `klaw 0.7`/`0.8` to `0.9.0`, adopting incremental `History::init`/`step` across all five harnesses and heterogeneous `Tasks<'a>` (`TaskHandle`, `offer_cancels_into`) in `rattle/live_cases`, and remove the unused `klaw` dev-dependency and `[profile.dev.package.klaw]` from `rattle/ietf_cases/Cargo.toml`.
+Upgrade the five active standalone `rattle/*_cases` Cargo workspaces (`rattle/bridge_cases`, `rattle/cache_cases`, `rattle/lite08_cases`, `rattle/live_cases`, and `rattle/route_cases`) from `klaw 0.8` to `0.9.0`, adopting incremental `History::init`/`step` across all five harnesses and heterogeneous `Tasks<'a>` (`TaskHandle`, `offer_cancels_into`) in `rattle/live_cases`, and remove the unused `klaw` dev-dependency and `[profile.dev.package.klaw]` from `rattle/ietf_cases/Cargo.toml`.
 
 Non-goals: upgrading the root workspace `Cargo.toml` pin (handled in parallel by [Upgrade workspace to klaw 0.9.0 and adopt new 0.9 APIs](/quest/0.23.x/klaw-0-9.md)), changing any Rattle `.rt` sources or proofs, or making any public API or wire changes (every `rattle/*_cases` crate is a `publish = false` test workspace and `klaw` is dev-only).
 
@@ -16,7 +16,7 @@ Upstream references: [klaw v0.9.0 migration guide](https://github.com/kixel-ai/k
 
 Each `rattle/*_cases` directory is its own Cargo workspace with its own `Cargo.lock` run with `--locked` by `sh/rattle-rust.sh:27` (`just rattle-rust`):
 
-1. **`rattle/live_cases`** (`Cargo.toml:16`, `klaw = "0.7.0"` -> `"0.9.0"`; `tests/wakes.rs`, `#![cfg(not(miri))]`):
+1. **`rattle/live_cases`** (`Cargo.toml:19`, `klaw = "0.8"` -> `"0.9.0"`; `tests/wakes.rs`, `#![cfg(not(miri))]`):
    - Migrate `Turns<S>` (`tests/wakes.rs:294`) from `History::replay` + `ReplayCx` (`:14,:314`) to incremental `History::init(&self, &mut Rules) -> State` and `History::step(&self, state: State, event: &Event, cx: HistoryStep<'_, State>) -> Transition`, holding `tasks: Tasks<'static>`, `worker: Rc<RefCell<Worker<S>>>`, and `written: usize` directly in `State` so each step advances without replaying from step `0`.
    - Adopt `0.9.0` `Tasks<'a>` helpers: use `state.tasks.offer_cancels_into(...)` in `events()` (`:298-311`) to replace manual `taken: Vec<TaskStep>` collection + `offer_with_cancels`, handle `Tasks::spawn` returning `TaskHandle<()>` (`:334`), and refuse disabled `TaskStep`s via `cx.refuse()`.
    - Keep `.audit()` (`:395`), the `report.stats.refused == 0` assertion (`:398`), the two `.find(...)` reachability checks (`:401-411`), and the careless-reader negative control (`error.rule() == Some("Stranded")`, `:413-414`) intact.

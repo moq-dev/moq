@@ -11,6 +11,7 @@ build = "../build.rs"
 
 [lib]
 name = "moq_host"
+test = false
 doctest = false
 
 [dev-dependencies]
@@ -24,5 +25,9 @@ kio = { path = "../../rs/kio", features = ["sim"] }
 moq-net = { path = "../../rs/moq-net" }
 
 # A test deflates tens of megabytes.
-[profile.dev.package."*"]
+[profile.dev.package.zlib-rs]
 opt-level = 3
+
+# Speed up repeated replays while retaining debug assertions and overflow checks.
+[profile.dev.package.rattle-moq-host]
+opt-level = 1

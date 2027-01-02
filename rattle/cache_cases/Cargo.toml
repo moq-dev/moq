@@ -11,6 +11,7 @@ build = "../build.rs"
 
 [lib]
 name = "cache_cases"
+test = false
 doctest = false
 
 [dev-dependencies]
@@ -19,3 +20,7 @@ klaw = "0.8"
 # It searches many histories, each a replay.
 [profile.dev.package.klaw]
 opt-level = 3
+
+# Speed up repeated replays while retaining debug assertions and overflow checks.
+[profile.dev.package.rattle-cache-cases]
+opt-level = 1

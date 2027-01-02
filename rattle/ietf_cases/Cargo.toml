@@ -11,6 +11,7 @@ build = "../build.rs"
 
 [lib]
 name = "ietf_cases"
+test = false
 doctest = false
 
 [dev-dependencies]
@@ -20,4 +21,8 @@ klaw = "0.8"
 
 # It searches many histories, each a replay.
 [profile.dev.package.klaw]
+opt-level = 3
+
+# Share the optimized compressor with moq_host.
+[profile.dev.package.zlib-rs]
 opt-level = 3
