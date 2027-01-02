@@ -203,7 +203,7 @@ impl<O: Output> Media<O> {
 		let mut video: Half<Showing, Opening<'_, VideoReady<O::Decoder>>> = Half::default();
 		let mut audio: Half<Listening, Opening<'_, AudioReady>> = Half::default();
 		let mut backoff = Backoff::default();
-		// Whether the catalog dropped a cooldown since selection last could act on it.
+		// A turn or a removed cooldown needs another pick once bandwidth can steer again.
 		let mut reevaluate = false;
 		// When selection last acted on `backoff`, so a cooldown ending while it cannot is not lost.
 		let mut evaluated = kio::clock::now();
@@ -232,6 +232,8 @@ impl<O: Output> Media<O> {
 		video.set_enabled(controls.video());
 		audio.set_enabled(controls.audio());
 		let mut viewport = None;
+		// All candidates facing this way failed to open on the current snapshot.
+		let mut failed_turn = None;
 		// The claim on the connection's receive estimate, and the video budget it funds.
 		let mut bandwidth = Bandwidth::new(self.config.viewers.clone());
 		let mut budget = None;
@@ -513,6 +515,9 @@ impl<O: Output> Media<O> {
 									let report_skips = video.played || (playback.played && !audio.busy());
 									video_outcome.refused(&opened.rejected, report_skips);
 								}
+								if video.switching() == Some(Switch::Turn) {
+									failed_turn = viewport;
+								}
 								video_outcome.give_up(&mut video);
 							}
 						}
@@ -703,6 +708,8 @@ impl<O: Output> Media<O> {
 						} else if turned {
 							// The playing rendition is the wrong way round.
 							video.turn();
+							// Every exit, including a failed opening, must act on the latest budget.
+							reevaluate = true;
 						} else if switching == Some(Switch::Turn) {
 							// Turned back before the replacement was ready.
 							video.give_up();
@@ -726,6 +733,7 @@ impl<O: Output> Media<O> {
 						};
 						match snapshot.map(|timed| timed.value) {
 							Some(mut snapshot) => {
+								failed_turn = None;
 								// Warn while waiting for a readable update, before selection can hide entries.
 								if !playback.played {
 									let draft = skipped_draft(&snapshot);
@@ -889,16 +897,29 @@ impl<O: Output> Media<O> {
 			}
 			reported = playing;
 
-			// Claim only for the media downloading: the best rendition video would switch to, and
-			// the audio it covers.
+			// Do not immediately retry a failed turn as a bandwidth switch. Its preferred
+			// track would mask every change to the ladder that still plays.
+			if video.running().is_none() || failed_turn != viewport {
+				failed_turn = None;
+			}
+			let candidates = |video: &hang::catalog::Video, playback: &Playback| {
+				available(video, &source, playback, self.position(), video_reached, failed_turn)
+			};
+
+			// A cheaper viewport must not shrink the grant below what still plays, even
+			// if the turn fails and the old rendition keeps downloading.
 			if let Some(snapshot) = playback.latest() {
 				let audio_rate = audio_bitrate(snapshot, &audio, &source, &playback);
+				let running_name = video.running().map(|running| running.data.demand.name.as_str());
+				let running_bitrate = running_name
+					.and_then(|name| snapshot.video.renditions.get(name))
+					.and_then(|config| config.bitrate);
 				let claiming_video = playback.claiming(&video);
 				let ceiling = (claiming_video || audio_rate > 0).then(|| {
 					let arranged = match claiming_video {
 						true => arrange(
 							&snapshot.video,
-							available(&snapshot.video, &source, &playback, self.position(), video_reached),
+							candidates(&snapshot.video, &playback),
 							self.inputs.read().viewport,
 							false,
 							None,
@@ -906,7 +927,7 @@ impl<O: Output> Media<O> {
 						),
 						false => Vec::new(),
 					};
-					crate::select::ceiling(&arranged, claiming_video, audio_rate)
+					crate::select::ceiling(&arranged, running_bitrate, audio_rate)
 				});
 				bandwidth.claim(ceiling);
 				if !offline && bandwidth.grant() != granted {
@@ -919,7 +940,8 @@ impl<O: Output> Media<O> {
 				let steerable = video.steerable();
 				let evaluate = video.enabled()
 					&& (budget != previous
-						|| reevaluate || backoff.deadline(evaluated).is_some_and(|at| at <= kio::clock::now()));
+						|| (reevaluate && steerable)
+						|| backoff.deadline(evaluated).is_some_and(|at| at <= kio::clock::now()));
 				if evaluate {
 					// A dip counts even while a turn keeps selection from acting on it.
 					let now = kio::clock::now();
@@ -934,18 +956,11 @@ impl<O: Output> Media<O> {
 					}
 				}
 				if evaluate && steerable {
-					let available = available(&snapshot.video, &source, &playback, self.position(), video_reached);
+					let available = candidates(&snapshot.video, &playback);
 					let running = video.running().map(|running| running.track.clone());
 					let now = kio::clock::now();
 					reevaluate = false;
 					evaluated = now;
-					let running_bitrate = video.running().and_then(|running| {
-						snapshot
-							.video
-							.renditions
-							.get(&running.data.demand.name)
-							.and_then(|config| config.bitrate)
-					});
 					let mut ranked = arrange(
 						&snapshot.video,
 						available,
@@ -966,7 +981,6 @@ impl<O: Output> Media<O> {
 					let best = ranked.into_iter().next();
 					let best_track = best.as_ref().map(|(.., track)| track);
 					let best_bitrate = best.as_ref().and_then(|(_, config, _)| config.bitrate);
-					let running_name = video.running().map(|running| running.data.demand.name.as_str());
 					if let Some(name) = running_name {
 						// A switch for the budget that a turn or the catalog replaced left the rendition
 						// playing, so its mark is void.
@@ -1083,7 +1097,7 @@ impl<O: Output> Media<O> {
 					video.give_up();
 				} else {
 					playback.read(&mut video, turning || upgrading);
-					let available = available(&snapshot.video, &source, &playback, self.position(), video_reached);
+					let available = candidates(&snapshot.video, &playback);
 					let playing = video.running().map(|running| &running.track);
 					let mut candidates = arrange(&snapshot.video, available, orientation, turning, budget, playing);
 					if video.switching() == Some(Switch::Bandwidth)
@@ -1807,6 +1821,7 @@ fn available(
 	playback: &Playback,
 	position: Option<Duration>,
 	reached: Option<Duration>,
+	failed_turn: Option<Orientation>,
 ) -> Vec<VideoCandidate> {
 	let mut candidates = video
 		.enabled()
@@ -1814,6 +1829,9 @@ fn available(
 		.filter(|(_, _, reference)| playback.available(reference))
 		.collect();
 	window::select(&mut candidates, position, reached);
+	if failed_turn.is_some() {
+		candidates.retain(|(_, config, _)| crate::select::opposed(video, config, failed_turn));
+	}
 	candidates
 }
 

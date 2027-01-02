@@ -3,9 +3,10 @@ import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
-import { Path } from "@moq/net";
-import { Signal } from "@moq/signals";
+import { Bandwidth, Path } from "@moq/net";
+import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "../broadcast.ts";
+import { holdViewer } from "../viewer.ts";
 import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Source, type Target } from "./source.ts";
@@ -512,6 +513,58 @@ describe("Source rendition orientation", () => {
 		expect(source.out.track.peek()).toBe("wide");
 		source.close();
 	});
+
+	it.each(["failed", "abandoned", "completed"] as const)(
+		"funds the playing video during a turn (%s)",
+		async (end) => {
+			// Both boxes fit the wide rendition, so only orientation and bandwidth can change the pick.
+			const landscape = { width: 2560, height: 1920 };
+			const target = new Signal<Target>(landscape);
+			const estimate = new Signal<number | undefined>(10_000_000);
+			const viewers = new Bandwidth.Viewers(estimate);
+			const rate = new Signal<number | undefined>(undefined);
+			const { wide, "wide/360p": low, "tall/360p": tall } = renditions();
+			const source = new Source({ broadcast: mockBroadcast({ wide, low, tall }), target, rate });
+			const effect = new Effect();
+			const grant = holdViewer(effect, new Signal(viewers), source.out.ceiling);
+			effect.run((reader) => rate.set(reader.get(grant)));
+			try {
+				await waitFor(rate, (value) => value === 6_250_000);
+				expect(source.out.track.peek()).toBe("wide");
+				source.promoted("wide");
+				target.set({ width: 1920, height: 2560 });
+				await waitFor(source.out.track, (value) => value === "tall");
+				source.opening("tall");
+				await yieldNow();
+
+				const selected: (string | undefined)[] = [];
+				effect.cleanup(source.out.track.subscribe((id) => selected.push(id)));
+				if (end === "failed") {
+					const playback = source.playback.peek();
+					if (!playback) throw new Error("portrait was not opening");
+					source.fail({ path: Path.from("live"), id: "tall" }, playback, undefined);
+					await yieldNow();
+					expect(selected).toEqual(["wide"]);
+				} else if (end === "abandoned") {
+					estimate.set(1_000_000);
+					await yieldNow();
+					expect(rate.peek()).toBe(1_000_000);
+					target.set(landscape);
+					await yieldNow();
+					expect(selected).toEqual(["low"]);
+				} else {
+					expect(rate.peek()).toBe(5_000_000);
+					source.promoted("tall");
+					await yieldNow();
+					expect(rate.peek()).toBe(750_000);
+				}
+			} finally {
+				effect.close();
+				source.close();
+				viewers.close();
+			}
+		},
+	);
 
 	it("steps down within the orientation for the rate", async () => {
 		const source = new Source({
