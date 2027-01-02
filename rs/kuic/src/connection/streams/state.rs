@@ -2580,6 +2580,8 @@ mod tests {
 		server.max_data = server.data_sent;
 		let written = stream(&mut server, &mut pending, second).try_write(&mut &b"x"[..]);
 		assert_eq!(written, Poll::Pending);
+		// Sent bytes stay charged after a reset, so the limit stays spent.
+		server.write_frames(&mut Vec::new(), 0..1200, true, &mut frame::StreamMetaVec::new());
 		stream(&mut server, &mut pending, first).reset(0u32.into()).unwrap();
 		server.observe_credit(at(3), false);
 		stream(&mut server, &mut pending, second).reset(0u32.into()).unwrap();
@@ -2625,6 +2627,8 @@ mod tests {
 		let written = stream(&mut server, &mut pending, first).try_write(&mut &b"e"[..]);
 		assert_eq!(written, Poll::Pending);
 		server.observe_credit(at(1), false);
+		// Sent bytes stay charged after a reset, so the limit stays spent.
+		server.write_frames(&mut Vec::new(), 0..1200, true, &mut frame::StreamMetaVec::new());
 		stream(&mut server, &mut pending, first).reset(0u32.into()).unwrap();
 		server.observe_credit(at(2), false);
 
@@ -4636,7 +4640,8 @@ mod tests {
 			assert!(send.pending.is_fully_acked());
 			let frame = send.reset_frame(id, reset_stream_at).unwrap();
 			assert_eq!(frame.reliable_size, None);
-			assert_eq!(frame.final_offset, VarInt(11));
+			// Nothing was sent, so the first reset fixed the final size at what it promised
+			assert_eq!(frame.final_offset, VarInt(if reset_stream_at { 4 } else { 0 }));
 			// Abandoned once, so a repeated STOP_SENDING sends nothing more
 			assert_eq!(server.received_stop_sending(id, 9u32.into()), Ok(None));
 		}
@@ -4778,7 +4783,8 @@ mod tests {
 		let send = server.send[&id].as_ref().unwrap();
 		let frame = send.reset_frame(id, true).unwrap();
 		assert_eq!(frame.reliable_size, None);
-		assert_eq!(frame.final_offset, VarInt(11));
+		// Nothing was sent or promised
+		assert_eq!(frame.final_offset, VarInt(0));
 		assert!(send.pending.is_fully_acked());
 		assert_eq!(server.buffered_data, 0);
 	}
