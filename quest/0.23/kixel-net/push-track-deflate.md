@@ -26,7 +26,7 @@ Decided 2027-01-02 (afk, /quest-afk): plan PUBLISH Deflate wire support in 0.23 
 - **`rs/moq-net/src/link/push/{switch.rs:375-380, egress.rs:496-507, ingress.rs:432-445}`:**
   - Remove the compression refusal in `switch.rs:375-380` (`check()`).
   - In `egress.rs:496-507`, forward compressed slices and their declared `Inflated Size` verbatim across transit relays without inflating or re-encoding, preserving per-group independent DEFLATE streams.
-  - In `ingress.rs:432-445`, enforce `acceptable(wire_len, inflated)` checks — `inflated <= 32 MiB` and `wire_len <= deflateBound(inflated)` (`rs/moq-net/src/model/flate.rs:93` `bound`, `rs/moq-net/src/model/group.rs:93`) — before admitting compressed slices or allocating buffers, and reset the `Publish Group` stream with `WRONG_SIZE` on inflated-size mismatch without closing the link.
+  - In `ingress.rs:432-445`, enforce `acceptable(wire_len, inflated)` checks (`inflated <= 32 MiB` and `wire_len <= deflateBound(inflated)`, per `rs/moq-net/src/model/flate.rs:93` `bound` and `rs/moq-net/src/model/group.rs:93`) before admitting compressed slices or allocating buffers, and reset the `Publish Group` stream with `WRONG_SIZE` on inflated-size mismatch without closing the link.
   - Coordinate with [moq-publish.md](/quest/0.23/moq-publish.md) and [js-kixel-push.md](/quest/0.23/kixel-net/js-kixel-push.md) so `moq-lite-08-wip` `PUBLISH` and JS `Service::MoqPush` use the exact same `Flags` and `Inflated Size` layout.
 
 ### 3. Verification
