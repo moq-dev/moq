@@ -273,8 +273,10 @@ while read -r version <&3; do
             fi
             # One cell per reader, so a planned break in one reader's release keeps the other running.
             for reader in rust js-native-node; do
+                # Rust only needs JS to observe its publisher, independently of the opposite JS release.
+                if [[ "$reader" == rust ]]; then js="$own_js"; else js="$other_js"; fi
                 cell "media-$reader" "$version" "$relay_source" "$source" env RELAY_BIN="$relay" CLI_BIN="$pub" INTEROP_SUB_MOQ="$sub" INTEROP_VERSION="$version" \
-                    INTEROP_COMPAT_CLIENT="$other_js" INTEROP_DECODE=1 INTEROP_PUB_LIVE="$(live_publisher "$pub")" bash "$DIR/interop.sh" --subscribers "$reader"
+                    INTEROP_COMPAT_CLIENT="$js" INTEROP_DECODE=1 INTEROP_PUB_LIVE="$(live_publisher "$pub")" bash "$DIR/interop.sh" --subscribers "$reader"
             done
             [[ "$has_fetch" == true ]] || continue
             # Drive JS publication from actual subscriber demand: the publisher's own JS

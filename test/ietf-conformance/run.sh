@@ -25,7 +25,7 @@ source "$CONFORMANCE_DIR/../lib/harness.sh"
 system=$(nix eval --impure --raw --expr builtins.currentSystem)
 package=$(nix build --cores 4 --no-link --print-out-paths "$WORKSPACE#legacyPackages.$system.moxygen")
 python3 "$CONFORMANCE_DIR/selection.test.py" "$package/share/moxygen/conformance_test.sh"
-cargo build --locked -p moq-relay
+cargo build --locked -p moq-relay -p moq-interop --bin moq-relay --bin interop-ready
 relay="$WORKSPACE/${CARGO_TARGET_DIR:-target}/debug/moq-relay"
 # Cargo accepts an absolute target directory too.
 [[ "${CARGO_TARGET_DIR:-}" != /* ]] || relay="$CARGO_TARGET_DIR/debug/moq-relay"
@@ -76,16 +76,12 @@ publisher_healthy() {
 }
 
 namespace_ready() {
-    local deadline=$((SECONDS + 30))
-    while ((SECONDS < deadline)); do
-        publisher_healthy || return 1
-        if curl -sf --max-time 1 "http://127.0.0.1:$egress/announced" | grep -qx 'moq-test-00'; then
-            return 0
-        fi
-        sleep 0.05
-    done
-    echo "publisher namespace was not advertised at the subscriber relay" >&2
-    return 1
+    if ! timeout -k 3 30 "${relay%/*}/interop-ready" "http://127.0.0.1:$egress" moq-test-00 moq-lite-07 ||
+        ! publisher_healthy; then
+        echo "$label: publisher failed to announce moq-test-00 and stay connected at egress $egress" >&2
+        cat "$HARNESS_RUN/$label-publisher.log" >&2
+        return 1
+    fi
 }
 
 # Section 8 is PUBLISH, and section 10 joins reaching before the joined group: neither is served.
