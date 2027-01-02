@@ -2,7 +2,7 @@
 
 ## Goal
 
-Bump `moq`'s synchronized `snek` pin (`snek.toml`, `flake.nix`/`flake.lock`, `.github/actions/snek/`) to the published `kixel-ai/snek` release carrying [kixel-ai/snek#910](https://github.com/kixel-ai/snek/pull/910) (for [kixel-ai/snek#887](https://github.com/kixel-ai/snek/issues/887)), sync every `snek rs emit` `build.rs` script with `snek/tests/consumer/build.rs`'s zero-build-dep std-only `mir2rs_wasm_simd128_lshr_ok` probe, rematerialize and verify (`snek rs materialize` + `snek rs verify-package`) every distributable `mir2rs` crate so `mir.rs` carries the `compile_error!` guard, and verify offline plain `wasm32` builds plus `+simd128` compile-error refusal with the `#887` diagnostic on `rustc 1.100.1`.
+Bump `moq`'s synchronized `snek` pin (`snek.toml`, `flake.nix`/`flake.lock`, `.github/actions/snek/`) to the published `kixel-ai/snek` release carrying [kixel-ai/snek#910](https://github.com/kixel-ai/snek/pull/910) (for [kixel-ai/snek#887](https://github.com/kixel-ai/snek/issues/887)), sync every `snek rs emit` caller with `snek/tests/consumer/build.rs`'s zero-build-dep std-only `mir2rs_wasm_simd128_lshr_ok` probe, rematerialize and verify (`snek rs materialize` + `snek rs verify-package`) every distributable `mir2rs` crate so `mir.rs` carries the `compile_error!` guard, and verify offline plain `wasm32` builds plus `+simd128` compile-error refusal with the `#887` diagnostic on `rustc 1.100.1`.
 
 Non-goals: publishing `kixel-ai/snek` itself (tracked in `## Waiting`); migrating `release-rs.yml` from `release-plz` to `snek release` (tracked in [snek-release/pilot.md](/quest/0.23.x/snek-release/pilot.md)); public API or wire changes.
 
@@ -17,9 +17,9 @@ Decided 2027-01-01 (maintainer): place in `quest/0.23/` ahead of `0.23.0` public
 1. **Bump synchronized `snek` pin sites:**
    - Update `snek.toml` (`[upstream.snek]` pin and `[rattle]` hashes if pinned explicitly), `flake.nix:54` (`rattle2.url`) + `flake.lock`, and `.github/actions/snek/{install.sh,SHA256SUMS}` to the published post-`snek-v0.3.0` `kixel-ai/snek` release carrying `#910` (`e99137ba3b`), refreshing all 4 platform archive checksums (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-windows`).
    - Verify `sh/rattle.sh` pin-consistency checks pass.
-2. **Sync every `snek rs emit` `build.rs` with the std-only probe:**
-   - Inventory every `snek rs emit` caller across the workspace: currently the 9 harness crates (`rattle/{bridge_cases,cache_cases,ietf_cases,lite07_cases,lite08_cases,live_cases,moq_host,parity,route_cases}/build.rs`), consolidated into the shared `rattle/build.rs` by [#15179](https://github.com/moq-dev/moq/pull/15179), plus any production `mir2rs` crate `build.rs` added by [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) if already landed.
-   - Sync each `build.rs` with `kixel-ai/snek`'s `snek/tests/consumer/build.rs`: emit `cargo::rustc-check-cfg=cfg(mir2rs_wasm_simd128_lshr_ok)` and run the std-only `rustc` probe with zero build dependencies, emitting `mir2rs_wasm_simd128_lshr_ok` only when the probe passes.
+2. **Sync every `snek rs emit` caller with the std-only probe:**
+   - Implement the probe once in `rattle/harness-build/src/lib.rs`, which emits Rust for all nine harnesses. Keep their `build.rs` entry points thin. Check for production `mir2rs` build scripts added by [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) and update those too.
+   - Follow `kixel-ai/snek`'s `snek/tests/consumer/build.rs`. Emit `cargo::rustc-check-cfg=cfg(mir2rs_wasm_simd128_lshr_ok)` and run the std-only `rustc` probe without adding dependencies. Set `mir2rs_wasm_simd128_lshr_ok` only when the probe passes.
 3. **Rematerialize and verify distributable `mir2rs` crates:**
    - Run `snek rs materialize <crate>` for every distributable `mir2rs` Rust crate so its materialized `mir.rs` carries `#910`'s `compile_error!` guard (a pin update alone does not protect packaged source).
    - Run `snek rs verify-package <crate>` on every distributable crate to confirm offline builds work with `snek` removed from `PATH`.

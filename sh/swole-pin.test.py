@@ -50,19 +50,19 @@ class SwolePinTest(unittest.TestCase):
     def test_matching_root_and_standalone_locks_pass(self):
         locks = [
             self.write("Cargo.lock", lock_text(REV_A)),
-            self.write("rattle/live_cases/Cargo.lock", lock_text(REV_A)),
-            self.write("rattle/other/Cargo.lock", lock_text(None)),
+            self.write("rattle/Cargo.lock", lock_text(REV_A)),
+            self.write("bench/cc-sim/Cargo.lock", lock_text(None)),
         ]
         swole_pin.check(self.root, locks)
 
     def test_drifted_standalone_lock_fails(self):
         locks = [
             self.write("Cargo.lock", lock_text(REV_A)),
-            self.write("rattle/live_cases/Cargo.lock", lock_text(REV_B)),
+            self.write("rattle/Cargo.lock", lock_text(REV_B)),
         ]
         with self.assertRaises(SystemExit) as ctx:
             swole_pin.check(self.root, locks)
-        self.assertIn("rattle/live_cases/Cargo.lock", str(ctx.exception))
+        self.assertIn("rattle/Cargo.lock", str(ctx.exception))
 
     def test_drifted_root_or_registry_lock_fails(self):
         locks = [self.write("Cargo.lock", lock_text(REV_B))]
@@ -73,13 +73,13 @@ class SwolePinTest(unittest.TestCase):
         locks = [
             self.write("Cargo.lock", lock_text(REV_A)),
             self.write(
-                "rattle/live_cases/Cargo.lock",
+                "rattle/Cargo.lock",
                 '[[package]]\nname = "swole"\nversion = "0.6.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n',
             ),
         ]
         with self.assertRaises(SystemExit) as ctx:
             swole_pin.check(self.root, locks)
-        self.assertIn("rattle/live_cases/Cargo.lock", str(ctx.exception))
+        self.assertIn("rattle/Cargo.lock", str(ctx.exception))
 
     def test_matching_lock_with_a_second_swole_fails(self):
         for source in ('source = "registry+https://github.com/rust-lang/crates.io-index"\n', ""):

@@ -1,4 +1,4 @@
-//! Rust test helpers shared across standalone Rattle workspaces.
+//! Rust test helpers shared by the Rattle harnesses.
 
 mod inflate;
 pub use inflate::Inflater;

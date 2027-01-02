@@ -269,6 +269,10 @@ relay with `rs/moq-net` at its ends. The `_faults` functions of `route_cases` ch
 and `ROUTE_CASES=1000000` runs that many random scripts of them rather than a few thousand. For `any_order_of_streams` of
 `bridge_cases`, `SEEDS=100000` does so, `SEED=8` runs one alone, and `TRACE=1` prints each step that a relay takes.
 
+The Rust harnesses and their build and test helpers share `rattle/Cargo.toml` and `rattle/Cargo.lock`. Keeping the helpers
+in the same workspace makes Cargo's crate hashes independent of the checkout path. The root workspace still builds
+without `snek`. Run Cargo with a harness's `--manifest-path` to select just that member and its dependency features.
+
 `just check` and `just ci` run `just rattle` and pass the changed crates to `just rattle-rust CRATE...`. Each harness that depends on
 one of them runs in debug and release. Use `just rattle-rust --list CRATE...` to see which, or omit the crates to run them
 all. On Linux, use `CHECK_MODULES=rattle_miri just ci` to run Miri on the affected harnesses with the flake's pinned

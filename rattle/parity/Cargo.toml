@@ -1,18 +1,18 @@
-# The Rust that `snek` makes of this crate's proven MIR, and tests of it. `sh/rattle-rust.sh` runs them. Its own workspace, so
-# that a build of the root's needs no `snek`.
-[workspace]
-
+# The Rust that `snek` makes of this crate's proven MIR, and tests of it. `sh/rattle-rust.sh` runs them.
+# Member of `rattle/Cargo.toml`, separate from the root workspace so root builds need no `snek`.
 [package]
 name = "rattle-parity"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-build = "../build.rs"
 
 [lib]
 name = "parity"
 test = false
 doctest = false
+
+[build-dependencies]
+rattle-harness-build = { path = "../harness-build" }
 
 # The original that `rattle/rangemap` ports.
 [dev-dependencies]

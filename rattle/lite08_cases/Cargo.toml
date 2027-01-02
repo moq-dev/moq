@@ -1,26 +1,18 @@
-# The Rust that `snek` makes of this crate's proven MIR, and tests of it. `sh/rattle-rust.sh` runs them. Its own workspace, so
-# that a build of the root's needs no `snek`.
-[workspace]
-
+# The Rust that `snek` makes of this crate's proven MIR, and tests of it. `sh/rattle-rust.sh` runs them.
+# Member of `rattle/Cargo.toml`, separate from the root workspace so root builds need no `snek`.
 [package]
 name = "rattle-lite08-cases"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-build = "../build.rs"
 
 [lib]
 name = "lite08_cases"
 test = false
 doctest = false
 
+[build-dependencies]
+rattle-harness-build = { path = "../harness-build" }
+
 [dev-dependencies]
 klaw = "0.8"
-
-# It searches many histories, each a replay.
-[profile.dev.package.klaw]
-opt-level = 3
-
-# Speed up repeated replays while retaining debug assertions and overflow checks.
-[profile.dev.package.rattle-lite08-cases]
-opt-level = 1

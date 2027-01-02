@@ -183,8 +183,14 @@ class QuestTasksTest(unittest.TestCase):
                 self.assertEqual(harnesses(harness, miri=True), [harness])
                 manifest = f"rattle/{harness}/Cargo.toml"
                 self.assertTrue(self.covers("rattle", manifest))
-                deps = tomllib.loads((ROOT / manifest).read_text()).get("dev-dependencies", {})
+                manifest_doc = tomllib.loads((ROOT / manifest).read_text())
+                deps = manifest_doc.get("dev-dependencies", {})
                 self.assertEqual(self.covers(task, "rattle/test-support/src/lib.rs"), "rattle-test-support" in deps)
+                build_deps = manifest_doc.get("build-dependencies", {})
+                self.assertIn("rattle-harness-build", build_deps)
+                self.assertTrue(self.covers(task, "rattle/harness-build/src/lib.rs"))
+                self.assertTrue(self.covers(task, "rattle/harness-build/Cargo.toml"))
+                self.assertTrue(self.covers("rattle", "rattle/harness-build/src/lib.rs"))
                 for test in (ROOT / manifest).parent.joinpath("tests").rglob("*.rs"):
                     for fixture in re.findall(r'fixture!\("([^"]+)"\)', test.read_text()):
                         self.assertTrue(self.covers(task, fixture), fixture)
@@ -192,7 +198,16 @@ class QuestTasksTest(unittest.TestCase):
                 # What selects every harness. The dev shell's derivation leaves out the nightly the flake pins.
                 inputs = self.tests[task]["paths"] + self.tests[task]["inputs"]
                 self.assertLessEqual(
-                    {"snek.toml", "rattle/build.rs", "sh/rattle-rust.sh", "flake.nix", "flake.lock"}, set(inputs)
+                    {
+                        "snek.toml",
+                        "rattle/Cargo.toml",
+                        "rattle/Cargo.lock",
+                        "rattle/harness-build/",
+                        "sh/rattle-rust.sh",
+                        "flake.nix",
+                        "flake.lock",
+                    },
+                    set(inputs),
                 )
 
     def test_tooling_matches_queue(self):

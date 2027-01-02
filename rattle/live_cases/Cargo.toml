@@ -1,19 +1,19 @@
 # The Rust that `snek` makes of the live rings' proven MIR, with tests and a benchmark of it, which `sh/rattle-rust.sh` runs.
-# Its own workspace, so that a build of the root's needs no `snek`.
-[workspace]
-
+# Member of `rattle/Cargo.toml`, separate from the root workspace so root builds need no `snek`.
 [package]
 name = "rattle-live-cases"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-build = "../build.rs"
 
 [lib]
 name = "live_cases"
 test = false
 doctest = false
 bench = false
+
+[build-dependencies]
+rattle-harness-build = { path = "../harness-build" }
 
 [dev-dependencies]
 klaw = "0.8"
@@ -23,11 +23,3 @@ swole = { git = "https://github.com/kixel-ai/swole", rev = "a13da59cec92e62838ba
 [[bench]]
 name = "fanout"
 harness = false
-
-# As the root's: a model hashes every state it visits.
-[profile.dev.package.klaw]
-opt-level = 3
-
-# Speed up repeated replays while retaining debug assertions and overflow checks.
-[profile.dev.package.rattle-live-cases]
-opt-level = 1
