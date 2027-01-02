@@ -6,11 +6,9 @@ microbenchmarks stay beside their crates under `rs/*/benches`, while the
 
 `run.sh` owns builds, comparison rounds, and reporting. `relay.sh` owns the
 temporary relay lifecycle and load execution shared by each comparison mode.
-A temporary relay is ready only once its PID owns both the TCP listener and UDP
-socket on its assigned port, plus the stream listener a `wss`, `tcp`, or `tls`
-case dials. `lsof`, included in the Nix shell, verifies
-ownership. A collision uses the existing startup attempts; exhausted attempts
-fail with the relay log before any load starts.
+Currently `relay.sh` polls socket ownership with `lsof` and retries random port
+collisions until `relay.sh` migrates onto `moq-relay`'s `--ready-file`
+([harness-use-relay-ready-file.md](/quest/0.23.x/harness-use-relay-ready-file.md)).
 
 Every session from `run.sh`, `browser/run.sh`, `local.py`, or `just bench` (so
 every root `just bench*` recipe) holds the host's benchmark lock, `/tmp/moq-bench.lock`,
