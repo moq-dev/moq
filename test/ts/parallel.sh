@@ -173,7 +173,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 next=0
-failures=()
+declare -A failed=()
 while ((next < ${#cases[@]} || ${#pids[@]})); do
     while ((next < ${#cases[@]} && ${#pids[@]} < jobs)); do
         label=${cases[next]}
@@ -219,7 +219,7 @@ while ((next < ${#cases[@]} || ${#pids[@]})); do
         echo "ts-parallel: pass $label"
     else
         echo "ts-parallel: FAIL $label (exit $status)" >&2
-        failures+=("$label")
+        failed[$label]=1
     fi
     cat "$log"
     unset 'pids[found]' 'labels[found]' 'logs[found]'
@@ -228,9 +228,12 @@ while ((next < ${#cases[@]} || ${#pids[@]})); do
     logs=("${logs[@]}")
 done
 
-if ((${#failures[@]})); then
+if ((${#failed[@]})); then
+    # In table order, since the order cases finish in varies between runs.
     printf 'ts-parallel: failed cases:' >&2
-    printf ' %s' "${failures[@]}" >&2
+    for label in "${cases[@]}"; do
+        [[ -z "${failed[$label]:-}" ]] || printf ' %s' "$label" >&2
+    done
     printf '\n' >&2
     echo "ts-parallel: logs retained in $suite" >&2
     exit 1

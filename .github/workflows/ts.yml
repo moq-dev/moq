@@ -82,8 +82,8 @@ jobs:
       - name: Rust cache
         uses: ./.github/actions/rust-cache
 
-      # The plain round-trip with each codec the importer decodes beyond H.264 and AAC, graded
-      # by FFmpeg's decode and GStreamer's demuxer as the default arm is.
+      # Every codec the importer decodes beyond H.264 and AAC, real captures, the clock's wrap
+      # and each SRT path, run by the same parallel runner as the validation cases.
       - name: MPEG-TS codec, capture and SRT cases
         if: ${{ !cancelled() }}
         run: nix develop .#rs --command just test ts-parallel coverage

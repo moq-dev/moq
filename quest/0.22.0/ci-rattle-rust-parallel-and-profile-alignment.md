@@ -31,6 +31,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [moq's release checks take about 20 minutes](/quest/0.24/release-checks-fast.md) - benefits from faster `rattle-rust` wall time before sharding
-- [Profile and fix slow Windows/macOS Rust platform tests](/quest/0.22.0/ci-platform-test-speed.md) - sibling CI suite root-cause quest
+- [Profile and fix slow Windows/macOS Rust platform tests](/quest/0.22.0/ci-parallel-ts-and-platform-test-speed.md) - sibling CI suite root-cause quest
 - [kixel-ai/snek#880](https://github.com/kixel-ai/snek/issues/880) - upstream root-cause issue to split/shrink the monolithic 48 MiB `mir.rs` output
 - [#15121](https://github.com/moq-dev/moq/issues/15121) - superseded jemalloc `MALLOC_CONF` workaround issue
