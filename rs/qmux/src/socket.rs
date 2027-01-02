@@ -22,6 +22,12 @@ pub trait SocketStats: Send + Sync + 'static {
 		None
 	}
 
+	/// Initial minimum RTT from the socket, sampled once when the session starts.
+	/// Later measurements come from [`Self::rtt`] so an old kernel minimum can age out.
+	fn min_rtt(&self) -> Option<Duration> {
+		None
+	}
+
 	/// Estimated delivery rate in **bits per second**, if the transport tracks one.
 	fn estimated_send_rate(&self) -> Option<u64> {
 		None

@@ -48,6 +48,7 @@ impl Message for Goaway {
 pub(crate) struct Probe {
 	pub bitrate: Option<Rate>,
 	pub rtt: Option<Duration>,
+	pub min_rtt: Option<Duration>,
 }
 
 impl Message for Probe {
@@ -56,10 +57,12 @@ impl Message for Probe {
 	fn decode(_: u64, mut body: Decoder<'_>) -> Result<Self, DecodeError> {
 		let bitrate = body.varint()?;
 		let rtt = body.varint()?;
+		let min_rtt = body.varint()?.checked_sub(1).map(Duration::from_millis);
 		body.finish()?;
 		Ok(Self {
 			bitrate: (bitrate > 0).then(|| Rate::from_bps(bitrate)),
 			rtt: (rtt > 0).then(|| Duration::from_millis(rtt)),
+			min_rtt,
 		})
 	}
 
@@ -68,6 +71,9 @@ impl Message for Probe {
 		// 0 is unknown, so anything measured is at least a millisecond.
 		let millis = |rtt: Duration| u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX).max(1);
 		body.varint(self.rtt.map_or(0, millis));
+		body.varint(self.min_rtt.map_or(0, |rtt| {
+			u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX).saturating_add(1)
+		}));
 		Ok(0)
 	}
 }

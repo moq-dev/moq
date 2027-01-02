@@ -659,8 +659,10 @@ PROBE Message {
   Message Length (i),
   Bitrate (i),            ; bits per second: a target, or an estimate, 0 = none
   RTT (i),                ; ms, 0 = unknown or from the opener
+  Min RTT (opt(i)),       ; ms, 0 = unknown or from the opener, otherwise ms + 1
 }
 ~~~
+`Min RTT` is the sender's minimum measured RTT on this link over the last 60 seconds.
 `RTT` is the smoothed RTT of {{RFC9002}}.
 
 ## GOAWAY {#goaway-message}
@@ -988,6 +990,7 @@ This document has no IANA actions.
 ## kixel-00 (in progress)
 {:numbered="false"}
 
+- Appended `Min RTT` to `PROBE`.
 - Initial version.
 - Specified the QMux revisions offered over TLS and WebSocket.
 - Added tunnels: `DIAL`, `ACCEPT`, and `REFUSE` on the Stream service.

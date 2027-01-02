@@ -55,6 +55,7 @@ mod receive_ts;
 mod recovery_model;
 mod restart;
 mod retired_cids;
+mod rtt_window;
 mod scream;
 mod sim;
 mod token;
@@ -1829,6 +1830,7 @@ fn migration_mtu_probes_respect_anti_amplification_limit() {
 	// sends to the old address when it migrates.
 	let server_stats = |pair: &mut Pair| pair.server_conn_mut(server_ch).stats();
 	let before = server_stats(&mut pair);
+	assert!(before.min_rtt.is_some());
 	let path_responses = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats().frame_tx.path_response;
 	let path_responses_before = path_responses(&mut pair);
 
@@ -1851,6 +1853,7 @@ fn migration_mtu_probes_respect_anti_amplification_limit() {
 	assert!(step_losing_server_datagrams(&mut pair, lose));
 	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), pair.client.addr);
 	assert_eq!(pair.server_conn_mut(server_ch).path_mtu(), INITIAL_MTU);
+	assert_eq!(pair.server_conn_mut(server_ch).min_rtt(), None);
 
 	// Hold the path unvalidated for as long as the server keeps trying to validate it, which ends
 	// when its path validation timer expires, because every PATH_CHALLENGE is lost

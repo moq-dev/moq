@@ -930,6 +930,7 @@ fn keepalive_holds_an_idle_session_open() {
 	}
 	assert!(pair.client.is_established());
 	assert!(pair.client.rtt().is_some());
+	assert_eq!(pair.client.min_rtt(), Some(Duration::ZERO));
 }
 
 #[test]

@@ -21,6 +21,8 @@ pub struct Report {
 	pub bitrate: Option<Rate>,
 	/// The smoothed round trip.
 	pub rtt: Option<Duration>,
+	/// The minimum measured round trip over the last 60 seconds.
+	pub min_rtt: Option<Duration>,
 }
 
 /// The PROBE this end asked for.
@@ -48,6 +50,15 @@ pub(super) fn wait(prev: Option<u64>, next: Option<u64>) -> Duration {
 		_ => return Duration::ZERO,
 	};
 	MAX_AGE.mul_f64(1.0 - (delta / MAX_DELTA).min(1.0))
+}
+
+/// Each measurement can bring a report forward, including a change in the baseline alone.
+pub(super) fn report_wait(sent: &wire::Probe, report: &wire::Probe) -> Duration {
+	let millis = |rtt: Duration| u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX);
+	let bitrate = wait(sent.bitrate.map(Rate::as_bps), report.bitrate.map(Rate::as_bps));
+	let rtt = wait(sent.rtt.map(millis), report.rtt.map(millis));
+	let min_rtt = wait(sent.min_rtt.map(millis), report.min_rtt.map(millis));
+	bitrate.min(rtt).min(min_rtt)
 }
 
 /// The PROBE stream the peer opened.
@@ -162,6 +173,7 @@ impl<S: Session> Probe<S> {
 			let report = (probe.as_ref()).map_or_else(Report::default, |probe| Report {
 				bitrate: probe.bitrate,
 				rtt: probe.rtt,
+				min_rtt: probe.min_rtt,
 			});
 			let mut state = state.lock();
 			// One that crossed the end of asking says nothing.
@@ -183,6 +195,7 @@ fn target_of(target: Rate) -> wire::Probe {
 	wire::Probe {
 		bitrate: Some(target),
 		rtt: None,
+		min_rtt: None,
 	}
 }
 
@@ -212,17 +225,13 @@ impl<S: Session> Serving<S> {
 			let report = wire::Probe {
 				bitrate: metrics.estimated_send_rate().filter(|rate| *rate > Rate::ZERO),
 				rtt: metrics.rtt(),
+				min_rtt: metrics.min_rtt(),
 			};
 			let now = clock.now();
 			let due = match &self.sent {
 				// Nothing measured is nothing to say.
 				None => (report != wire::Probe::default()).then_some(now),
-				Some((sent, at)) => {
-					let millis = |rtt: Duration| u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX);
-					let bitrate = wait(sent.bitrate.map(Rate::as_bps), report.bitrate.map(Rate::as_bps));
-					let rtt = wait(sent.rtt.map(millis), report.rtt.map(millis));
-					at.checked_add(bitrate.min(rtt)).filter(|_| *sent != report)
-				}
+				Some((sent, at)) => at.checked_add(report_wait(sent, &report)).filter(|_| *sent != report),
 			};
 			if due.is_some_and(|due| due <= now) {
 				self.writer.push(&report)?;

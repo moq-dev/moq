@@ -922,8 +922,10 @@ PROBE Message {
   Message Length (i),
   Bitrate (i),            ; bps (opener: target, 0 retracts; responder: estimate, 0 = unknown)
   RTT (i),                ; smoothed RTT in ms per RFC 9002 (opener sends 0, ignored; responder: 0 = unknown)
+  Min RTT (opt(i)),       ; ms, 0 = unknown or from the opener, otherwise ms + 1
 }
 ~~~
+`Min RTT` is the sender's minimum measured RTT on this link over the last 60 seconds.
 
 ### GOAWAY {#goaway-message}
 ~~~
@@ -1047,6 +1049,7 @@ This document has no IANA actions.
 ## moq-lite-08 (in progress)
 {:numbered="false"}
 
+- Appended `Min RTT` to `PROBE`.
 - Removed relay routing: `ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, `ANNOUNCE_FLOOR`, the `Node ID` and `Cost` parameters, `Node` on requests, and `Marked` and `Chain` on claims.
 - Removed `Path Base`, `Path Keep`, and `More` from announcements: a path is always whole, and an edit is one message of at most 1,024 prefixes.
 - Named Groups by `Group Key` (formerly `Group Start`) and added `Prev`, which links each to its predecessor.

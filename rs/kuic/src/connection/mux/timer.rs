@@ -56,6 +56,7 @@ pub(super) struct Timer {
 	/// Probes sent and not yet answered, oldest first, with the time each was written
 	outstanding: VecDeque<(u64, Instant)>,
 	rtt: Option<Duration>,
+	pub(super) rtt_window: crate::connection::RttWindow,
 }
 
 /// What [`Timer::poll`] found due
@@ -87,6 +88,7 @@ impl Timer {
 			backpressured: false,
 			outstanding: VecDeque::new(),
 			rtt: None,
+			rtt_window: Default::default(),
 		}
 	}
 
@@ -255,6 +257,7 @@ impl Timer {
 			return;
 		};
 		let sample = now.saturating_duration_since(at);
+		self.rtt_window.observe(now, sample);
 		self.rtt = Some(match self.rtt {
 			// RFC 6298's smoothing
 			Some(rtt) => (rtt * 7 + sample) / 8,

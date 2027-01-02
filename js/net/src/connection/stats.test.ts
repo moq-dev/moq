@@ -46,6 +46,25 @@ test("transportStats maps the W3C dictionary and normalizes a null send rate", a
 	expect((await transportStats(fakeQuic({ bytesSent: 10 }))).rtt).toBeUndefined();
 });
 
+test("the baseline holds through a queue, then follows a lasting reroute", async () => {
+	const clock = manual();
+	const raw = { smoothedRtt: 30, minRtt: 3 };
+	const quic = fakeQuic(raw);
+	expect((await transportStats(quic)).minRtt).toEqual(Duration.millis(30));
+	await clock.advance(Duration.secs(20));
+	raw.smoothedRtt = 280;
+	expect(await transportStats(quic)).toMatchObject({ rtt: Duration.millis(280), minRtt: Duration.millis(30) });
+	raw.smoothedRtt = 90;
+	await clock.advance(Duration.millis(39_999));
+	expect((await transportStats(quic)).minRtt).toEqual(Duration.millis(30));
+	await clock.advance(Duration.millis(1));
+	expect((await transportStats(quic)).minRtt).toEqual(Duration.millis(90));
+	await clock.advance(Duration.secs(120));
+	raw.smoothedRtt = 120;
+	expect((await transportStats(quic)).minRtt).toEqual(Duration.millis(120));
+	expect((await transportStats(fakeQuic({ smoothedRtt: 0, estimatedSendRate: 1 }))).minRtt).toEqual(Duration.ZERO);
+});
+
 test("transportStats returns an empty snapshot without getStats or when it rejects", async () => {
 	expect(await transportStats({} as WebTransport)).toEqual({});
 
@@ -192,6 +211,7 @@ test("a session whose getStats reports a 0 RTT at setup is treated as having non
 		expect(estimates(client)).toBe(false);
 		const stats = await client.stats();
 		expect(stats.rtt).toBeUndefined();
+		expect(stats.minRtt).toBeUndefined();
 		expect(stats.bytesSent).toBeUndefined();
 		// A real RTT later doesn't revive it; only the setup-time answer counts.
 		pair.client.stats = { smoothedRtt: 20 };

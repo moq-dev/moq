@@ -297,6 +297,11 @@ impl Connection {
 		self.timer.rtt()
 	}
 
+	/// Minimum QX_PING round trip over the last 60 seconds, once a probe is answered.
+	pub fn min_rtt(&self) -> Option<Duration> {
+		self.timer.rtt_window.min_rtt()
+	}
+
 	/// Process one record's frames, or one frame on draft-00
 	///
 	/// A protocol violation ends the connection with a CONNECTION_CLOSE from the next

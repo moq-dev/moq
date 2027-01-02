@@ -909,6 +909,10 @@ impl moq_net::transport::Metrics for Metrics {
 		Some(self.0.path.rtt)
 	}
 
+	fn min_rtt(&self) -> Option<std::time::Duration> {
+		self.0.min_rtt
+	}
+
 	/// The congestion controller's bandwidth estimate, in bits per second.
 	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
 		self.0

@@ -1110,6 +1110,45 @@ async fn a_session_without_a_socket_counts_no_wire_bytes() {
 	assert_eq!((wire.sent_bytes(), wire.received_bytes()), (0, 0));
 }
 
+#[tokio::test(start_paused = true)]
+async fn socket_rtt_window_ages_out_the_kernel_seed() {
+	use std::sync::atomic::{AtomicU64, Ordering};
+
+	struct Socket(AtomicU64);
+	impl crate::SocketStats for Socket {
+		fn rtt(&self) -> Option<Duration> {
+			Some(Duration::from_millis(self.0.load(Ordering::Relaxed)))
+		}
+
+		fn min_rtt(&self) -> Option<Duration> {
+			Some(Duration::from_millis(30))
+		}
+	}
+
+	let socket = Arc::new(Socket(AtomicU64::new(40)));
+	let (client, _peer) = tokio::io::duplex(PIPE);
+	let (client, driver) = Session::new(
+		Stream::new(client).with_socket_stats(socket.clone()),
+		Side::Client,
+		config(Version::QMux02),
+	)
+	.unwrap();
+	assert_eq!(client.min_rtt(), Some(Duration::from_millis(30)));
+	socket.0.store(280, Ordering::Relaxed);
+	tokio::time::advance(Duration::from_secs(20)).await;
+	let metrics = client.metrics();
+	assert_eq!(net::Metrics::rtt(&metrics), Some(Duration::from_millis(280)));
+	assert_eq!(net::Metrics::min_rtt(&metrics), Some(Duration::from_millis(30)));
+	socket.0.store(90, Ordering::Relaxed);
+	tokio::time::advance(Duration::from_secs(40)).await;
+	assert_eq!(client.min_rtt(), Some(Duration::from_millis(90)));
+
+	socket.0.store(110, Ordering::Relaxed);
+	drop(driver);
+	tokio::time::advance(Duration::from_secs(60)).await;
+	assert_eq!(client.min_rtt(), Some(Duration::from_millis(90)));
+}
+
 /// Socket statistics that report a fixed round trip and note when they are dropped, as
 /// `TcpStats` closes its duplicate descriptor.
 struct Dropped {

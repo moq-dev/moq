@@ -20,7 +20,7 @@ Settled in [path-rtt/README.md](/quest/0.23/path-rtt/README.md) (2026-12-31, mai
   - Wire `rattle/moq_host` / `moq-relay` session drivers so `moq-lite-08` and `kixel-00` sessions feed `Metrics::min_rtt()` into `Port` and preserve `RouteMeta` updates on failover and trunk `min_rtt` shifts.
 - **JS (`js/net` / `@moq/net`):**
   - Mirror `minRtt?: Duration` and `hops?: number` on `Origin.RouteMeta` and `Broadcast.Consumer` (reactive `Getter` so route failovers and trunk `min_rtt` updates propagate live without resubscribing), updating `js/net/api/index.api.md`.
-  - Use `connection.probe.minRtt` (60 s windowed minimum from [transport-min-rtt.md](/quest/0.23/path-rtt/transport-min-rtt.md)) for the local hop; leave `minRtt` / `hops` `undefined` when upstream `claim` or local `minRtt` is absent.
+  - Use `connection.probe.minRtt` (60 s windowed minimum) for the local hop; leave `minRtt` / `hops` `undefined` when upstream `claim` or local `minRtt` is absent.
 
 ### 2. `@moq/watch` `PlayerQuality.transport` path RTT and standing bloat visibility (`js/watch/src/quality.ts`)
 

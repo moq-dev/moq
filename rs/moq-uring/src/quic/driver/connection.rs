@@ -707,6 +707,7 @@ impl Connection {
 			packets_received: stats.udp_rx.datagrams,
 			packets_lost: stats.path.lost_packets,
 			rtt: stats.path.rtt,
+			min_rtt: stats.min_rtt,
 			bandwidth: stats.path.bandwidth_estimate,
 		}
 	}
@@ -790,6 +791,7 @@ struct Stats {
 	packets_received: u64,
 	packets_lost: u64,
 	rtt: std::time::Duration,
+	min_rtt: Option<std::time::Duration>,
 	/// The congestion controller's bandwidth estimate in bytes per second.
 	bandwidth: Option<u64>,
 }
@@ -816,6 +818,10 @@ impl moq_net::transport::Metrics for Stats {
 
 	fn rtt(&self) -> Option<std::time::Duration> {
 		Some(self.rtt)
+	}
+
+	fn min_rtt(&self) -> Option<std::time::Duration> {
+		self.min_rtt
 	}
 
 	/// The congestion controller's bandwidth estimate, in bits per second.

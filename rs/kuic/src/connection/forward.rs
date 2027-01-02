@@ -505,6 +505,11 @@ impl Connection {
 		route!(&self.inner, c => c.rtt())
 	}
 
+	/// Minimum measured RTT over the last 60 seconds on the data path, once sampled.
+	pub fn min_rtt(&self) -> Option<Duration> {
+		route!(&self.inner, c => c.min_rtt())
+	}
+
 	/// The connection's congestion controller
 	#[cfg(test)]
 	pub(crate) fn congestion_state(&self) -> &dyn congestion::Controller {

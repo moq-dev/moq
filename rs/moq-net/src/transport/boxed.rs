@@ -877,6 +877,7 @@ pub(crate) struct Metrics {
 	packets_received: Option<u64>,
 	packets_lost: Option<u64>,
 	rtt: Option<std::time::Duration>,
+	min_rtt: Option<std::time::Duration>,
 	estimated_send_rate: Option<crate::bandwidth::Rate>,
 	streams_evicted: Option<u64>,
 }
@@ -889,6 +890,7 @@ impl Metrics {
 			packets_received: metrics.packets_received(),
 			packets_lost: metrics.packets_lost(),
 			rtt: metrics.rtt(),
+			min_rtt: metrics.min_rtt(),
 			estimated_send_rate: metrics.estimated_send_rate(),
 			streams_evicted: metrics.streams_evicted(),
 		}
@@ -910,6 +912,10 @@ impl super::Metrics for Metrics {
 	}
 	fn rtt(&self) -> Option<std::time::Duration> {
 		self.rtt
+	}
+
+	fn min_rtt(&self) -> Option<std::time::Duration> {
+		self.min_rtt
 	}
 	fn estimated_send_rate(&self) -> Option<crate::bandwidth::Rate> {
 		self.estimated_send_rate

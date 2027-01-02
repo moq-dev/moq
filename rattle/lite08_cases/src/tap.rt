@@ -563,8 +563,8 @@ impl Parts {
                 true
             }
             Do::Goaway { uri } => on!(session, it => it.leave(&uri, None, wire)),
-            Do::Measure { bitrate } => return done(on!(session, it => it.measure(Probe { bitrate, rtt: 0 }, wire))),
-            Do::Report { stream, bitrate } => on!(session, it => it.report(stream, &Probe { bitrate, rtt: 0 }, wire)),
+            Do::Measure { bitrate } => return done(on!(session, it => it.measure(Probe { bitrate, rtt: 0, min_rtt: None }, wire))),
+            Do::Report { stream, bitrate } => on!(session, it => it.report(stream, &Probe { bitrate, rtt: 0, min_rtt: None }, wire)),
             Do::DeclineGroup(key) => {
                 ear.decline_key = key;
                 true

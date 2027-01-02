@@ -141,6 +141,9 @@ pub struct Stats {
 	/// Smoothed round-trip time estimate.
 	pub rtt: Option<Duration>,
 
+	/// Minimum measured round trip over the last 60 seconds, once sampled.
+	pub min_rtt: Option<Duration>,
+
 	/// Estimated send bandwidth from the congestion controller.
 	pub estimated_send_rate: Option<bandwidth::Rate>,
 
@@ -204,6 +207,7 @@ impl Default for Stats {
 	fn default() -> Self {
 		Self {
 			rtt: None,
+			min_rtt: None,
 			estimated_send_rate: None,
 			bytes_sent: None,
 			bytes_received: None,
@@ -1602,6 +1606,7 @@ fn snapshot<S: crate::transport::poll::Session>(session: &S, at: crate::clock::I
 	let bytes = wire.as_ref().filter(|wire| wire.counts_bytes());
 	Stats {
 		rtt: metrics.rtt(),
+		min_rtt: metrics.min_rtt(),
 		estimated_send_rate: metrics.estimated_send_rate(),
 		bytes_sent: bytes.map(crate::transport::Wire::sent_bytes),
 		bytes_received: bytes.map(crate::transport::Wire::received_bytes),

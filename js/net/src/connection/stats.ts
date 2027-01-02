@@ -1,4 +1,4 @@
-import { Duration, type Instant } from "@moq/clock";
+import { Duration, type Instant, now } from "@moq/clock";
 import { type Delivery, egressOf } from "../egress.ts";
 import type { Session } from "./session.ts";
 import { transportOf, type WebTransportLike } from "./transport.ts";
@@ -32,6 +32,9 @@ export interface Stats {
 	 * Use {@link Probe.rtt} when the local transport omits it.
 	 */
 	rtt?: Duration;
+
+	/** Minimum observed round trip over the last 60 seconds, once sampled. */
+	minRtt?: Duration;
 
 	/** Estimated send bandwidth from the congestion controller, in bits per second. */
 	estimatedSendRate?: number;
@@ -93,6 +96,9 @@ export interface Probe {
 	 */
 	rtt?: Duration;
 
+	/** Minimum observed round trip over the last 60 seconds, once sampled. */
+	minRtt?: Duration;
+
 	/** The peer's send-rate estimate toward us, so our receive rate, in bits per second. */
 	estimatedRecvRate?: number;
 }
@@ -106,6 +112,7 @@ export interface Probe {
  */
 export interface TransportStats extends Pick<Stats, "creditStalls" | "creditStalled"> {
 	smoothedRtt?: number;
+	windowedRtt?: Duration;
 	estimatedSendRate?: number | null;
 	bytesSent?: number;
 	bytesReceived?: number;
@@ -114,6 +121,32 @@ export interface TransportStats extends Pick<Stats, "creditStalls" | "creditStal
 	packetsReceived?: number;
 	packetsLost?: number;
 }
+
+/** Six ten-second buckets anchored at the first measurement, as in kuic. @internal */
+export class RttWindow {
+	#start?: Instant;
+	#buckets: { tick: number; rtt: Duration }[] = [];
+
+	observe(rtt: Duration): Duration {
+		const at = now();
+		this.#start ??= at;
+		const tick = Math.floor(at.since(this.#start).asSecs() / 10);
+		const slot = tick % 6;
+		const current = this.#buckets[slot];
+		if (current?.tick === tick) current.rtt = current.rtt.min(rtt);
+		else this.#buckets[slot] = { tick, rtt };
+
+		let floor = rtt;
+		for (const bucket of this.#buckets) {
+			if (bucket && tick - bucket.tick < 6) floor = floor.min(bucket.rtt);
+		}
+		return floor;
+	}
+}
+
+// Count each getStats answer once, including setup and PROBE samples. The browser's
+// own minRtt is a lifetime minimum and can outlive a change of path.
+const windows = new WeakMap<WebTransportLike, RttWindow>();
 
 // Transports whose `getStats()` is a stub that measures nothing.
 const stubs = new WeakSet<WebTransportLike>();
@@ -149,7 +182,17 @@ export async function inspect(quic: WebTransportLike): Promise<TransportStats | 
 export function statsOf(quic: WebTransportLike): (() => Promise<TransportStats>) | undefined {
 	const getStats = (quic as { getStats?: () => Promise<TransportStats> }).getStats;
 	if (typeof getStats !== "function" || stubs.has(quic)) return undefined;
-	return () => getStats.call(quic);
+	return async () => {
+		const stats = await getStats.call(quic);
+		if (stats.smoothedRtt == null) return stats;
+		let window = windows.get(quic);
+		if (!window) {
+			window = new RttWindow();
+			windows.set(quic, window);
+		}
+		const windowedRtt = window.observe(Duration.millis(stats.smoothedRtt));
+		return { ...stats, windowedRtt };
+	};
 }
 
 /**
@@ -167,6 +210,7 @@ export async function transportStats(
 		if (!stats) return {};
 		return {
 			rtt: stats.smoothedRtt !== undefined ? Duration.millis(stats.smoothedRtt) : undefined,
+			minRtt: stats.windowedRtt,
 			estimatedSendRate: stats.estimatedSendRate ?? undefined,
 			creditStalls: stats.creditStalls,
 			creditStalled: stats.creditStalled,
