@@ -58,6 +58,7 @@ function speaker(origin: Origin.Producer) {
 						track.encode(new Uint8Array([height / 10, tag, Number(key)]), Duration.millis(pts), key);
 					}
 				},
+				finish: () => track.finish(),
 			};
 		},
 		/** Publish the renditions and their windows, in effect from `at` ms. */
@@ -309,15 +310,193 @@ test.each([false, true])("a reset plays the next turn whole, already published: 
 	expect(await hear(1_500)).toEqual(packets(1_600, 2_000));
 });
 
-test("the silence after a reset is not a stall", async () => {
+test("a reset plays every finished turn after it, in order", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { first: { start: 0 } } });
+	publisher.audio("first").write(0, 20_000);
+	const player = join();
+	await hear(1_000);
+	const windows = {
+		first: { start: 0, end: 1_200 },
+		second: { start: 1_600, end: 2_000 },
+		third: { start: 2_200, end: 2_600 },
+	};
+	publisher.declare({ audio: windows });
+	for (const name of ["second", "third"] as const) {
+		const turn = publisher.audio(name);
+		turn.write(windows[name].start, windows[name].end);
+		turn.finish();
+	}
+	await hear(QUANTUM_MS);
+	player.reset();
+	expect(await hear(2_000)).toEqual([...packets(1_600, 2_000), ...packets(2_200, 2_600)]);
+});
+
+test("a reset that cuts off a turn about to play moves on to the one after it", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { first: { start: 0 } } });
+	publisher.audio("first").write(0, 20_000);
+	const player = join();
+	await hear(1_000);
+	player.reset();
+	const windows = {
+		first: { start: 0, end: 1_200 },
+		second: { start: 1_600, end: 2_000 },
+		third: { start: 2_200, end: 2_600 },
+	};
+	publisher.declare({ audio: windows });
+	const second = publisher.audio("second");
+	// Received, yet too little to play.
+	second.write(1_600, 1_640);
+	expect(await hear(100)).toEqual([]);
+	player.reset();
+	second.finish();
+	const third = publisher.audio("third");
+	third.write(2_200, 2_600);
+	third.finish();
+	expect(await hear(1_500)).toEqual(packets(2_200, 2_600));
+});
+
+test("a reset passes over a finished turn that sent nothing", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { first: { start: 0 } } });
+	publisher.audio("first").write(0, 20_000);
+	const player = join();
+	await hear(1_000);
+	player.reset();
+	publisher.declare({
+		audio: { first: { start: 0, end: 1_200 }, empty: { start: 1_600, end: 2_000 }, reply: { start: 2_200 } },
+	});
+	publisher.audio("empty").finish();
+	const reply = publisher.audio("reply");
+	reply.write(2_200, 2_600);
+	reply.finish();
+	expect(await hear(1_500)).toEqual(packets(2_200, 2_600));
+});
+
+test("resuming returns to the turn on air, not a finished one scheduled after it", async () => {
+	const { publisher, join, hear } = listen();
+	publisher.declare({ audio: { now: { start: 0 } } });
+	const now = publisher.audio("now");
+	now.write(0, PACKET);
+	const player = join();
+	expect((await hear(1_000, { turn: now, from: PACKET })).length).toBeGreaterThan(30);
+	const next = publisher.audio("next");
+	next.write(5_000, 6_000);
+	next.finish();
+	publisher.declare({ audio: { now: { start: 0, end: 5_000 }, next: { start: 5_000 } } });
+	player.controls.paused.set(true);
+	await hear(500, { turn: now, from: 1_040 });
+	player.controls.paused.set(false);
+	const resumed = await hear(1_000, { turn: now, from: 1_560 });
+	expect(resumed.length).toBeGreaterThan(20);
+	expect(Math.max(...resumed)).toBeLessThan(5_000);
+});
+
+test("resuming returns to the picture on air, not a finished one scheduled after it", async () => {
+	const { clock, device, publisher, join } = listen({ muted: true });
+	publisher.declare({ video: { now: { height: 1080, start: 0 } } });
+	const now = publisher.video("now", 1, 1080);
+	// A group at a time, as it comes.
+	const live = async (from: number, to: number) => {
+		const seen: number[] = [];
+		for (let at = from; at < to; at += GOP) {
+			now.write(at, at + GOP);
+			seen.push(...(await watch(clock, device, GOP)).pictures.map(({ publisher }) => publisher));
+		}
+		return seen;
+	};
+	now.write(0, GOP);
+	const player = join();
+	expect(await live(GOP, 2 * GOP)).toContain(1);
+	const next = publisher.video("next", 2, 720);
+	next.write(5_000, 6_000);
+	next.finish();
+	publisher.declare({
+		video: { now: { height: 1080, start: 0, end: 5_000 }, next: { height: 720, start: 5_000 } },
+	});
+	player.controls.paused.set(true);
+	await live(2 * GOP, 3 * GOP);
+	player.controls.paused.set(false);
+	const resumed = await live(3 * GOP, 5 * GOP);
+	expect(resumed.length).toBeGreaterThan(5);
+	expect(resumed).not.toContain(2);
+});
+
+test("neither the silence after a reset nor the reply ending it is a stall", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { voice: {} } });
+	const voice = publisher.audio("voice");
+	voice.write(0, 4_000);
+	const player = join();
+	await hear(1_000);
+	expect(player.audio.out.stalled.peek()).toBe(false);
+	expect(player.out.state.peek().kind).toBe("playing");
+	const changes: unknown[] = [];
+	player.audio.out.stalled.subscribe((stalled) => changes.push({ stalled }));
+	player.out.state.subscribe(({ kind }) => changes.push({ kind }));
+	player.reset();
+	await hear(1_000);
+	// Muting and unmuting in the silence starts nothing up either.
+	player.controls.audio.muted.set(true);
+	await hear(100);
+	player.controls.audio.muted.set(false);
+	await hear(100);
+	voice.write(5_000, 5_600);
+	// Less than the reply, so it has not run dry.
+	expect(await hear(400)).toContain(5_000);
+	expect(changes).toEqual([]);
+	expect(player.audio.out.stats.peek()?.stalls).toBe(0);
+});
+
+test("rebuilding the graph in the silence after a reset is not a stall", async () => {
 	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
 	publisher.declare({ audio: { voice: {} } });
 	publisher.audio("voice").write(0, 4_000);
 	const player = join();
 	await hear(1_000);
 	player.reset();
-	await hear(1_000);
+	await hear(100);
+	// Each ring is built for a buffered or an unbuffered player.
+	player.controls.lookahead.set(Duration.ZERO);
+	await hear(100);
 	expect(player.audio.out.stalled.peek()).toBe(false);
+	expect(player.audio.out.stats.peek()?.stalls).toBe(0);
+});
+
+test("history opened from the silence after a reset starts up", async () => {
+	const { clock, publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { voice: {} } });
+	publisher.audio("voice").write(0, 4_000);
+	const player = join();
+	await hear(1_000);
+	player.reset();
+	await hear(100);
+	const stalls: boolean[] = [];
+	player.audio.out.stalled.subscribe((stalled) => stalls.push(stalled));
+	player.controls.mode.set("dvr");
+	player.seek(Duration.millis(2_000));
+	await clock.advance(Duration.millis(DECODE));
+	const heard = await hear(1_000);
+	expect(heard[0]).toBe(2_000);
+	expect(stalls).toEqual([true, false]);
+});
+
+test("a reset before any audio played is still starting up", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { voice: {} } });
+	const voice = publisher.audio("voice");
+	// Short of the delay, so received without playing.
+	voice.write(0, DELAY / 2);
+	const player = join();
+	expect(await hear(300)).toEqual([]);
+	player.reset();
+	await hear(300);
+	expect(player.audio.out.stalled.peek()).toBe(true);
+	expect(player.out.state.peek().kind).toBe("buffering");
+	voice.write(5_000, 5_600);
+	expect(await hear(400)).toContain(5_000);
+	expect(player.out.state.peek().kind).toBe("playing");
 	expect(player.audio.out.stats.peek()?.stalls).toBe(0);
 });
 

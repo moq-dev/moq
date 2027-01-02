@@ -30,6 +30,8 @@ export interface Reset {
 	type: "reset";
 	// The next utterance after a declared end: flush only once playback ran out at the end.
 	next?: boolean;
+	// Nothing is due until the next utterance, so the ring is silent rather than starting up until then.
+	silent?: boolean;
 	// Echoed in every later state message, so the main thread can tell state from before the reset.
 	epoch: number;
 	playing?: boolean;
@@ -100,7 +102,8 @@ export interface State {
 	trimmed: number;
 	// Media the stretch removed by playing faster, cumulative.
 	accelerated: number;
-	// Whether playback is at a declared end, reached or announced before any audio, and nothing has played since.
+	// Whether playback is at a declared end, reached or announced before any audio, or flushed into a
+	// silence, and nothing has played since.
 	silent: boolean;
 	// The epoch of the last reset the worklet applied.
 	epoch: number;

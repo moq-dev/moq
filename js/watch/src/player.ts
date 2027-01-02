@@ -760,6 +760,7 @@ export class Player {
 	 */
 	reset(): void {
 		this.sync.reset();
+		if (this.sync.mode.peek() === "live") this.#windows.interrupt(this.audio.cut());
 		this.audio.reset();
 	}
 

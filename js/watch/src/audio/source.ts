@@ -4,7 +4,7 @@ import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from
 import type { BroadcastReader } from "../broadcast.ts";
 import { SupportProbe } from "../support-probe.ts";
 import type { Origin } from "../sync.ts";
-import { keep, Openings, type Playhead, type Selected, UNPLACED, windowed } from "../window.ts";
+import { following, keep, Openings, type Playhead, type Selected, UNPLACED, windowed } from "../window.ts";
 import { decoderConfigKey } from "./config.ts";
 import { choose } from "./selection.ts";
 import { accepted } from "./supported.ts";
@@ -149,7 +149,8 @@ export class Source {
 		const playhead = placed ? effect.get(this.in.playhead) : UNPLACED;
 		const { broadcast, origin, snapshot } = effect.get(this.#probe.tag);
 		const timeline = [broadcast, origin?.id];
-		const showing = keep(available, playhead, effect.get(this.#openings.begun), this.#last, timeline);
+		const begun = following(effect.get(this.#openings.begun), playhead.interrupted);
+		const showing = keep(available, playhead, begun, this.#last, timeline);
 		const track = choose(showing, target, globalThis.navigator?.languages ?? []);
 		// Even an empty selection belongs to its catalog, so a seek to it moves on.
 		effect.set(this.#from, broadcast);
@@ -182,6 +183,7 @@ export class Source {
 			effect.get(this.in.broadcast),
 			Catalog.Audio.ranked(available).filter(([, config]) => config.enabled !== false),
 			playhead,
+			playhead.interrupted,
 		);
 	}
 

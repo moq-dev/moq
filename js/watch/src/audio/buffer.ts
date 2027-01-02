@@ -350,7 +350,10 @@ export class AudioBuffer {
 	readonly accelerated: Getter<Duration> = this.#accelerated;
 
 	readonly #silent = new Signal<boolean>(false);
-	/** Whether playback is at a declared end, reached or announced before any audio, and nothing has played since. */
+	/**
+	 * Whether playback is at a declared end, reached or announced before any audio, or reset into a
+	 * silence, and nothing has played since.
+	 */
 	readonly silent: Getter<boolean> = this.#silent;
 
 	// Backpressure runs off the playhead the worklet reports in its state messages.
@@ -670,9 +673,12 @@ export class AudioBuffer {
 		this.#worklet.port.postMessage(msg);
 	}
 
-	/** Flush buffered samples and re-stall, ready to anchor the next utterance (buffered mode). */
-	reset(): void {
-		this.#reset(false);
+	/**
+	 * Flush buffered samples and re-stall, ready to anchor the next utterance (buffered mode). `silent`
+	 * when nothing is due until it, so the wait is a silence as after a declared end, not a startup.
+	 */
+	reset(silent = false): void {
+		this.#reset(false, silent);
 	}
 
 	/**
@@ -684,16 +690,19 @@ export class AudioBuffer {
 		this.#reset(true);
 	}
 
-	#reset(next: boolean): void {
+	#reset(next: boolean, silent = false): void {
 		if (!next) {
 			this.#tail = undefined;
 			this.#started = undefined;
+			// The worklet only reports it later, which must not read as a stall meanwhile.
+			if (silent) this.#silent.set(true);
 		}
 		this.#epoch++;
 		const msg: Reset = {
 			type: "reset",
 			epoch: this.#epoch,
 			...(next && { next }),
+			...(silent && { silent }),
 			...(this.#playing && { playing: this.#playing.peek() }),
 		};
 		this.#worklet.port.postMessage(msg);

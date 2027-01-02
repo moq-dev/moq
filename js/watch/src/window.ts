@@ -11,6 +11,8 @@ export type Playhead = {
 	now?: Duration;
 	/** The furthest position this timeline reached, kept while the clock is released between turns. */
 	played?: Duration;
+	/** Where the turn an audio reset cut off stood, until the clock is placed again. Only audio follows it. */
+	interrupted?: Duration;
 };
 
 /** The playhead before any clock. */
@@ -89,6 +91,13 @@ export function keep<T extends Windowed>(
 	return { [last.id]: renditions[last.id] };
 }
 
+/** The openings of `begun` to join: after an interruption, the first turn past it, if any has begun. */
+export function following(begun: ReadonlySet<number>, interrupted: Duration | undefined): ReadonlySet<number> {
+	if (!interrupted) return begun;
+	const next = Math.min(...[...begun].filter((start) => start > interrupted.asMicros()));
+	return Number.isFinite(next) ? new Set([next]) : begun;
+}
+
 /** Learns which openings carry media still being written, so a join lands on the live turn rather than a scheduled one. */
 export class Openings {
 	readonly #begun = new Signal<ReadonlySet<number>>(new Set());
@@ -100,8 +109,17 @@ export class Openings {
 	/**
 	 * Ask each opening's first rendition of `ranked` whether it has a group, while the playhead is
 	 * unknown and more than one opening could be live. Asks for metadata alone, until the clock is placed.
+	 *
+	 * A finished track only left its media behind, except one opening past `interrupted`, the turn a reset
+	 * cut off: that is a reply still to play.
 	 */
-	run(effect: Effect, broadcast: Media | undefined, ranked: [string, Windowed][], playhead: Playhead): void {
+	run(
+		effect: Effect,
+		broadcast: Media | undefined,
+		ranked: [string, Windowed][],
+		playhead: Playhead,
+		interrupted?: Duration,
+	): void {
 		const active = broadcast?.out.active && effect.get(broadcast.out.active);
 		if (broadcast !== this.#broadcast || active !== this.#active) {
 			this.#broadcast = broadcast;
@@ -128,11 +146,10 @@ export class Openings {
 				const finished = track.finished();
 				const probe = track.ordered();
 				inner.cleanup(() => probe.close());
+				let carries = false;
 				let ended = false;
-				// A finished track only left its media behind, unless it opens past everything played.
-				const ahead = playhead.played !== undefined && start > playhead.played.asMicros();
 				const settle = () => {
-					const live = !ended || ahead;
+					const live = carries && (!ended || (interrupted !== undefined && start > interrupted.asMicros()));
 					if (inner.abort.aborted || live === this.#begun.peek().has(start)) return;
 					this.#begun.update((begun) => {
 						const next = new Set(begun);
@@ -143,7 +160,9 @@ export class Openings {
 				};
 				inner.spawn(async () => {
 					// A track that failed or ended empty has nothing to join.
-					if (await probe.largest().catch(() => undefined)) settle();
+					if (!(await probe.largest().catch(() => undefined))) return;
+					carries = true;
+					settle();
 				});
 				inner.spawn(async () => {
 					if (!(await finished.catch(() => undefined))) return;
@@ -219,6 +238,16 @@ export class Tracker {
 				next = reach(boundary);
 			}
 		});
+	}
+
+	/**
+	 * A reset released the clock and dropped the audio received, `cut` being the latest rendition that
+	 * sent any.
+	 */
+	interrupt(cut: Windowed | undefined): void {
+		const { played, interrupted = played } = this.#playhead.peek();
+		const at = cut ? this.#reached.max(Duration.micros(opening(cut))) : interrupted;
+		this.#playhead.set({ ...(played && { played }), ...(at && { interrupted: at }) });
 	}
 
 	#release(): void {

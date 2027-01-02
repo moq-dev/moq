@@ -109,7 +109,7 @@ class FakeWorklet {
 				this.ring?.end(msg.timestamp);
 			} else if (msg.type === "reset") {
 				if (msg.next) this.ring?.next();
-				else this.ring?.reset();
+				else this.ring?.reset(msg.silent);
 				this.#epoch = msg.epoch;
 				this.#playing = msg.playing ?? true;
 			} else if (msg.type === "playing" && msg.epoch === this.#epoch) this.#playing = msg.playing;
@@ -871,6 +871,7 @@ describe("Decoder reset", () => {
 		try {
 			await playback.play();
 			interrupt(playback);
+			worklets.at(-1)?.read([new Float32Array(128), new Float32Array(128)]);
 			playback.remove();
 			await clock.advance(Duration.millis(1));
 			expect(contexts[0].state).toBe("suspended");
@@ -971,6 +972,34 @@ describe("Decoder reset", () => {
 			expect(audioInputs.slice(before)).toEqual(fresh.slice(0, audioInputs.length - before));
 		} finally {
 			track.close();
+			playback.close();
+		}
+	});
+
+	it("starts up another broadcast, though a reset comes before it plays", async () => {
+		const playback = await play(Duration.millis(100), true);
+		const render = async () => {
+			worklets.at(-1)?.read([new Float32Array(128), new Float32Array(128)]);
+			await clock.advance(Duration.millis(1));
+		};
+		try {
+			await playback.play(8);
+			await waitFor(playback.sync.playing, Boolean);
+			await render();
+			expect(playback.stalled()).toBe(false);
+			interrupt(playback);
+			await render();
+			expect(playback.stalled()).toBe(false);
+			playback.remove();
+			await waitFor(playback.track, (value) => value === undefined);
+			playback.replace();
+			playback.restore();
+			await waitFor(playback.track, (value) => value === "audio");
+			await waitFor(playback.reading, Boolean);
+			interrupt(playback);
+			await render();
+			expect(playback.stalled()).toBe(true);
+		} finally {
 			playback.close();
 		}
 	});

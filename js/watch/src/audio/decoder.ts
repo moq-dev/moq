@@ -332,6 +332,10 @@ export class Decoder {
 	#cursors: Cursor[] = [];
 	// Whether a reset dropped what was received and no frame arrived since.
 	#interrupted = new Signal(false);
+	// Whether the next utterance is yet to arrive. History reads on from where it is, so it waits for none.
+	readonly #waiting: Getter<boolean>;
+	// Whether the broadcast's audio ever played, so what follows a reset is silence, not a startup.
+	#played = false;
 
 	// The live observer's max delay: the shared budget, raised to the delay plus the estimator's ceiling.
 	#observeMaxDelay = new Signal<Duration>(Duration.ZERO);
@@ -395,6 +399,7 @@ export class Decoder {
 
 		this.source = props.source;
 		this.sync = props.sync;
+		this.#waiting = new Derived([this.#interrupted, this.sync.mode], (cut, mode) => cut && mode === "live");
 		this.cause = new Derived([this.#ring, this.#evicted, this.#saturated], (ring, evicted, saturated) => {
 			if (!ring) return undefined;
 			return evicted ? "evicted" : saturated ? "decoder" : "network";
@@ -419,7 +424,7 @@ export class Decoder {
 			if (effect.get(this.source.pending)) return null;
 			if (!effect.get(this.source.out.config)) return undefined;
 			// Nobody knows when the utterance after a reset comes, so video does not wait for it.
-			if (effect.get(this.#interrupted)) return undefined;
+			if (effect.get(this.#waiting)) return undefined;
 			// Audio that failed never fills, so nothing else waits for it.
 			if (effect.get(this.#out.error)) return undefined;
 			// A rendition the publisher finished grows no further, so its span is ready however short, and
@@ -465,7 +470,7 @@ export class Decoder {
 		this.#idle = this.#signals.computed((effect) => {
 			if (effect.get(this.source.out.config) !== undefined) return false;
 			const ring = effect.get(this.#ring);
-			return !ring || effect.get(this.#out.stalled) || effect.get(this.#interrupted) || effect.get(ring.silent);
+			return !ring || effect.get(this.#out.stalled) || effect.get(ring.silent);
 		});
 
 		this.#signals.run(this.#runSubscribeMaxDelay.bind(this));
@@ -694,9 +699,10 @@ export class Decoder {
 			});
 			effect.cleanup(() => ring.close());
 			// An end read before the ring existed, such as a cold join during a mute, still declares
-			// the silence.
+			// the silence, as does a reset.
 			const terminal = this.#active?.utterance?.terminal;
 			if (terminal?.end !== undefined) this.#declare(terminal.end - terminal.delay, ring);
+			if (this.#quiet()) ring.reset(true);
 			effect.set(this.#ring, ring);
 
 			// Mirror ring state (timestamp/stalled) onto our public signals, until the ring closes.
@@ -707,11 +713,12 @@ export class Decoder {
 			});
 			effect.cleanup(() => this.#out.timestamp.set(undefined));
 			effect.run((inner) => {
-				this.#out.stalled.set(
-					audioStalled(inner.get(ring.stalled), () => inner.get(this.#interrupted) || inner.get(ring.silent)),
-				);
+				const stalled = audioStalled(inner.get(ring.stalled), () => inner.get(ring.silent));
+				if (!stalled) this.#played = true;
+				this.#out.stalled.set(stalled);
 			});
-			effect.cleanup(() => this.#out.stalled.set(true));
+			// Losing the ring stalls whatever was due.
+			effect.cleanup(() => this.#out.stalled.set(!this.#quiet()));
 			// Each ring counts from zero, so add only what this one counted to the cumulative stats.
 			let counted = 0;
 			effect.run((inner) => {
@@ -914,15 +921,15 @@ export class Decoder {
 		if (previous && (previous.path !== stream.path || previous.identity !== stream.identity)) {
 			// A seek onto another broadcast already reset the clock, which video may have anchored since.
 			if (previous.origin === stream.origin) this.sync.reset();
-			this.#flush();
 			this.#interrupted.set(false);
+			this.#played = false;
+			this.#flush();
 		} else if (previous && phase.kind === "stopped") {
 			// The picture returns at the live edge. Re-join audio to that clock immediately,
 			// rather than stretching the retained ring's lag back over several seconds. A
 			// running rendition swap keeps its seamless handover.
 			this.#flush();
 		}
-		if (dvr) this.#interrupted.set(false);
 
 		const run = new Effect();
 		const failure = new Signal<Error | undefined>(undefined);
@@ -1544,7 +1551,7 @@ export class Decoder {
 		effect.run((inner) => attempt.place.set(inner.get(consumer.place)));
 		const read = new Signal<Queued>({ newest: undefined, buffered: [] });
 		// What the consumer holds that will play: nothing until a frame arrives after a reset.
-		const held = (inner: Effect) => (inner.get(this.#interrupted) ? [] : inner.get(consumer.buffered));
+		const held = (inner: Effect) => (inner.get(this.#waiting) ? [] : inner.get(consumer.buffered));
 		effect.run((effect) => {
 			if (!effect.get(attempt.active)) return;
 			this.#phase.set({ kind: "running", key: attempt.key, consumer: { path, codec: config.codec, consumer } });
@@ -1568,7 +1575,7 @@ export class Decoder {
 			effect.run((inner) => {
 				const ring = inner.get(this.#ring);
 				if (!ring) return;
-				const pending = inner.get(this.#interrupted) ? { newest: undefined, buffered: [] } : inner.get(read);
+				const pending = inner.get(this.#waiting) ? { newest: undefined, buffered: [] } : inner.get(read);
 				const network = held(inner);
 				let newest = pending.newest;
 				// What the consumer holds has arrived too, so its newest end is how far the received audio
@@ -1868,6 +1875,12 @@ export class Decoder {
 		this.#flush();
 	}
 
+	/** The rendition a reset would cut off: the latest to send audio. @internal */
+	cut(): Catalog.AudioConfig | undefined {
+		const attempt = [this.#pending.peek(), this.#active].find((attempt) => attempt?.cursor?.received);
+		return attempt && this.source.out.catalog.peek()?.renditions[attempt.key.id];
+	}
+
 	// End each attempt's utterance, leaving its subscription to read past what was received by now.
 	#interrupt(): void {
 		const reset = now();
@@ -1888,11 +1901,17 @@ export class Decoder {
 		this.#interrupted.set(true);
 	}
 
+	// Whether nothing is due until the utterance after a reset. The ring ends that silence itself, once
+	// the utterance plays.
+	#quiet(): boolean {
+		return this.#waiting.peek() && this.#played;
+	}
+
 	// Flush what was decoded and re-stall the ring, which the decode loop refills from where it is.
 	#flush(): void {
 		this.#decodeBuffered.set([]);
 		this.#queued.set(undefined);
-		this.#ring.peek()?.reset();
+		this.#ring.peek()?.reset(this.#quiet());
 	}
 
 	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a
