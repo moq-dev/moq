@@ -979,11 +979,12 @@ async fn a_cooldown_ending_during_a_turn_still_retries() {
 async fn a_failed_turn_keeps_the_running_rendition_funded() {
 	use hang::catalog::Orientation;
 
-	for congested in [false, true] {
+	for (congested, switching) in [(false, false), (true, false), (false, true)] {
 		let origin = moq_tokio::origin::spawn();
 		let (route, mut catalog) = publish(&origin);
 		let mut high = video(&route, &catalog, "high", 1080, Some(4_000_000));
 		let mut low = video(&route, &catalog, "low", 360, Some(800_000));
+		let mid = video(&route, &catalog, "mid", 720, Some(2_400_000));
 		high.write(picture(0)).unwrap();
 		low.write(picture(0)).unwrap();
 		// Keep the catalog unchanged when the portrait track fails.
@@ -1003,9 +1004,17 @@ async fn a_failed_turn_keeps_the_running_rendition_funded() {
 		let mut player = play(&origin, granted(&estimate));
 		player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
 		until(&mut player, playing("high")).await;
+		if switching {
+			// A turn can also interrupt a bandwidth switch whose replacement hasn't answered.
+			estimate.set(Some(Rate::from_mbps(3))).unwrap();
+			mid.demand().refresh().await.unwrap();
+		}
 		player.set_video_target(crate::video::Target::new(Some(Orientation::Portrait)));
 		tall.demand().refresh().await.unwrap();
-		assert_eq!(player.stats().grant, Some(Rate::from_mbps(4)));
+		if switching {
+			estimate.set(Some(Rate::from_mbps(10))).unwrap();
+		}
+		until(&mut player, |p| p.stats().grant == Some(Rate::from_mbps(4))).await;
 		if congested {
 			estimate.set(Some(Rate::from_mbps(1))).unwrap();
 			until(&mut player, |p| p.stats().grant == Some(Rate::from_mbps(1))).await;
@@ -1015,6 +1024,18 @@ async fn a_failed_turn_keeps_the_running_rendition_funded() {
 			// The landscape ladder can claim its upgrade margin again after the failure.
 			until(&mut player, |p| p.stats().grant == Some(Rate::from_mbps(5))).await;
 			assert!(playing("high")(&player));
+			// A new label must not retry the failed turn or hide the next grant drop.
+			catalog
+				.mutate(
+					|c| c.video.renditions.get_mut("tall").unwrap().label = Some("updated".into()),
+					None,
+				)
+				.unwrap();
+			until(&mut player, |p| {
+				p.catalog().is_some_and(|c| c.video.renditions["tall"].label.is_some())
+			})
+			.await;
+			assert_eq!(player.stats().grant, Some(Rate::from_mbps(5)));
 			estimate.set(Some(Rate::from_mbps(1))).unwrap();
 		}
 

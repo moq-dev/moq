@@ -741,6 +741,11 @@ describe("Source viewer ceiling", () => {
 			await waitFor(source.out.track, (value) => value === "1080p");
 			source.opening("1080p");
 
+			// Estimate noise inside the margin must not abort a rendition already opening.
+			rate.set(4_990_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("1080p");
+
 			// The lower estimate aborts the pending upgrade, and the next exact-ceiling spike is held.
 			rate.set(3_000_000);
 			await waitFor(source.out.track, (value) => value === "720p");

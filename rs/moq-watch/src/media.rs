@@ -232,7 +232,7 @@ impl<O: Output> Media<O> {
 		video.set_enabled(controls.video());
 		audio.set_enabled(controls.audio());
 		let mut viewport = None;
-		// All candidates facing this way failed to open on the current snapshot.
+		// Only another viewport change or a fresh pick retries a failed orientation.
 		let mut failed_turn = None;
 		// The claim on the connection's receive estimate, and the video budget it funds.
 		let mut bandwidth = Bandwidth::new(self.config.viewers.clone());
@@ -706,9 +706,13 @@ impl<O: Output> Media<O> {
 							// ranks against the new shape too, so it covers a turn.
 							video.repick();
 						} else if turned {
-							// The playing rendition is the wrong way round.
+							// A turn supersedes a budget pick. Its opening and any failure
+							// now belong to the viewport, and its exit repicks for the budget.
+							if switching == Some(Switch::Bandwidth) {
+								video.give_up();
+								steered = None;
+							}
 							video.turn();
-							// Every exit, including a failed opening, must act on the latest budget.
 							reevaluate = true;
 						} else if switching == Some(Switch::Turn) {
 							// Turned back before the replacement was ready.
@@ -733,7 +737,6 @@ impl<O: Output> Media<O> {
 						};
 						match snapshot.map(|timed| timed.value) {
 							Some(mut snapshot) => {
-								failed_turn = None;
 								// Warn while waiting for a readable update, before selection can hide entries.
 								if !playback.played {
 									let draft = skipped_draft(&snapshot);
@@ -899,7 +902,7 @@ impl<O: Output> Media<O> {
 
 			// Do not immediately retry a failed turn as a bandwidth switch. Its preferred
 			// track would mask every change to the ladder that still plays.
-			if video.running().is_none() || failed_turn != viewport {
+			if failed_turn != viewport || video.running().is_none() || video.switching() == Some(Switch::Move) {
 				failed_turn = None;
 			}
 			let candidates = |video: &hang::catalog::Video, playback: &Playback| {

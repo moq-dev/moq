@@ -499,12 +499,13 @@ export class Source {
 		}
 		this.#catalogIdentity = catalogIdentity;
 		const running = this.#running.peek();
-		// With nothing left to try, stay on the rendition whose failure shows.
-		const held = failed && this.#track !== undefined && Object.hasOwn(showing, this.#track);
-		const chosen = held
-			? this.#track
-			: choose(effect.get(this.#out.catalog), candidates, target, rate, observed, running ?? this.#track);
 		const old = this.#track;
+		// Keep the full-rate allowance on an opening through estimate noise. A target
+		// change or failed opening hands it back to the rendition still playing.
+		const hold = sameContext && old !== undefined && Object.hasOwn(candidates, old) ? old : (running ?? old);
+		// With nothing left to try, stay on the rendition whose failure shows.
+		const held = failed && old !== undefined && Object.hasOwn(showing, old);
+		const chosen = held ? old : choose(effect.get(this.#out.catalog), candidates, target, rate, observed, hold);
 		let selected = chosen;
 		const at = now();
 		const priced = (id: string | undefined) =>
