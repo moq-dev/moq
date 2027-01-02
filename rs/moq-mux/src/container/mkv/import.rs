@@ -1812,8 +1812,7 @@ fn build_av1_config(codec_private: Option<&Bytes>) -> Result<VideoConfig> {
 	let mut description = BytesMut::new();
 	av1c.encode_body(&mut description).map_err(crate::Error::mp4)?;
 
-	let mut config = VideoConfig::new(crate::codec::av1::av1_from_av1c(&av1c));
-	config.color = crate::codec::av1::color(&av1c.config_obus);
+	let mut config = crate::codec::av1::config_from_av1c(av1c_data)?;
 	config.description = Some(description.freeze());
 	Ok(config)
 }

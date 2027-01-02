@@ -114,14 +114,7 @@ fn assert_http_timeout(error: crate::Error) {
 
 fn test_client() -> Client {
 	let timeout = Duration::from_millis(100);
-	let policy = DialPolicy::any();
-	let http = builder_with_timeouts(&policy, timeout, timeout).build().unwrap();
-	Client {
-		http,
-		policy,
-		connect_timeout: timeout,
-		request_timeout: timeout,
-	}
+	Client::build(DialPolicy::any(), timeout, timeout).unwrap()
 }
 
 #[test]
@@ -236,16 +229,11 @@ async fn dial_policy_checks_redirects_and_answers() {
 		);
 	let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let policy = DialPolicy::public();
-	let http = builder(&policy)
+	let mut client = Client::new(Config { policy: policy.clone() }).unwrap();
+	client.http = builder_with_timeouts(&policy, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
 		.resolve("endpoint.test", server.local_addr().unwrap())
 		.build()
 		.unwrap();
-	let client = Client {
-		http,
-		policy,
-		connect_timeout: CONNECT_TIMEOUT,
-		request_timeout: REQUEST_TIMEOUT,
-	};
 	let serve = axum::serve(server, app);
 	let check = async {
 		for path in ["literal", "name", "scheme", "ice"] {
@@ -327,4 +315,35 @@ fn mixed_dns_answers() {
 	let addrs = resolved([local, public, local].into_iter(), &policy).unwrap();
 	assert_eq!(addrs.collect::<Vec<_>>(), [public]);
 	assert!(resolved(std::iter::empty(), &policy).unwrap().next().is_none());
+}
+
+/// A fresh reqwest client per request would also open a new TCP connection.
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn signaling_reuses_connections_for_deletes_and_bearer_posts() {
+	use axum::{Router, extract::ConnectInfo, routing::any};
+	use std::net::SocketAddr;
+	kio::clock::host_time();
+	let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url: Url = format!("http://{}/", server.local_addr().unwrap()).parse().unwrap();
+	let app = Router::new().route(
+		"/",
+		any(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+	);
+	let serve = axum::serve(server, app.into_make_service_with_connect_info::<SocketAddr>());
+	let check = async {
+		let client = Client::new(Default::default()).unwrap();
+		let bearer = Bearer::new("token").unwrap();
+		for (method, auth) in [(Method::DELETE, None), (Method::POST, Some(&bearer))] {
+			let peer = async || {
+				let request = client.request(method.clone(), url.clone(), auth).unwrap();
+				read_body(request.send().await.unwrap()).await.unwrap()
+			};
+			assert_eq!(peer().await, peer().await, "{method}");
+		}
+	};
+	tokio::select! {
+		_ = serve => panic!("server ended"),
+		_ = check => {}
+	}
 }

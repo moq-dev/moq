@@ -533,6 +533,52 @@ async fn a_takeover_reports_only_what_it_plays() {
 	drop((route, catalog, next_route, next_catalog));
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_an_entirely_skipped_catalog_reports_the_required_draft() {
+	let empty = "the catalog contains no playable audio or video renditions";
+	for (snapshot, expected) in [
+		("{}", empty),
+		(
+			r#"{"video":{"renditions":{"next":{"version":6}}},"json":{"tracks":{"data":{"mode":"snapshot"}}}}"#,
+			empty,
+		),
+		(
+			r#"{"video":{"renditions":{"next":{"version":6}}},"include":{"other":{"version":7}}}"#,
+			"all catalog entries were skipped (moq-hang draft 7 required to read them all)",
+		),
+	] {
+		let origin = moq_tokio::origin::spawn();
+		let route = origin.route("room", moq_net::origin::RouteOptions::hidden()).unwrap();
+		let track = route
+			.broadcast()
+			.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
+			.unwrap();
+		let update = |ms, json: &'static str| {
+			let at = moq_net::Timestamp::from_millis(ms).unwrap();
+			track
+				.append_group(moq_net::frame::Frame::new(at, json))
+				.unwrap()
+				.finish_at(ms + 1)
+				.unwrap();
+		};
+		update(0, r#"{"audio":{"renditions":{"future":{"version":8}}}}"#);
+		route.announce().unwrap();
+		let mut player = play(&origin, pulled());
+		until(&mut player, |p| p.catalog().is_some()).await;
+		assert!(matches!(player.status(), Status::Online(_)));
+
+		// Only the last snapshot can explain why playback never started.
+		update(1, snapshot);
+		let _finished = track.finish().unwrap();
+		until(&mut player, |p| p.status().is_over()).await;
+		assert_eq!(
+			player.status(),
+			Status::Failed(Error::Unplayable(expected.into())),
+			"{snapshot}"
+		);
+	}
+}
+
 /// A broadcast with no video, muted throughout, plays nothing for want of trying: its end is no
 /// failure.
 #[tokio::test(start_paused = true)]

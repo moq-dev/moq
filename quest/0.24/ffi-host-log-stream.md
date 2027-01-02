@@ -32,7 +32,7 @@ Steps:
    - **Python**: regenerate `py/moq-ffi` re-exports; add `log_subscribe` / `Log` / `LogRecord` to `py/moq-rs/moq/log.py` and `py/moq-rs/moq/__init__.py` (`__all__`), with a test in `py/moq-rs/tests/`.
    - **C++ & C**: verify generated `moq::log_subscribe` / `moq::Log` (`cpp/moq`) and `moq_log_subscribe` / `moq_log_*` (`c/moq`) build cleanly and exercise `moq_log_subscribe` in `c/moq/test/probe.c` / `cpp/moq/test/`.
    - **Frozen wrappers (`go/`, `swift/`, `kt/`)**: regenerate UniFFI bindings only if needed to keep builds green; add no new wrapper APIs or tests.
-4. **Verify**: run `just api-diff --deny --changed=origin/main` (strictly additive), `just test interop --all` (required for `moq-ffi` changes), binding checks (`just py check`, `just cpp check`, `just c check`, plus compile checks for frozen wrappers), and `just ci`.
+4. **Verify**: run `just api-diff --deny --changed=origin/main` (strictly additive), `just test interop --changed origin/main` (required for `moq-ffi` changes), binding checks (`just py check`, `just cpp check`, `just c check`, plus compile checks for frozen wrappers), and `just ci`.
 5. **Downstream follow-up**: once shipped, file a follow-up issue in `moq-dev/obs` to switch `obs-moq` from `moq::log_level` to `moq::log_subscribe` forwarding into `blog()`.
 
 Public API: additive (`moq_log_subscribe`, `MoqLog`, and `MoqLogRecord` in `moq-ffi` mirrored across active Python, C++, and C bindings). Wire: none.

@@ -26,8 +26,7 @@ promote the core verification wave (`formal-invariants/`, `send-credit-machine`,
 `sim-metamorphic-cache`, `cluster-fault-schedules`, `relay-soak`,
 `audio-bufferbloat-av`, `watch-av-replay-gate`, `js-verify-bfs`, and
 `tsan-ffi-media-relay`) into `0.22.0` ahead of `0.22.x` additive work, leaving
-gateway/JS parser fuzzers and later verification waves (`kla-non-core`,
-`kuic-cc-sim`, `ts-verify`, `video-quality`) in `0.22.x` (rejected: promoting
+gateway/JS parser fuzzers and later verification waves (`kuic-cc-sim`, `ts-verify`, `video-quality`) in `0.22.x` (rejected: promoting
 only 6 quests; leaving verification in `0.22.x`; promoting parser fuzzers too).
 
 Completed 2026-12-28 in [the cache-oracle sweep bug cleanup](https://github.com/moq-dev/moq/pull/14816)
@@ -44,8 +43,10 @@ keeps the 12 KiB/s live-heap limit on the remaining allocations.
 
 Completed 2026-12-28 in [#14850](https://github.com/moq-dev/moq/pull/14850).
 File playback drains queued audio and video when a publisher finishes and
-disconnects immediately. The broader [CLI test clock migration](/quest/0.24/strict-tests/cli.md)
-remains separate.
+disconnects immediately. (The former `0.24/strict-tests/` Vango Rust test
+migration epic was retired 2027-01-02 in favor of the full native Rattle exit
+and `kixel-ai/snek#936` tracked in
+[crates-io-linked-mir2rs-publish.md](/quest/parked/rattle-native-exit/crates-io-linked-mir2rs-publish.md).)
 
 Completed 2026-12-28: the test-flakes-11 epic. All four child fixes landed on
 `main`: [#14854](https://github.com/moq-dev/moq/pull/14854) (JS history reads),

@@ -21,11 +21,10 @@ An input outside every current workspace selects all packages, including shared
 inputs such as `js/justfile`, `test/tsconfig.json`, `drafts/`, Rust's shared JSON
 vectors, and the root manifest and lockfile. So does `js/common/`: it is the
 `@moq/common` workspace, but every package runs its build scripts by path.
-Biome is a separate selection: the dispatcher's `biome` module runs on changed
-files locally and runs `just biome` over the whole repository in strict CI for
-scripts, `tsconfig`, manifests, lockfiles, and `biome.jsonc`, since its type-aware
-rules read across files. Data files (JSON, CSS, HTML, YAML) run on the changed
-files. The shrinking lists it holds, `js/common/*.allow`, select neither a package
+Biome checks changed files in both `just check` and `just ci`. Changes to rules,
+configuration, manifests, lockfiles or the checker itself trigger a full scan.
+Nightly and `just gate` run full Biome and fallow scans to catch cross-file regressions.
+The shrinking lists Biome holds, `js/common/*.allow`, select neither a package
 nor the whole-repository run. Biome's full HTML support counts Vue template reads
 as uses; its HTML formatter stays opt-in.
 Unrelated paths are filtered by the dispatcher first.

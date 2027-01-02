@@ -276,7 +276,7 @@ impl Ladder {
 			options.codec_fallback,
 			name,
 			source,
-			None,
+			&std::collections::HashMap::new(),
 		)
 		.ok()?
 		.into_iter()

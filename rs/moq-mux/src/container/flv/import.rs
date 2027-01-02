@@ -358,13 +358,18 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			let tag = self.buffer.split_to(total);
 			let body = &tag[TAG_HEADER_LEN..TAG_HEADER_LEN + data_size];
 			// FLV timestamps are milliseconds: a 24-bit field plus an 8-bit
-			// most-significant extension byte. Sequence headers and metadata do
-			// not advance the media epoch, so only coded media participates in
-			// wrap reconstruction.
+			// most-significant extension byte. Sequence headers share the media
+			// epoch and must be unwrapped too, since they can arrive after a wrap.
 			let raw = (read_u24(&tag[4..7]) as u64) | ((tag[7] as u64) << 24);
 			let timestamp = match coded_media(tag_type, body) {
 				true => self.unwrap_timestamp(raw),
-				false => raw,
+				// Codec sequence headers describe the current epoch but do not advance it.
+				// A zero-stamped header is the encoder's unset timestamp and must remain
+				// at zero, while a real post-wrap stamp follows the coded sample's epoch.
+				false => match self.timestamp {
+					Some(previous) if raw != 0 => unwrap_timestamp(previous, raw),
+					_ => raw,
+				},
 			};
 
 			match tag_type {
@@ -387,18 +392,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	fn unwrap_timestamp(&mut self, raw: u64) -> u64 {
-		const MOD: u64 = 1 << 32;
-		const HALF: u64 = MOD / 2;
 		let Some(previous) = self.timestamp else {
 			self.timestamp = Some(raw);
 			return raw;
 		};
-		let mut timestamp = (previous & !(MOD - 1)) | raw;
-		if timestamp.saturating_add(HALF) < previous {
-			timestamp = timestamp.saturating_add(MOD);
-		} else if timestamp > previous.saturating_add(HALF) && timestamp >= MOD {
-			timestamp = timestamp.saturating_sub(MOD);
-		}
+		let timestamp = unwrap_timestamp(previous, raw);
 		self.timestamp = Some(timestamp);
 		timestamp
 	}
@@ -1087,6 +1085,18 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		result
 	}
+}
+
+fn unwrap_timestamp(previous: u64, raw: u64) -> u64 {
+	const MOD: u64 = 1 << 32;
+	const HALF: u64 = MOD / 2;
+	let mut timestamp = (previous & !(MOD - 1)) | raw;
+	if timestamp.saturating_add(HALF) < previous {
+		timestamp = timestamp.saturating_add(MOD);
+	} else if timestamp > previous.saturating_add(HALF) && timestamp >= MOD {
+		timestamp = timestamp.saturating_sub(MOD);
+	}
+	timestamp
 }
 
 /// Whether an FLV tag carries a coded media sample whose timestamp advances the media epoch.

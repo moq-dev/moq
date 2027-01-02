@@ -255,8 +255,9 @@ export type BroadcastControls = {
 	catalogFormat: Signal<CatalogFormat | undefined>;
 
 	/**
-	 * The manual-mode catalog source. Used directly when catalogFormat is "manual";
-	 * ignored otherwise. Read `out.catalog` for the effective catalog in any mode.
+	 * The catalog source when `catalogFormat` is `"manual"`. Read `out.catalog` for the effective catalog.
+	 * Use `catalog.set(parsed, true)` when supplying parsed catalogs. Two values that differ only
+	 * in their skipped entries compare equal to a Signal.
 	 */
 	catalog: Signal<Catalog.Root | undefined>;
 };
@@ -309,9 +310,10 @@ export type BroadcastProps = (
  * - `"offline"`: one could answer and the broadcast is not there, or its publisher finished it and
  *   playback has nothing of it left to play.
  * - `"loading"`: the broadcast is there and no catalog was accepted yet.
- * - `"live"`: a catalog was accepted.
+ * - `"live"`: the catalog has a readable entry or is intentionally empty.
  * - `"error"`: the broadcast was refused, or its catalog could not be read. See `error`.
- * - `"unsupported"`: its catalog requires a newer player.
+ * - `"unsupported"`: the catalog itself or every entry in it requires a newer player.
+ *   In the latter case `out.catalog` still holds the parsed catalog and later updates can restore `"live"`.
  */
 export type Status = "connecting" | "offline" | "loading" | "live" | "error" | "unsupported";
 
@@ -638,10 +640,8 @@ export class BroadcastReader {
 		this.enabled = wiring.enabled;
 		this.sync = this.#in.sync;
 
-		this.drained = new Derived(
-			[this.#progress, this.#finished, this.#in.tail],
-			(progress, finished, tail) => progress === "live" && finished && !tail,
-		);
+		// A finished archive can hand playback back to live even if its last snapshot was unsupported.
+		this.drained = new Derived([this.#finished, this.#in.tail], (finished, tail) => finished && !tail);
 		this.settled = new Derived([this.#finished, this.#manual], (finished, manual) => finished || manual);
 		this.#includeIds = this.#signals.computed((effect) => Object.keys(effect.get(this.#raw)?.include ?? {}));
 
@@ -913,10 +913,7 @@ export class BroadcastReader {
 				accepted =
 					catalog &&
 					Catalog.checkResolvable(Catalog.checkRenditions(Catalog.RootSchema.parse(catalog)), name);
-				if (accepted) {
-					status = "live";
-					warnSkipped(name, accepted);
-				}
+				if (accepted) status = catalogStatus(name, accepted, catalog);
 			} catch (err) {
 				if (err instanceof Catalog.UnsupportedVersion) status = "unsupported";
 				else {
@@ -1018,8 +1015,7 @@ export class BroadcastReader {
 
 					this.#raw.set(Catalog.checkResolvable(Catalog.checkRenditions(update), name), true);
 					if (next.origin) this.#place(next.origin);
-					this.#progress.set("live");
-					warnSkipped(name, update);
+					this.#progress.set(catalogStatus(name, update));
 				}
 			} catch (err) {
 				// The broadcast leaving, or the session carrying it, is no fault of the catalog.
@@ -1232,7 +1228,7 @@ export class Broadcast extends BroadcastReader implements Readonly<BroadcastCont
 	readonly follow: Signal<boolean>;
 	/** The catalog format to read, or undefined to detect it from the name. */
 	readonly catalogFormat: Signal<CatalogFormat | undefined>;
-	/** The catalog to use when {@link catalogFormat} is `"manual"`. */
+	/** The manual catalog. See {@link BroadcastControls.catalog} for updating parsed catalogs. */
 	readonly catalog: Signal<Catalog.Root | undefined>;
 
 	constructor(props: BroadcastProps) {
@@ -1260,8 +1256,21 @@ export class Broadcast extends BroadcastReader implements Readonly<BroadcastCont
 	}
 }
 
-// The rest of the catalog plays; an entry a newer draft defines only costs the viewer that entry.
-function warnSkipped(name: Moq.Path.Valid, root: Catalog.Root) {
-	const skipped = Catalog.skipped(root);
-	if (skipped) console.warn("catalog entries need moq-hang draft", skipped.version, "to read", name, skipped);
+// Check the parsed maps before filtering by reachability. Even an unannounced entry is readable.
+function catalogStatus(name: Moq.Path.Valid, root: Catalog.Root, manual?: Catalog.Root): "live" | "unsupported" {
+	// Revalidating an already parsed manual catalog creates fresh maps without its skip records.
+	const skipped = Catalog.skipped(root) ?? (manual && Catalog.skipped(manual));
+	if (!skipped) return "live";
+	console.warn("catalog entries need moq-hang draft", skipped.version, "to read", name, skipped);
+
+	const sections = [
+		root.video?.renditions,
+		root.audio?.renditions,
+		root.text?.renditions,
+		root.thumbnail?.renditions,
+		root.json?.tracks,
+		root.binary?.tracks,
+		root.include,
+	];
+	return sections.some((entries) => entries && Object.keys(entries).length > 0) ? "live" : "unsupported";
 }

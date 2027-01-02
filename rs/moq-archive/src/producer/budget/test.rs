@@ -142,3 +142,18 @@ fn without_a_budget_everything_is_admitted() {
 	assert_eq!(held.bytes(), (1 << 40) + 1);
 	assert_eq!(poll(&mut share.claim(7)).unwrap().bytes(), 7);
 }
+
+#[test]
+fn replacing_an_admitted_frame_claim_releases_it_before_requesting_room() {
+	let budget = budget(10, 10, 10);
+	let share = Share::new(Some(&budget.group("a")));
+	let mut slot = Some(share.claim(6));
+	assert_eq!(budget.used(), 6);
+	Claim::for_frame(&mut slot, 6, |_| panic!("lost our place"));
+	let claim = Claim::for_frame(&mut slot, 8, |bytes| {
+		assert_eq!(budget.used(), 0, "still holding the first reservation");
+		share.claim(bytes)
+	});
+	assert_eq!(poll(claim).unwrap().bytes(), 8);
+	assert_eq!(budget.used(), 0);
+}

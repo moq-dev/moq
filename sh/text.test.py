@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the text gate in a real Git repository."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -117,6 +118,21 @@ class TextTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("em dashes are forbidden", result.stderr)
         self.assertIn("doc(hidden)] is forbidden", result.stderr)
+
+    def test_every_search_caps_git_grep_threads(self):
+        trace = self.repo / ".git/trace.json"
+        self.env.update(GIT_TRACE2_EVENT=str(trace), GIT_TRACE2_CONFIG_PARAMS="grep.threads")
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = [json.loads(line) for line in trace.read_text().splitlines()]
+        searches = {event["sid"] for event in events if event["event"] == "cmd_name" and event["name"] == "grep"}
+        capped = {
+            event["sid"]
+            for event in events
+            if event["event"] == "def_param" and (event["param"], event["value"]) == ("grep.threads", "8")
+        }
+        self.assertTrue(searches)
+        self.assertEqual(searches, capped)
 
     def test_git_errors_fail(self):
         self.git("config", "grep.patternType", "invalid")

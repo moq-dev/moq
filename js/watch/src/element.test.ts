@@ -3,6 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { FakeVideoFrame } from "@moq/common/media.test";
 import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
+import * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
 import { accept } from "../../net/src/connection/index.ts";
@@ -174,6 +175,26 @@ test("catalog formats refuse unknown values rather than selecting detection", ()
 	for (const format of ["hang", "msf", "manual"]) expect(parseCatalogFormat(format)).toBe(format);
 	expect(parseCatalogFormat(null)).toBeUndefined();
 	for (const invalid of ["", "guess"]) expect(() => parseCatalogFormat(invalid)).toThrow("catalog-format");
+});
+
+test("replacing a manual catalog can change only which entries were skipped", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	const el = new MoqWatch();
+	onTestFinished(() => el.close());
+	el.catalogFormat = "manual";
+	el.connectedCallback();
+	const skipped = Catalog.RootSchema.parse({ include: { next: { version: Catalog.VERSION + 1 } } });
+	const empty = Catalog.RootSchema.parse({ include: {} });
+	el.catalog = skipped;
+	await yieldNow();
+	expect(el.broadcast.out.status.peek()).toBe("unsupported");
+	el.catalog = empty;
+	await yieldNow();
+	expect(el.broadcast.out.status.peek()).toBe("live");
+	el.catalog = skipped;
+	await yieldNow();
+	expect(el.broadcast.out.status.peek()).toBe("unsupported");
 });
 
 test("only an explicit DVR mode starts in history", () => {

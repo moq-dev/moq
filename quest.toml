@@ -378,11 +378,13 @@ bash sh/local.sh just rattle
 bash sh/local.sh just rattle-rust
 """
 
+# Weekly runs all Miri and Kani tasks. Dispatch also names them explicitly for the full gate,
+# for Kani proof or setup edits, and for manual runs.
 # Each Miri harness alone, over the crates its snek.toml reaches, so a cached pass covers exactly what ran.
 # sh/dispatch.d/rattle.sh names the ones a diff reaches, and sh/quest-tasks.test.py holds `paths` to those crates.
 # The flake pins the nightly, which the dev shell's derivation leaves out.
 [tests.rattle_miri_parity]
-tier = "pr"
+tier = "weekly"
 paths = [
     "snek.toml",
     "rattle/kio/",
@@ -401,19 +403,19 @@ inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nigh
 run = "bash sh/local.sh just rattle-rust miri parity"
 
 [tests.rattle_miri_live_cases]
-tier = "pr"
+tier = "weekly"
 paths = ["snek.toml", "rattle/kio/", "rattle/live_cases/", "rattle/live_datagrams/", "rattle/live_track/", "rattle/slab_store/", "rattle/waiters/"]
 inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
 run = "bash sh/local.sh just rattle-rust miri live_cases"
 
 [tests.rattle_miri_cache_cases]
-tier = "pr"
+tier = "weekly"
 paths = ["snek.toml", "rattle/cache_cases/", "rattle/fetch_coalesce/", "rattle/group_cache/", "rattle/kio/", "rattle/rangemap/", "rattle/slab_store/"]
 inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
 run = "bash sh/local.sh just rattle-rust miri cache_cases"
 
 [tests.rattle_miri_route_cases]
-tier = "pr"
+tier = "weekly"
 paths = [
     "snek.toml",
     "rattle/health_monitor/",
@@ -431,7 +433,7 @@ inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nigh
 run = "bash sh/local.sh just rattle-rust miri route_cases"
 
 [tests.rattle_miri_bridge_cases]
-tier = "pr"
+tier = "weekly"
 paths = [
     "snek.toml",
     "rattle/bridge_cases/",
@@ -457,7 +459,7 @@ inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nigh
 run = "bash sh/local.sh just rattle-rust miri bridge_cases"
 
 [tests.rattle_miri_ietf_cases]
-tier = "pr"
+tier = "weekly"
 paths = [
     "snek.toml",
     "rattle/fetch_coalesce/",
@@ -491,7 +493,7 @@ inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nigh
 run = "bash sh/local.sh just rattle-rust miri ietf_cases"
 
 [tests.rattle_miri_lite07_cases]
-tier = "pr"
+tier = "weekly"
 paths = [
     "snek.toml",
     "rattle/fetch_coalesce/",
@@ -537,7 +539,7 @@ inputs = [
 run = "bash sh/local.sh just rattle-rust miri lite07_cases"
 
 [tests.rattle_miri_lite08_cases]
-tier = "pr"
+tier = "weekly"
 paths = [
     "snek.toml",
     "rattle/fetch_coalesce/",
@@ -568,7 +570,7 @@ inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nigh
 run = "bash sh/local.sh just rattle-rust miri lite08_cases"
 
 [tests.rattle_miri_moq_host]
-tier = "pr"
+tier = "weekly"
 paths = [
     "snek.toml",
     "rattle/fetch_coalesce/",
@@ -611,7 +613,7 @@ run = "bash sh/local.sh just rattle-rust miri moq_host"
 # build reads, and the pins. Each proof runs in its own flake shell, so unlike the other tasks'
 # it names flake.nix and flake.lock itself: the dev shell's derivation misses a change to those.
 [tests.kani_kuic]
-tier = "pr"
+tier = "weekly"
 os = ["linux"]
 paths = [
     "rs/kuic/",
@@ -631,7 +633,7 @@ paths = [
 run = "bash sh/local.sh nix develop .#kani --command just rs kani kuic"
 
 [tests.kani_kixel_net]
-tier = "pr"
+tier = "weekly"
 os = ["linux"]
 paths = [
     "rs/kixel-net/",
@@ -649,7 +651,7 @@ paths = [
 run = "bash sh/local.sh nix develop .#kani --command just rs kani kixel-net"
 
 [tests.kani_moq_net]
-tier = "pr"
+tier = "weekly"
 os = ["linux"]
 paths = [
     "rs/moq-net/",
@@ -668,7 +670,7 @@ paths = [
 run = "bash sh/local.sh nix develop .#kani --command just rs kani moq-net"
 
 [tests.kani_kuic_sock]
-tier = "pr"
+tier = "weekly"
 os = ["linux"]
 paths = [
     "rs/kuic-sock/",
@@ -686,7 +688,7 @@ paths = [
 run = "bash sh/local.sh nix develop .#kani --command just rs kani kuic-sock"
 
 [tests.kani_moq_uring]
-tier = "pr"
+tier = "weekly"
 os = ["linux"]
 paths = [
     "rs/moq-uring/",
@@ -710,7 +712,7 @@ paths = [
 run = "bash sh/local.sh nix develop .#kani --command just rs kani moq-uring"
 
 [tests.kani_kongest]
-tier = "pr"
+tier = "weekly"
 os = ["linux"]
 paths = [
     "rs/kongest/",
@@ -728,7 +730,7 @@ paths = [
 run = "bash sh/local.sh nix develop .#kani --command just rs kani kongest"
 
 [tests.kani_moq_auth]
-tier = "pr"
+tier = "weekly"
 os = ["linux"]
 paths = [
     "rs/moq-auth/",
@@ -790,8 +792,9 @@ os = ["linux"]
 paths = ["rs/kixel-net/verify/route-algebra/", "rs/kixel-net/src/route/", "test/justfile", "flake.nix", "flake.lock", "nix/route-proof.nix"]
 run = "bash sh/local.sh just test route-proof"
 
+# Nightly and the full gate check all exports and architectural boundaries.
 [tests.dead_code]
-tier = "pr"
+tier = "nightly"
 paths = [
     "**/*.js",
     "**/*.jsx",

@@ -33,9 +33,9 @@ Execution order:
    - [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.23.x/relay-fast-path/kuic-slab-streams.md) (`[M]`)
    - [Zero-copy RX, cached send headers, and caller-owned TX buffers in moq-uring](/quest/0.23.x/relay-fast-path/uring-zero-copy-tx.md) (`[M]`)
    - [Evaluate moq-tokio ingress contention and batched read_datagrams](/quest/0.23.x/relay-fast-path/tokio-ingress-contention.md) (`[S]`)
-4. Once all children merge, run the paired end-to-end comparison (`just bench-profile instructions`, `just bench-runtime` and `just bench-relay` across `chat`, `fanout`, `video` and `video-heavy` at 1, 4 and 16 workers). Record whether userspace crossed the `<10k instr/frame` threshold gating [relay-af-xdp-spike.md](/quest/0.24/relay-af-xdp-spike.md). Separately rerun the uncapped bulk GSO video workload from step 3 on a single relay core. Verify transport saturation and report delivered throughput against the 15 to 40+ Gbps per core target.
+4. Once all children merge, run the paired end-to-end comparison (`just bench-profile instructions`, `just bench-runtime` and `just bench-relay` across `chat`, `fanout`, `video` and `video-heavy` at 1, 4 and 16 workers). Record whether userspace crossed the `<10k instr/frame` threshold gating [relay-af-xdp-spike.md](/quest/parked/rattle-native-exit/relay-af-xdp-spike.md). Separately rerun the uncapped bulk GSO video workload from step 3 on a single relay core. Verify transport saturation and report delivered throughput against the 15 to 40+ Gbps per core target.
 
 ## Related
 
 - [Measure and cut relay per-connection idle RAM](/quest/0.23.x/relay-idle-connection-ram.md) - complementary relay memory reduction alongside this fast-path epic
-- [Spike: AF_XDP kernel-bypass QUIC socket backend for moq-relay](/quest/0.24/relay-af-xdp-spike.md) - next step toward ~2k-3.5k instr/frame once userspace crosses <10k instr/frame
+- [Spike: AF_XDP kernel-bypass QUIC socket backend for moq-relay](/quest/parked/rattle-native-exit/relay-af-xdp-spike.md) - next step toward ~2k-3.5k instr/frame once userspace crosses <10k instr/frame and native Rattle `moq-relay` lands

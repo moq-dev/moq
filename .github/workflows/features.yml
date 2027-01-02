@@ -27,10 +27,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The queue checks default features only. Nightly runs the feature matrix,
-        # the WASI lint and the all-features docs; Weekly release lints and tests the
-        # whole workspace with every feature. One job per shard keeps each well
-        # inside the hour: together they outgrew it.
+        # Nightly checks each library without default features in the isolated
+        # shard, the other feature combinations, WASI and all-features docs.
+        # Weekly release lints and tests the whole workspace with every feature.
+        # Together the shards outgrew an hour, so each gets its own job.
         shard: ${{ fromJSON(inputs.shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

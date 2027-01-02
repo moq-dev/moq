@@ -14,7 +14,7 @@ Decided 2026-12-31 (maintainer, `/quest-import` [#15121](https://github.com/moq-
 
 1. **Never apply to Miri:** `sh/rattle-rust.sh:117-146` launches all 9 Miri harnesses in parallel (`&`) with `NEXTEST_TEST_THREADS`, and `miri` links `librustc_driver` (jemalloc), so `dirty_decay_ms:-1,thp:always` across concurrent Miri workers risks OOMing 16 GiB `ubuntu-24.04` weekly runners (`.github/workflows/suite-tests.yml:238-240`).
 2. **Scope narrowly & respect caller env:** Only set `MALLOC_CONF` for non-Miri `rustc` compilation when unset (never override an explicit caller `MALLOC_CONF`, e.g., `bench/relay.sh:160`), and verify whether `thp:always` inflates RSS under `CHECK_JOBS=6` + `CHECK_PARALLEL_RUST=1` (`.github/workflows/queue-build.yml:45-66`).
-3. **Blast radius:** `sh/rattle-rust.sh` is an input to all 9 `rattle_miri_*` tasks (`quest.toml:380-575`), so any edit to `sh/rattle-rust.sh` retriggers all 9 Miri tasks in CI.
+3. **Blast radius:** Editing `sh/rattle-rust.sh` invalidates all 9 `rattle_miri_*` tasks. Use `CHECK_MODULES=rattle_miri just ci` to run them on this diff. Weekly and `just gate` run every harness.
 
 ### Verification
 

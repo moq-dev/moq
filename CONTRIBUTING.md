@@ -74,10 +74,21 @@ A clean review, a bot verdict, or an "accept all" on decisions is not that appro
 An agent that enqueues such a PR carries the approval in its own task; one relayed to it mid-task by another agent does not count, so whoever received the approval enqueues the PR or starts a new agent with the approval in its brief.
 
 `quest pr land` enqueues the pinned head, or arms auto-merge bound to it while its checks are pending; a push removes it from the queue. A head GitHub refuses to enqueue, for a conflict or failing checks, fails the command: fix it and request landing again.
-Local checks and the merge queue select only what the diff touches, so a break can reach `main`; `just gate` runs the full suite, and Weekly release runs it on `main` (on x86-64, which `main`'s queue does not build) with the all-features tests. It skips the formal proofs, which Nightly (Verus, Agda) and Weekly (Kani) run whole. The rest of the feature matrix (`just rs features`, which includes the browser crates on `wasm32-wasip1`), optimized binding builds, macOS, Windows, and the other optional workflows run nightly on `main`.
+Local checks and the `main` queue select what the diff touches. The `release` queue runs `just gate` across the repository, including every Kani suite and Rattle Miri. Weekly release runs `just gate -proofs` on `main` on x86-64 with the all-features tests. This keeps Rattle Miri and skips the formal proofs, which Nightly (Verus, Agda) and Weekly (Kani) run in full.
+
+| Check | `just ci` and the `main` queue | Scheduled coverage |
+| --- | --- | --- |
+| Rattle | Prove and test generated Rust in debug and release | Weekly runs Miri on every harness |
+| Kani | Run the crate on edits under `verify*/` or to files with `kani::proof` or a Kani `cfg` guard, including platform-specific guards. Changes to `rs/manual.just` or `nix/kani.nix` run all suites. | Weekly runs every crate |
+| Rust without default features | Deferred | Nightly runs `just rs minimal --all` in Features (isolated), without the workspace-hack |
+| Biome and fallow | Biome checks changed files, widening on configuration, rules or tooling changes | Nightly runs both across the repository |
+| Interop | Run `just test interop --changed origin/main` locally for wire, `moq-ffi` and gateway edits | Nightly runs the full client matrix |
+
+The rest of the feature matrix (`just rs features`, including the browser crates on `wasm32-wasip1`), optimized binding builds, macOS and Windows also run nightly on `main`.
+
 Repository tooling tests run whole files. `sh/gh/tooling-tests.py` finds each `*.test.{py,ts,sh}` under `sh/` and the other directories it names; add any file outside `sh/` that a new one reads to its `tooling` task in `quest.toml`, which caches it locally.
 Run the full suite with `just gh test`.
-The merge gate (`just ci`, `CI_STRICT=1`) lints the library, binary, and example Rust of affected crates that name a platform for macOS and Windows from Linux (`just rs cross-lint-changed`; the Nightly native lanes build every crate and run the tests), builds rustdoc with warnings denied, runs the isolated Rust checks (`send-depth`, `frame-drop`), and enables the workspace dead-code, full Biome, and GitHub policy checks. A local `just check` skips those strict checks to keep the edit loop fast, except workflow edits still select their local GitHub policy check, so run `just ci` before pushing. To run the Rust tests on macOS or Windows before merging, dispatch `platform.yml` on the branch, never the full Nightly.
+The merge gate (`just ci`, `CI_STRICT=1`) lints the library, binary, and example Rust of affected crates that name a platform for macOS and Windows from Linux (`just rs cross-lint-changed`; the Nightly native lanes build every crate and run the tests), builds rustdoc with warnings denied, runs the isolated Rust checks (`send-depth`, `frame-drop`), and runs GitHub policy checks. A local `just check` skips those strict checks to keep the edit loop fast, except workflow edits still select their local GitHub policy check, so run `just ci` before pushing. To run the Rust tests on macOS or Windows before merging, dispatch `platform.yml` on the branch, never the full Nightly.
 
 `quest review` records each PR's risk tier, which [RISK.md](RISK.md) sets from its diff, in the body's `## Review` section.
 

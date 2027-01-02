@@ -326,14 +326,14 @@ impl Pipeline {
 		let refusable = self.rungs.is_empty() && self.decoded.as_ref().is_some_and(decoded::Producer::wanted);
 		let mut resolved = Vec::new();
 		let mut withheld = BTreeMap::new();
-		let held = carry.iter().find_map(|published| published.rung.ceiling);
+		let held = catalog::held(carry.iter().map(|published| &published.rung));
 		for (configured, rung) in catalog::resolve_configured(
 			&self.config.ladder,
 			self.config.deinterlace,
 			self.config.codec_fallback,
 			source_name,
 			source,
-			held,
+			&held,
 		)? {
 			let reason = match rung {
 				Ok(rung) if catalog::paces(&rung, self.context.interval) => {
@@ -509,7 +509,13 @@ impl Pipeline {
 			.rungs
 			.iter()
 			.filter(|published| match source {
-				Some(source) => !catalog::holds(&self.config.ladder, &published.rung, source, &self.context),
+				Some(source) => !catalog::holds(
+					&self.config.ladder,
+					self.config.deinterlace,
+					&published.rung,
+					source,
+					&self.context,
+				),
 				None => !catalog::paces(&published.rung, self.context.interval),
 			})
 			.map(|published| published.rung.name.clone())

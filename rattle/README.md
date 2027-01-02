@@ -269,10 +269,11 @@ relay with `rs/moq-net` at its ends. The `_faults` functions of `route_cases` ch
 and `ROUTE_CASES=1000000` runs that many random scripts of them rather than a few thousand. For `any_order_of_streams` of
 `bridge_cases`, `SEEDS=100000` does so, `SEED=8` runs one alone, and `TRACE=1` prints each step that a relay takes.
 
-`just check` runs `just rattle` and passes the changed crates to `just rattle-rust CRATE...`. Each harness that depends on
+`just check` and `just ci` run `just rattle` and pass the changed crates to `just rattle-rust CRATE...`. Each harness that depends on
 one of them runs in debug and release. Use `just rattle-rust --list CRATE...` to see which, or omit the crates to run them
-all. On Linux, `just ci` also runs `just rattle-rust miri CRATE...` on the nightly Rust that the flake pins. The weekly tests
-run `just rattle-rust miri` over all of them, and `just rattle-rust asan`, which needs a nightly Rust with `rust-src`.
+all. On Linux, use `CHECK_MODULES=rattle_miri just ci` to run Miri on the affected harnesses with the flake's pinned
+nightly Rust. Weekly and `just gate` run Miri on every harness. Weekly also runs `just rattle-rust asan`, which needs
+a nightly Rust with `rust-src`.
 
 To add a case, add a line with the function and the input in hex to `cases.txt`, and `snek prove --write CRATE` adds
 the answer. A `miri` at the end of the line runs it under Miri too, so keep that to short ones.

@@ -170,10 +170,11 @@ async fn qmux_request_preserves_fin() {
 		recv: recv.clone(),
 	};
 	let server = Records { send: recv, recv: send };
-	let (client, server) = futures_util::join!(
+	let (client, server) = futures_util::future::join(
 		qmux::Session::connect(client, Default::default()),
 		qmux::Session::accept(server, Default::default()),
-	);
+	)
+	.await;
 	let (local, outgoing) = client.unwrap();
 	let (peer, incoming) = server.unwrap();
 	let outgoing = kio::clock::sim::spawn(outgoing);

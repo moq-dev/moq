@@ -3443,9 +3443,9 @@ fn burst<F: Framing>(
 		// A PES shorter than its frame carries part of one.
 		let frames = u32::try_from(pes_len.checked_div(len)?).ok()?.max(1);
 		units = frames.saturating_mul(held);
-		span = duration.saturating_mul(frames).min(MAX_SPAN);
+		span = duration.saturating_mul(frames);
 	}
-	(units > 1).then_some(span)
+	(units > 1).then_some(span.min(MAX_SPAN))
 }
 
 /// The importer a [`FramedStream`] publishes through.
@@ -5623,6 +5623,16 @@ pub(super) mod test {
 			frames.first().map(|f| f.payload.to_vec()),
 			Some(whole.clone()),
 			"the first published picture is not the whole keyframe"
+		);
+	}
+
+	#[test]
+	fn complete_pes_burst_is_capped_at_one_second() {
+		// 48 AAC frames of 1024 samples at 48 kHz span 1.024 s.
+		let data = adts_frame(8, 0x30).repeat(48);
+		assert_eq!(
+			super::burst(&super::Aac::default(), &data, 0, 0, None),
+			Some(Duration::from_secs(1))
 		);
 	}
 

@@ -128,12 +128,15 @@ export QUEST_WORKERS
 #   fix             `just fix` runs it too; check and ci run every module.
 #   strict          Runs only under CI_STRICT (just ci / merge queue), unless
 #                   named explicitly in CHECK_MODULES; still selected by --query.
+#   pr=COMMAND      Further restrict diff runs, even on orchestration edits.
+#                   Called with the module name, except for --all and explicit
+#                   CHECK_MODULES picks. Use pr=false for full-gate checks.
 #   flake='...'     The flake.lock root inputs it reads that few modules do,
 #                   which select it, and only the modules naming them, when a
 #                   flake.lock change moves only such inputs.
 #   memo            A local check or ci skips a phase of it that passed before
-#                   in this worktree when no file in the working tree, nor the
-#                   diff, its tools, or the environment, changed since (see
+#                   in this worktree when its inputs, including the relevant
+#                   diff, tools, and environment, have not changed (see
 #                   memo_key). It is for modules that cost minutes even on a
 #                   rerun: Rust's tests, its builds once mbx evicts an idle
 #                   worktree's target directory.
@@ -143,7 +146,7 @@ export QUEST_WORKERS
 #                   flake.lock pinning its version, which can move every file's
 #                   verdict, and selects the module too. --all and modules
 #                   without it check every file.
-declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() strict=() memo=() full=() flake=() origin=()
+declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() strict=() pr=() memo=() full=() flake=() origin=()
 checks=()
 fixes=()
 module() {
@@ -162,6 +165,7 @@ module() {
             alone) solo=1 ;;
             fix) fixes+=("$name") ;;
             strict) strict[$name]=1 ;;
+            pr=*) pr[$name]=${option#pr=} ;;
             memo) memo[$name]=1 ;;
             flake=*) flake[$name]=${option#flake=} ;;
             full=*) full[$name]=${option#full=} ;;
@@ -266,6 +270,13 @@ for module in "${modules[@]}"; do
     pattern=${scope[$module]}
     if [[ -z "$all" && -n "$pattern" ]] && ! grep -qE "$pattern" "$selecting" && ! reads_moved_input "$module" && ! edited "$module"; then
         continue
+    fi
+    if [[ "$base" != --all && -v "pr[$module]" && ! -v "only[$module]" ]]; then
+        "${pr[$module]}" "$module" || {
+            [[ $? == 1 ]] && continue
+            echo "error: failed to select $module" >&2
+            exit 2
+        }
     fi
     # Selection must not depend on the tools setup has yet to install.
     if [[ -n "$query" ]]; then
@@ -471,51 +482,74 @@ lane_cpu() {
     done
 }
 
-# A tree of the working tree as `git add -A` would stage it, tracked and new
-# files alike, written without touching the real index.
-# Errexit does not reach into a command substitution, so it is set here.
-snapshot() (
+# Selection patterns cover direct Rust reads (see select.test.py). Add the
+# runner itself and the workspace lints' inputs. Bun interop is opt-in.
+# Unclassified phases keep the whole tree and CI_STRICT in their key.
+memo_inputs() {
+    local phase=$1 module=$2
+    pattern=.
+    keep_strict=1
+    case "$module" in
+        rs | rs_doc | rs_lint_targets | rs_minimal | rs_snippets | rs_cross | rs_send_depth)
+            pattern="${scope[rs]}"'|^(justfile$|sh/(dispatch\.sh|dispatch\.d/rust\.sh|jq\.sh|quest\.sh|workers\.sh)$)'
+            keep_strict=
+            case "$module" in
+                rs_snippets | rs_cross | rs_send_depth) pattern+="|${scope[$module]}" ;;
+                rs)
+                    if [[ "$phase" == check ]]; then
+                        keep_strict=1
+                        # xtask jobs lint also checks the workflow target list,
+                        # protocol registries and binding stats documentation.
+                        pattern+='|^(sh/(xtask|checks\.sh|protocol-registry\.py)$|deny\.toml$|\.github/workflows/|drafts/|doc/lib/[^/]+/index\.md$|flake\.(nix|lock)$)'
+                    else
+                        keep_strict=$(bash sh/rs/select.sh test-strict "$rs_list")
+                    fi
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+# Capture tracked and new files, modes and deletions without touching the
+# real index. Start with its stat cache so git needn't rehash unchanged files.
+snapshot_for() (
     set -e
+    local filter=$1 index
     index=$(mktemp "$logs/index.XXXXXX")
-    trap 'rm -f "$index"' EXIT
-    cat "$(git rev-parse --git-path index)" >"$index"
-    # Quest records are workflow state, not inputs read by any Rust phase.
-    # Leave their index entries at the base version so editing a quest cannot
-    # invalidate an otherwise unchanged local memo.
-    # Start from HEAD so staged quest edits are restored to the base blob too.
-    # The temporary index then captures the current worktree for every other
-    # path, matching what git add -A would stage without touching the real index.
-    GIT_INDEX_FILE=$index git read-tree HEAD
-    GIT_INDEX_FILE=$index git rm -r --cached --ignore-unmatch -- quest/ >/dev/null
-    GIT_INDEX_FILE=$index git add -A -- . ':(exclude)quest/'
-    GIT_INDEX_FILE=$index git write-tree
+    trap 'rm -f "$index" "$index.paths"' EXIT
+    # Git rehashes a file edited in the second the index was written, which it
+    # tells from the index's own time.
+    cp -p "$(git rev-parse --git-path index)" "$index"
+    export GIT_INDEX_FILE=$index
+    # A file that became a directory, or the reverse, conflicts with its old entry.
+    git diff-files -z --name-only --diff-filter=D | git update-index --force-remove -z --stdin
+    git ls-files -z --cached --others --exclude-standard >"$index.paths"
+    git rm -r --cached -f --ignore-unmatch -- quest/ >/dev/null
+    { grep -zEv "$filter" "$index.paths" || [[ $? == 1 ]]; } | git update-index --force-remove -z --stdin
+    grep -zE "$filter" "$index.paths" | grep -zv '^quest/' | git update-index --add --remove -z --stdin
+    git write-tree
 )
 
-# A hash of everything one phase of a module could read, from a snapshot: the
-# whole working tree, not the files its pattern matches, since a phase reads
-# more than selects it (moq-net's unit tests run test/interop's scripts, which
-# import js/), and no list of those reads stays complete. Beside the tree: the
-# diff and its base, which pick the crates a phase covers, its tools, and the
-# environment.
+# The same scope filters both the tree and the diff that selects crates.
 # Every exported variable counts except the shell's, systemd's, `quest gate`'s,
 # and agent-harness per-run bookkeeping, the dispatcher's own CHECK_* controls,
 # NEXTEST_NO_FAIL_FAST, and the default/ci NEXTEST_PROFILE values (which only
 # change timeouts or output, never test coverage; other profiles such as sweep
-# stay distinct). CI_STRICT stays in the key because Rust tests and isolated
-# lints branch on it, so a local `just check` pass never satisfies `just ci`.
+# stay distinct). Only phases that can branch on CI_STRICT keep it.
 # Ignored files are left out: what they hold, such as node_modules, follows from
 # tracked ones like bun.lock.
 memo_key() (
     set -e
-    phase=$1 module=$2 tree=$3
+    local phase=$1 module=$2 tree=$3 ignore=
+    [[ -n "${strict_keys["$phase $module"]}" ]] || ignore='CI_STRICT|'
     {
         echo "$phase $module $tree ${all:+all}"
         # The base's lockfiles narrow the selection too, beyond the changed paths.
         [[ -n "$all" ]] || {
             echo "$CHANGED_BASE"
-            grep -Ev '^quest/' "$changed" || true
+            grep -Ev '^quest/' "$selecting" | grep -E "${patterns["$phase $module"]}" || [[ $? == 1 ]]
         }
-        grep -Ev '^declare -x ((PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*|QUEST_GATE_[A-Za-z0-9_]*|CPU_PRESSURE_[A-Za-z0-9_]*|ANTIGRAVITY_SOURCE_METADATA|NEXTEST_NO_FAIL_FAST)(=|$)|NEXTEST_PROFILE(="(default|ci)?")?$)' <<<"$inherited"
+        grep -Ev '^declare -x (('"$ignore"'PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*|QUEST_GATE_[A-Za-z0-9_]*|CPU_PRESSURE_[A-Za-z0-9_]*|ANTIGRAVITY_SOURCE_METADATA|NEXTEST_NO_FAIL_FAST)(=|$)|NEXTEST_PROFILE(="(default|ci)?")?$)' <<<"$inherited"
         read -ra list <<<"${tools[$module]}"
         tool_identity "${list[@]}"
     } | git hash-object --stdin
@@ -616,7 +650,7 @@ run_lane() {
             record
             current=
             # Recorded only when nothing it reads changed while it ran.
-            if [[ -n "$key" ]] && after=$(snapshot) && after=$(memo_key "$phase" "$module" "$after") &&
+            if [[ -n "$key" ]] && after=$(snapshot_for "${patterns["$phase $module"]}") && after=$(memo_key "$phase" "$module" "$after") &&
                 [[ "$after" == "$key" ]]; then
                 mkdir -p "$memo_dir"
                 echo "$key" >"$memo_dir/$phase-$module.$BASHPID"
@@ -686,22 +720,22 @@ logs=$(mktemp -d)
 # GitHub Actions (CI and the merge queue) always runs every phase.
 # Each memo phase's key is taken here, before any phase runs, where errexit
 # stops the run if one cannot be computed. Local `just check` and `just ci` both
-# read and write passes (with CI_STRICT in the key, so a non-strict check never
-# satisfies `just ci`, while identical `just ci` or `CI_STRICT=1 just check` ->
-# `just ci` runs hit), CHECK_RERUN=1 only writes one, and any local failure
+# read and write passes. CHECK_RERUN=1 only writes one, and any local failure
 # forgets the pass of that phase so a flaky failure is never skipped.
 memo_dir=
-tree=
-declare -A keys=()
+declare -A keys=() patterns=() strict_keys=() snapshots=()
 if [[ -z "${GITHUB_ACTIONS:-}" ]]; then
     for module in "${selected[@]}"; do
         [[ -v "memo[$module]" ]] || continue
         memo_dir=$(git rev-parse --path-format=absolute --git-path moq-check)
         [[ "$verb" == check ]] || break
-        [[ -n "$tree" ]] || tree=$(snapshot)
         phases_of "$module"
         for phase in "${phases[@]}"; do
-            keys["$phase $module"]=$(memo_key "$phase" "$module" "$tree")
+            memo_inputs "$phase" "$module"
+            patterns["$phase $module"]=$pattern
+            strict_keys["$phase $module"]=$keep_strict
+            if [[ ! -v "snapshots[$pattern]" ]]; then snapshots[$pattern]=$(snapshot_for "$pattern"); fi
+            keys["$phase $module"]=$(memo_key "$phase" "$module" "${snapshots[$pattern]}")
         done
     done
 fi
