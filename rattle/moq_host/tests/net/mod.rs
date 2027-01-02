@@ -908,6 +908,15 @@ impl Node {
 		result
 	}
 
+	/// Closes and removes a single track from this node.
+	pub fn close_track(&mut self, number: u32) -> bool {
+		let Some(mut track) = self.tracks.remove(&number) else { return false };
+		if let Some(governor) = &mut self.governor {
+			track.ungovern(governor);
+		}
+		track.close(&mut self.origin, self.now)
+	}
+
 	/// As if a peer that reads a track had asked for a group at `key` or later.
 	pub fn want_group(&mut self, path: &str, identity: &str, track: &str, key: u64) {
 		let number = self.origin.number(path, identity, track).expect("a track");
@@ -1232,6 +1241,36 @@ impl Node {
 			.unwrap()
 			.leave_here(&mut self.origin, reader, now);
 		self.settle(number);
+	}
+
+	/// Resets a peer stream, delivers its event to `number`, and runs `step`/`carry` without dispatching session errands yet.
+	pub fn reset_pending(&mut self, conn: u64, stream: u64, number: u32) {
+		let now = self.now;
+		let Some(link) = self.links.get_mut(&conn) else { return };
+		let track = self.tracks.get_mut(&number);
+		link.session.reset(track, stream ^ 1, 0, now);
+		for _ in 0..ROUNDS {
+			let link = self.links.get_mut(&conn).unwrap();
+			match link.session.hear(&mut self.origin, now) {
+				Need::Act(n) if n == number => {
+					let track = self.tracks.get_mut(&number).unwrap();
+					link.session.act(track, &mut self.origin, now);
+				}
+				Need::Again => {}
+				_ => break,
+			}
+		}
+		let track = self.tracks.get_mut(&number).unwrap();
+		while track.step(now) {
+			track.carry(&mut self.origin, now);
+		}
+	}
+
+	/// Drops queued errands for `conn` on `number` without untying the session yet.
+	pub fn track_left(&mut self, number: u32, conn: u64) {
+		let now = self.now;
+		let track = self.tracks.get_mut(&number).unwrap();
+		track.left(conn, &mut self.origin, now);
 	}
 
 	pub fn poll(&mut self, (number, reader): (u32, usize)) -> Got {

@@ -1015,3 +1015,233 @@ fn a_range_edit_moves_its_waiter_to_the_other_upstream() {
 	assert_eq!(net.nodes[3].requests(number), 1);
 	close(graph.net);
 }
+
+/// Encodes a moq-lite-07 `SUBSCRIBE` for `("room", "cam", "audio")` asking for bounded historical range
+/// `[Anchor::None, Anchor::Position { group: end_group, frame: 0 })` (ascending, non-meta).
+fn lite07_bounded_audio_subscribe(sub_id: u8, end_group: u8) -> Vec<u8> {
+	let mut bytes = b"\x02\x1a\x00\x04room\x03cam\0\0\x05audio\x01\x80\x01\0\x02\x00\0\0".to_vec();
+	bytes[2] = sub_id;
+	bytes[25] = end_group;
+	bytes
+}
+
+/// Track A (live) stalls and penalizes `peer`, while Track B on the same broadcast holds only a single
+/// known-upstream in-flight historical fetch on `peer` with no live `TrackBridge` and no other waiting request.
+/// Track B must receive the route wakeup, reroute its fetch onto the healthy fallback peer, and deliver the groups.
+#[test]
+fn fetch_only_track_reroutes_when_sibling_live_track_penalizes_peer() {
+	let mut it = diamond((7, 7));
+	let viewer = it.second + 1;
+	// Publish Track A ("video") live and Track B ("audio") with historical groups 0 and 10 (plus 20 as upper bound).
+	it.group(0, 2);
+	it.frames(100, 0, 2);
+	let audio = it.net.nodes[0].create("room", "cam", "audio", false);
+	for key in [0u64, 10, 20] {
+		it.net.nodes[0].write(audio, key, &[&frame(key, 0)]);
+	}
+	it.net.run();
+
+	// Node 3 watches Track A live (gives Track A a live TrackBridge + health monitor).
+	let mut live_a = Reader::new(3, it.net.nodes[3].subscribe("room", "video"));
+	it.net.run();
+	live_a.read(&mut it.net);
+	assert_eq!(it.net.nodes[3].origin.waiting(), 1, "only Track A holds a bridge ticket initially");
+
+	// Hold Track B's historical fetch group 0 on node 1 so Track B has an in-flight fetch on node 1.
+	it.net.holds = (0..8).map(|sub| (it.first, vec![0, 3, sub, 0, 0])).collect();
+	// Node 4 sends a bounded historical SUBSCRIBE [None, Position(20, 0)) for Track B ("audio") to Node 3.
+	// Track B has no live TrackBridge and no waiting request, only this single known-upstream fetch on node 1.
+	it.net.deaf.insert(4);
+	it.net.inject(3, viewer, 100, &lite07_bounded_audio_subscribe(10, 20));
+	it.net.inject_end(3, viewer, 100);
+	it.net.run();
+
+	let audio_at_3 = it.net.nodes[3].origin.number("room", "cam", "audio").unwrap();
+	assert_eq!(it.net.nodes[3].requests(audio_at_3), 1);
+	assert!(
+		it.net.held.iter().any(|(conn, _)| *conn == it.first),
+		"Track B's historical fetch must be in flight on node 1: {:?}",
+		it.net.held
+	);
+	assert_eq!(
+		it.net.nodes[3].origin.waiting(),
+		2,
+		"Track B must register a route watch for its in-flight fetch alongside Track A's bridge ticket"
+	);
+
+	// Now stall node 1 and feed live frames on Track A so Track A's monitor penalizes node 1.
+	it.net.unheard.clear();
+	it.end(Way::Stalled);
+	for index in 2..7 {
+		it.frames(100, index, index + 1);
+		it.net.wait(SECOND);
+		it.net.run();
+		if it.net.nodes[3].requests(audio_at_3) == 0 {
+			break;
+		}
+	}
+	for _ in 0..6 {
+		if it.net.nodes[3].requests(audio_at_3) == 0 {
+			break;
+		}
+		it.net.wait(SECOND);
+		it.net.run();
+	}
+
+	assert_eq!(
+		it.net.nodes[3].requests(audio_at_3),
+		0,
+		"Track B's bounded fetch must reroute to node 2 and complete once Track A penalizes node 1"
+	);
+	assert!(
+		it.net.unheard.iter().any(|(to, out)| {
+			*to == 4 && matches!(out, Out::Write { bytes, .. } if bytes == &frame(0, 0))
+		}),
+		"Track B must deliver historical group 0 to node 4 via fallback peer"
+	);
+	assert!(
+		it.net.unheard.iter().any(|(to, out)| {
+			*to == 4 && matches!(out, Out::Write { bytes, .. } if bytes == &frame(10, 0))
+		}),
+		"Track B must deliver historical group 10 to node 4 via fallback peer"
+	);
+	assert_eq!(
+		it.net.nodes[3].origin.waiting(),
+		1,
+		"Track B must release its route watch once its fetch completes, leaving only Track A's bridge ticket"
+	);
+	assert!(it.net.nodes[3].is_idle(audio_at_3), "Track B must be idle after completion");
+	close(it.net);
+}
+
+/// A fetch-only track (no live `TrackBridge`) releases its route watch with no waiter left across
+/// completion, cancellation, and direct track close.
+#[test]
+fn fetch_only_track_releases_route_watch_on_completion_cancel_and_close() {
+	// 1) Completion releases the route watch.
+	{
+		let mut it = diamond((7, 7));
+		let viewer = it.second + 1;
+		let audio = it.net.nodes[0].create("room", "cam", "audio", false);
+		for key in [0u64, 10, 20] {
+			it.net.nodes[0].write(audio, key, &[&frame(key, 0)]);
+		}
+		it.net.run();
+		assert_eq!(it.net.nodes[3].origin.waiting(), 0);
+
+		it.net.holds = (0..8).map(|sub| (it.first, vec![0, 3, sub, 0, 0])).collect();
+		it.net.deaf.insert(4);
+		it.net.inject(3, viewer, 100, &lite07_bounded_audio_subscribe(10, 20));
+		it.net.inject_end(3, viewer, 100);
+		it.net.run();
+
+		let audio_at_3 = it.net.nodes[3].origin.number("room", "cam", "audio").unwrap();
+		assert_eq!(it.net.nodes[3].origin.waiting(), 1, "in-flight fetch must hold a route watch");
+
+		// Release held stream and let the fetch complete.
+		it.net.holds.clear();
+		it.net.held.clear();
+		it.net.run();
+
+		assert_eq!(it.net.nodes[3].requests(audio_at_3), 0);
+		assert_eq!(it.net.nodes[3].origin.waiting(), 0, "completion must release the route watch");
+		assert!(it.net.nodes[3].is_idle(audio_at_3));
+		close(it.net);
+	}
+
+	// 2) Cancellation (`Call::Reset`) releases the route watch.
+	{
+		let mut it = diamond((7, 7));
+		let viewer = it.second + 1;
+		let audio = it.net.nodes[0].create("room", "cam", "audio", false);
+		for key in [0u64, 10, 20] {
+			it.net.nodes[0].write(audio, key, &[&frame(key, 0)]);
+		}
+		it.net.run();
+
+		it.net.holds = (0..8).map(|sub| (it.first, vec![0, 3, sub, 0, 0])).collect();
+		it.net.deaf.insert(4);
+		it.net.inject(3, viewer, 100, &lite07_bounded_audio_subscribe(10, 20));
+		it.net.run();
+
+		let audio_at_3 = it.net.nodes[3].origin.number("room", "cam", "audio").unwrap();
+		assert_eq!(it.net.nodes[3].origin.waiting(), 1, "in-flight fetch must hold a route watch");
+
+		// Downstream peer cancels the subscription before the fetch finishes.
+		it.net.inject_reset(3, viewer, 100);
+		it.net.run();
+
+		assert_eq!(it.net.nodes[3].requests(audio_at_3), 0);
+		assert_eq!(it.net.nodes[3].origin.waiting(), 0, "cancellation must release the route watch");
+		assert!(it.net.nodes[3].is_idle(audio_at_3));
+		close(it.net);
+	}
+
+	// 3) Direct `Track::close` while the fetch is in flight releases the route watch.
+	{
+		let mut it = diamond((7, 7));
+		let viewer = it.second + 1;
+		let audio = it.net.nodes[0].create("room", "cam", "audio", false);
+		for key in [0u64, 10, 20] {
+			it.net.nodes[0].write(audio, key, &[&frame(key, 0)]);
+		}
+		it.net.run();
+
+		it.net.holds = (0..8).map(|sub| (it.first, vec![0, 3, sub, 0, 0])).collect();
+		it.net.deaf.insert(4);
+		it.net.inject(3, viewer, 100, &lite07_bounded_audio_subscribe(10, 20));
+		it.net.run();
+
+		let audio_at_3 = it.net.nodes[3].origin.number("room", "cam", "audio").unwrap();
+		assert_eq!(it.net.nodes[3].origin.waiting(), 1, "in-flight fetch must hold a route watch");
+
+		// Close the track directly while the fetch is still in flight.
+		assert!(it.net.nodes[3].close_track(audio_at_3));
+		assert_eq!(it.net.nodes[3].origin.waiting(), 0, "close must release the route watch");
+		close(it.net);
+	}
+}
+
+/// Cancelling a non-ranged (`moq-lite-08`) upstream fetch must leave `(conn, sub)` in `parts.ties`
+/// until `Errand::Unsubscribe` or `Session::untie` actually releases the session's slab ownership,
+/// so `Track::is_idle()` stays `false` if `Track::left` drops the queued unsubscribe before `untie`.
+#[test]
+fn cancelled_non_ranged_fetch_stays_non_idle_until_session_unties() {
+	let mut net = Net::new(3);
+	let up = net.link(1, 0, 8, true);
+	let down = net.link(2, 1, 7, false);
+	net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
+	let audio = net.nodes[0].create("room", "cam", "audio", false);
+	for key in [0u64, 10, 20] {
+		net.nodes[0].write(audio, key, &[&frame(key, 0)]);
+	}
+	net.run();
+
+	// Stall the upstream moq-lite-08 link so the relay's fetch opens on node 1's upstream session
+	// (inserting `(up, sub)` into `parts.ties` with no live TrackBridge) without completing.
+	net.stalled.insert(up);
+	net.deaf.insert(2);
+	net.inject(1, down, 100, &lite07_bounded_audio_subscribe(10, 20));
+	net.run();
+	let audio_at_1 = net.nodes[1].origin.number("room", "cam", "audio").unwrap();
+	assert_eq!(net.nodes[1].requests(audio_at_1), 1);
+	assert!(!net.nodes[1].is_idle(audio_at_1));
+
+	// Cancel the downstream fetch (`Call::Reset` -> `Parts::cancel_fetch`) without dispatching
+	// `Errand::Unsubscribe` to `up`, then drop queued errands via `Track::left` before `Session::untie`.
+	net.nodes[1].reset_pending(down, 100, audio_at_1);
+	assert_eq!(net.nodes[1].requests(audio_at_1), 0);
+	net.nodes[1].track_left(audio_at_1, up);
+	assert!(
+		!net.nodes[1].is_idle(audio_at_1),
+		"track must remain non-idle while session still holds the cancelled non-ranged fetch tie"
+	);
+
+	// Once the upstream session leaves and unties the track, `ties` clears and the track becomes idle.
+	net.nodes[1].leave(up);
+	assert!(
+		net.nodes[1].is_idle(audio_at_1),
+		"track must become idle after session.untie releases the tie"
+	);
+	close(net);
+}

@@ -111,6 +111,7 @@ impl Core {
             number,
             now: self.now,
             woken: &mut self.woken,
+            monitor: None,
         };
         (desk, &mut self.routes)
     }
@@ -385,7 +386,7 @@ impl Hosted {
         }
         let (mut desk, routes) = core.lend(self.number);
         'sources: for source in self.sources.iter_mut() {
-            source.feed.described(described(&info, self.is_meta), &mut self.bridge, routes, None, &mut desk);
+            source.feed.described(described(&info, self.is_meta), &mut self.bridge, routes, &mut desk);
         }
     }
 
@@ -430,7 +431,7 @@ impl Hosted {
             feed.close(desk.slab);
         }
         sources.destroy_empty();
-        let mut actions = bridge.close(routes, None, &mut desk);
+        let mut actions = bridge.close(routes, &mut desk);
         actions.clear();
         fetches.close(desk.slab);
         let mut settled = coalescer.close(desk.slab);
@@ -556,7 +557,7 @@ impl Host for Taking<'_> {
         }
         let Some(at) = source_at(&hosted.sources, conn, sub) else { return Heard::Stop };
         let (mut desk, routes) = core.lend(hosted.number);
-        hosted.sources[at].feed.said(said, &mut hosted.bridge, routes, None, &mut desk)
+        hosted.sources[at].feed.said(said, &mut hosted.bridge, routes, &mut desk)
     }
 
     fn open(&mut self, sub: u64, key: u64, first: u64) -> Heard {
@@ -567,7 +568,7 @@ impl Host for Taking<'_> {
         }
         let Some(at) = source_at(&hosted.sources, conn, sub) else { return Heard::Stop };
         let (mut desk, _) = core.lend(hosted.number);
-        hosted.sources[at].feed.open(key, first, &mut hosted.bridge, None, &mut desk)
+        hosted.sources[at].feed.open(key, first, &mut hosted.bridge, &mut desk)
     }
 
     fn begin(&mut self, sub: u64, key: u64, ts: u64, len: u64, inflated_size: Option<u64>) -> Heard {
@@ -578,7 +579,7 @@ impl Host for Taking<'_> {
         }
         let Some(at) = source_at(&hosted.sources, conn, sub) else { return Heard::Stop };
         let (mut desk, _) = core.lend(hosted.number);
-        hosted.sources[at].feed.begin(key, ts, len, inflated_size, &mut hosted.bridge, None, &mut desk)
+        hosted.sources[at].feed.begin(key, ts, len, inflated_size, &mut hosted.bridge, &mut desk)
     }
 
     fn bytes(&mut self, sub: u64, key: u64, bytes: &[u8]) -> Heard {
@@ -589,7 +590,7 @@ impl Host for Taking<'_> {
         }
         let Some(at) = source_at(&hosted.sources, conn, sub) else { return Heard::Stop };
         let (mut desk, _) = core.lend(hosted.number);
-        hosted.sources[at].feed.bytes(key, bytes, &mut hosted.bridge, None, &mut desk)
+        hosted.sources[at].feed.bytes(key, bytes, &mut hosted.bridge, &mut desk)
     }
 
     fn done(&mut self, sub: u64, key: u64, over: Over) {
@@ -601,7 +602,7 @@ impl Host for Taking<'_> {
         }
         let Some(at) = source_at(&hosted.sources, conn, sub) else { return };
         let (mut desk, _) = core.lend(hosted.number);
-        hosted.sources[at].feed.done(key, over, &mut hosted.closes, &mut hosted.bridge, None, &mut desk);
+        hosted.sources[at].feed.done(key, over, &mut hosted.closes, &mut hosted.bridge, &mut desk);
     }
 }
 
@@ -961,9 +962,9 @@ impl Parts {
         hosted.unsource(at, &mut self.core);
         let (mut desk, routes) = self.core.lend(it.number);
         if is_closed || is_over {
-            hosted.bridge.closed(source, routes, None, &mut desk);
+            hosted.bridge.closed(source, routes, &mut desk);
         } else {
-            hosted.bridge.failed(source, routes, None, &mut desk);
+            hosted.bridge.failed(source, routes, &mut desk);
         }
         if is_over {
             'casts: for cast in self.casts.iter_mut() {
@@ -1595,7 +1596,7 @@ impl Parts {
         'tracks: for hosted in self.tracks.iter_mut() {
             let Some(at) = position(&hosted.readers.served, conn, request) else { continue };
             let Core { slab, shard, routes, woken, now } = &mut self.core;
-            let mut desk = Desk { slab, shard, number: hosted.number, now: *now, woken };
+            let mut desk = Desk { slab, shard, number: hosted.number, now: *now, woken, monitor: None };
             let Served { serving, permit, priority, .. } = &mut hosted.readers.served[at];
             if let Some(next) = it.retune.last().map(|r| r.priority).or_else(|| it.add.last().map(|r| r.priority)) {
                 *priority = next;
@@ -1862,7 +1863,7 @@ impl Parts {
                 RouteEvent::Woken(ticket) => {
                     'tracks: for hosted in self.tracks.iter_mut() {
                         let (mut desk, routes) = self.core.lend(hosted.number);
-                        if hosted.bridge.woken(ticket, routes, None, &mut desk) {
+                        if hosted.bridge.woken(ticket, routes, &mut desk) {
                             break;
                         }
                     }
@@ -2187,7 +2188,7 @@ impl Parts {
         let bridge = std::mem::replace(&mut hosted.bridge, next);
         let mut actions = {
             let (mut desk, routes) = self.core.lend(hosted.number);
-            bridge.close(routes, None, &mut desk)
+            bridge.close(routes, &mut desk)
         };
         'actions: for _ in 0..actions.len() {
             let Some(action) = actions.pop_front() else { return };
@@ -2238,7 +2239,7 @@ impl Parts {
                 };
                 let (Some(conn), Some(link), Via::Peer(_, node)) = (conn, link, via) else {
                     let (mut desk, routes) = self.core.lend(hosted.number);
-                    hosted.bridge.failed(source, routes, None, &mut desk);
+                    hosted.bridge.failed(source, routes, &mut desk);
                     return;
                 };
                 let (range, retune) = feed::range(start, ask);
@@ -2250,7 +2251,7 @@ impl Parts {
                 let mut feed = Feed::new(source, start, link.wire.is_counted());
                 if let Some(info) = &hosted.info {
                     let (mut desk, routes) = self.core.lend(hosted.number);
-                    feed.described(described(info, hosted.is_meta), &mut hosted.bridge, routes, None, &mut desk);
+                    feed.described(described(info, hosted.is_meta), &mut hosted.bridge, routes, &mut desk);
                 }
                 hosted.sources.push(Source { conn, sub, feed, refresh: None });
             }
@@ -2446,7 +2447,7 @@ impl Parts {
         // What it needs of the live track may have changed.
         let ask = served.serving.ask();
         let refused = match (served.attached, ask) {
-            (None, Some(ask)) => match hosted.bridge.attach(Some(peer), ask, None, routes, None, &mut desk) {
+            (None, Some(ask)) => match hosted.bridge.attach(Some(peer), ask, None, routes, &mut desk) {
                 Attached::To(which) => {
                     hosted.is_awake = true;
                     served.attached = Some((which, ask));
@@ -2479,7 +2480,7 @@ impl Parts {
                     return false;
                 }
                 let Core { slab, shard, routes, woken, now } = &mut self.core;
-                let mut desk = Desk { slab, shard, number: hosted.number, now: *now, woken };
+                let mut desk = Desk { slab, shard, number: hosted.number, now: *now, woken, monitor: None };
                 let Served { serving, attached, permit, .. } = served;
                 match Pass::check(routes, permit) {
                     None => Did::Failed,
@@ -2569,6 +2570,7 @@ struct RecordSink {
     frames: u64,
     finished: Option<Option<u64>>,
     reset: Option<Reset>,
+    said: Vec<Response>,
 }
 
 impl Sink for RecordSink {
@@ -2576,7 +2578,9 @@ impl Sink for RecordSink {
         self.has_group_end
     }
 
-    fn say(&mut self, _said: Response) {}
+    fn say(&mut self, said: Response) {
+        self.said.push(said);
+    }
 
     fn open(&mut self, _key: u64, _first: u64, _priority: i8) -> Option<u64> {
         self.opened = self.opened.saturating_add(1);
@@ -2746,14 +2750,14 @@ pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_
     let mut coalescer = Coalescer::new();
     let mut serving = Serving::new(false);
     let closes = Closes::new();
-    let mut sink = RecordSink { has_group_end, opened: 0, frames: 0, finished: None, reset: None };
+    let mut sink = RecordSink { has_group_end, opened: 0, frames: 0, finished: None, reset: None, said: Vec::new() };
     let mut waiter = 1u64;
 
     let mut ok = false;
     'run: {
-        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
         let ask = Ask { priority: 0, max_delay: None };
-        let Attached::To(which) = bridge.attach(None, ask, None, &mut routes, None, &mut desk) else { break 'run };
+        let Attached::To(which) = bridge.attach(None, ask, None, &mut routes, &mut desk) else { break 'run };
         let Some(Action::Subscribe { source, via, .. }) = bridge.action() else { break 'run };
         if is_local != matches!(via, Via::Local(_)) {
             break 'run;
@@ -2766,11 +2770,11 @@ pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_
             timescale: 0,
             max_age: None,
         };
-        bridge.opened(source, opening, &mut routes, None, &mut desk);
+        bridge.opened(source, opening, &mut routes, &mut desk);
         let Some(id0) = Id::new(0, Prev::First) else { break 'run };
         let _ = bridge.open(source, id0, 0, &mut desk);
         let Some(payload) = Payload::copy(&mut desk.slab, b"hello") else { break 'run };
-        let _ = bridge.frame(source, 0, Frame { ts: 0, payload, inflated_size: None, ext: None }, None, &mut desk);
+        let _ = bridge.frame(source, 0, Frame { ts: 0, payload, inflated_size: None, ext: None }, &mut desk);
 
         let finish = if is_closed { Finish::Closed } else { Finish::Cut };
         let mut handler = StubFetch { saw_open: false, pending: None };
@@ -2782,17 +2786,17 @@ pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_
                 break 'run;
             }
             poll_serving(&mut serving, &bridge, which, &closes, &mut coalescer, &mut handler, &mut desk, &mut sink);
-            bridge.end(source, 0, finish, None, &mut desk);
+            bridge.end(source, 0, finish, &mut desk);
             poll_serving(&mut serving, &bridge, which, &closes, &mut coalescer, &mut handler, &mut desk, &mut sink);
         } else {
-            bridge.end(source, 0, finish, None, &mut desk);
+            bridge.end(source, 0, finish, &mut desk);
             let mut add = Vec::new();
             if is_local {
                 // Advance the live edge to group 1 so `Anchor::Position { group: 0 }` reads group 0 from cache (`From::Held`).
                 let Some(id1) = Id::new(1, Prev::Group(0)) else { break 'run };
                 let _ = bridge.open(source, id1, 0, &mut desk);
                 let Some(payload1) = Payload::copy(&mut desk.slab, b"next") else { break 'run };
-                let _ = bridge.frame(source, 1, Frame { ts: 1, payload: payload1, inflated_size: None, ext: None }, None, &mut desk);
+                let _ = bridge.frame(source, 1, Frame { ts: 1, payload: payload1, inflated_size: None, ext: None }, &mut desk);
                 add.push(Range {
                     priority: 0,
                     order: Order::Ascending,
@@ -2833,9 +2837,9 @@ pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_
     }
 
     {
-        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
         serving.close(&mut coalescer, &mut desk);
-        let mut actions = bridge.close(&mut routes, None, &mut desk);
+        let mut actions = bridge.close(&mut routes, &mut desk);
         actions.clear();
     }
     let mut settled = coalescer.close(&mut slab);
@@ -2909,20 +2913,19 @@ pub fn feed_bounded_below_live_key_check() -> bool {
     let mut ok = false;
 
     'run: {
-        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
         let ask = Ask { priority: 0, max_delay: None };
-        let Attached::To(_) = bridge.attach(None, ask, None, &mut routes, None, &mut desk) else { break 'run };
+        let Attached::To(_) = bridge.attach(None, ask, None, &mut routes, &mut desk) else { break 'run };
         let Some(Action::Subscribe { source, .. }) = bridge.action() else { break 'run };
         let mut feed = Feed::new(source, Start::Latest, false);
         feed.described(
             Described { info: Info { compression: Compression::None, ext: None }, timescale: 0, max_age: None },
             &mut bridge,
             &mut routes,
-            None,
             &mut desk,
         );
         let live_key: u64 = 100_000;
-        if feed.said(Response::Start { id: 0, start: Some(live_key), edge: Edge::Unknown }, &mut bridge, &mut routes, None, &mut desk)
+        if feed.said(Response::Start { id: 0, start: Some(live_key), edge: Edge::Unknown }, &mut bridge, &mut routes, &mut desk)
             != Heard::Fine
         {
             feed.close(desk.slab);
@@ -2932,7 +2935,7 @@ pub fn feed_bounded_below_live_key_check() -> bool {
         'drops: for i in 0..2_500u64 {
             let start = i.saturating_mul(2);
             let end = start.saturating_add(1);
-            if feed.said(Response::Drop { start, end }, &mut bridge, &mut routes, None, &mut desk) != Heard::Fine {
+            if feed.said(Response::Drop { start, end }, &mut bridge, &mut routes, &mut desk) != Heard::Fine {
                 bounded = false;
                 break 'drops;
             }
@@ -2943,34 +2946,34 @@ pub fn feed_bounded_below_live_key_check() -> bool {
         }
         // Live groups at and above `live_key` still open and finish cleanly after below-live compaction.
         let mut live_ok = true;
-        if feed.open(live_key, 0, &mut bridge, None, &mut desk) != Heard::Fine {
+        if feed.open(live_key, 0, &mut bridge, &mut desk) != Heard::Fine {
             live_ok = false;
         }
-        if feed.begin(live_key, live_key, 2, None, &mut bridge, None, &mut desk) != Heard::Fine {
+        if feed.begin(live_key, live_key, 2, None, &mut bridge, &mut desk) != Heard::Fine {
             live_ok = false;
         }
-        if feed.bytes(live_key, b"ok", &mut bridge, None, &mut desk) != Heard::Fine {
+        if feed.bytes(live_key, b"ok", &mut bridge, &mut desk) != Heard::Fine {
             live_ok = false;
         }
-        feed.done(live_key, Over::Whole { end_ts: live_key.saturating_add(1) }, &mut closes, &mut bridge, None, &mut desk);
+        feed.done(live_key, Over::Whole { end_ts: live_key.saturating_add(1) }, &mut closes, &mut bridge, &mut desk);
         let next_key = live_key.saturating_add(2);
-        if feed.open(next_key, 0, &mut bridge, None, &mut desk) != Heard::Fine {
+        if feed.open(next_key, 0, &mut bridge, &mut desk) != Heard::Fine {
             live_ok = false;
         }
-        if feed.begin(next_key, next_key, 2, None, &mut bridge, None, &mut desk) != Heard::Fine {
+        if feed.begin(next_key, next_key, 2, None, &mut bridge, &mut desk) != Heard::Fine {
             live_ok = false;
         }
-        if feed.bytes(next_key, b"ok", &mut bridge, None, &mut desk) != Heard::Fine {
+        if feed.bytes(next_key, b"ok", &mut bridge, &mut desk) != Heard::Fine {
             live_ok = false;
         }
-        feed.done(next_key, Over::Whole { end_ts: next_key.saturating_add(1) }, &mut closes, &mut bridge, None, &mut desk);
+        feed.done(next_key, Over::Whole { end_ts: next_key.saturating_add(1) }, &mut closes, &mut bridge, &mut desk);
         ok = bounded && live_ok && feed.told_len() <= 1024;
         feed.close(desk.slab);
     }
 
     {
-        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
-        let mut actions = bridge.close(&mut routes, None, &mut desk);
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+        let mut actions = bridge.close(&mut routes, &mut desk);
         actions.clear();
     }
     shard.close(&mut slab);
@@ -3042,16 +3045,15 @@ pub fn feed_position_end_check() -> bool {
         let mut bridge = TrackBridge::new(broadcast.id(), track.id());
         let mut case_ok = false;
         'run: {
-            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
             let ask = Ask { priority: 0, max_delay: None };
-            let Attached::To(_) = bridge.attach(None, ask, Some((floor, 0)), &mut routes, None, &mut desk) else { break 'run };
+            let Attached::To(_) = bridge.attach(None, ask, Some((floor, 0)), &mut routes, &mut desk) else { break 'run };
             let Some(Action::Subscribe { source, start, .. }) = bridge.action() else { break 'run };
             let mut feed = Feed::new(source, start, false);
             feed.described(
                 Described { info: Info { compression: Compression::None, ext: None }, timescale: 0, max_age: None },
                 &mut bridge,
                 &mut routes,
-                None,
                 &mut desk,
             );
             let start_resp = Response::Start {
@@ -3059,11 +3061,11 @@ pub fn feed_position_end_check() -> bool {
                 start: None,
                 edge: Edge::Largest { group: 100, frame: 11, has_ended: true },
             };
-            if feed.said(start_resp, &mut bridge, &mut routes, None, &mut desk) != Heard::Fine {
+            if feed.said(start_resp, &mut bridge, &mut routes, &mut desk) != Heard::Fine {
                 feed.close(desk.slab);
                 break 'run;
             }
-            if feed.said(Response::End { group: 101 }, &mut bridge, &mut routes, None, &mut desk) != Heard::Fine {
+            if feed.said(Response::End { group: 101 }, &mut bridge, &mut routes, &mut desk) != Heard::Fine {
                 feed.close(desk.slab);
                 break 'run;
             }
@@ -3077,13 +3079,331 @@ pub fn feed_position_end_check() -> bool {
             feed.close(desk.slab);
         }
         {
-            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
-            let mut actions = bridge.close(&mut routes, None, &mut desk);
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+            let mut actions = bridge.close(&mut routes, &mut desk);
             actions.clear();
         }
         ok = ok && case_ok;
     }
 
+    // Case 4: floor < group (50 < 100) with Response::Start { start: None, Largest(100) } + explicit Drop(50..100) +
+    // group 100 + End(101) completes cleanly without inventing a permanent Skip.
+    {
+        let mut bridge = TrackBridge::new(broadcast.id(), track.id());
+        let mut closes = Closes::new();
+        let mut case_ok = false;
+        'run: {
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+            let ask = Ask { priority: 0, max_delay: None };
+            let Attached::To(_) = bridge.attach(None, ask, Some((50, 0)), &mut routes, &mut desk) else { break 'run };
+            let Some(Action::Subscribe { source, start, .. }) = bridge.action() else { break 'run };
+            let mut feed = Feed::new(source, start, false);
+            feed.described(
+                Described { info: Info { compression: Compression::None, ext: None }, timescale: 0, max_age: None },
+                &mut bridge,
+                &mut routes,
+                &mut desk,
+            );
+            let start_resp = Response::Start {
+                id: 0,
+                start: None,
+                edge: Edge::Largest { group: 100, frame: 1, has_ended: false },
+            };
+            if feed.said(start_resp, &mut bridge, &mut routes, &mut desk) != Heard::Fine {
+                feed.close(desk.slab);
+                break 'run;
+            }
+            if feed.said(Response::Drop { start: 50, end: 100 }, &mut bridge, &mut routes, &mut desk) != Heard::Fine {
+                feed.close(desk.slab);
+                break 'run;
+            }
+            if feed.open(100, 0, &mut bridge, &mut desk) != Heard::Fine
+                || feed.begin(100, 100, 2, None, &mut bridge, &mut desk) != Heard::Fine
+                || feed.bytes(100, b"ok", &mut bridge, &mut desk) != Heard::Fine
+            {
+                feed.close(desk.slab);
+                break 'run;
+            }
+            feed.done(100, Over::Whole { end_ts: 101 }, &mut closes, &mut bridge, &mut desk);
+            if feed.said(Response::End { group: 101 }, &mut bridge, &mut routes, &mut desk) != Heard::Fine {
+                feed.close(desk.slab);
+                break 'run;
+            }
+            let track_ended = bridge.line(Which::Primary).and_then(|line| line.track()).and_then(|track| track.ended());
+            case_ok = feed.is_over() && track_ended.is_some_and(|it| it.last_key == Some(100));
+            feed.close(desk.slab);
+        }
+        {
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+            let mut actions = bridge.close(&mut routes, &mut desk);
+            actions.clear();
+        }
+        ok = ok && case_ok;
+    }
+
+    // Case 5: live-edge-only peer answers Start::Position { group: 50 } with Response::Start { start: Some(100), Largest(100) }
+    // + group 100 + End(101); [50, 100) is refused as non-permanent drop by Line::opened and does not strand self.told.
+    {
+        let mut bridge = TrackBridge::new(broadcast.id(), track.id());
+        let mut closes = Closes::new();
+        let mut case_ok = false;
+        'run: {
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+            let ask = Ask { priority: 0, max_delay: None };
+            let Attached::To(_) = bridge.attach(None, ask, Some((50, 0)), &mut routes, &mut desk) else { break 'run };
+            let Some(Action::Subscribe { source, start, .. }) = bridge.action() else { break 'run };
+            let mut feed = Feed::new(source, start, false);
+            feed.described(
+                Described { info: Info { compression: Compression::None, ext: None }, timescale: 0, max_age: None },
+                &mut bridge,
+                &mut routes,
+                &mut desk,
+            );
+            let start_resp = Response::Start {
+                id: 0,
+                start: Some(100),
+                edge: Edge::Largest { group: 100, frame: 1, has_ended: false },
+            };
+            if feed.said(start_resp, &mut bridge, &mut routes, &mut desk) != Heard::Fine {
+                feed.close(desk.slab);
+                break 'run;
+            }
+            if feed.open(100, 0, &mut bridge, &mut desk) != Heard::Fine
+                || feed.begin(100, 100, 2, None, &mut bridge, &mut desk) != Heard::Fine
+                || feed.bytes(100, b"ok", &mut bridge, &mut desk) != Heard::Fine
+            {
+                feed.close(desk.slab);
+                break 'run;
+            }
+            feed.done(100, Over::Whole { end_ts: 101 }, &mut closes, &mut bridge, &mut desk);
+            if feed.said(Response::End { group: 101 }, &mut bridge, &mut routes, &mut desk) != Heard::Fine {
+                feed.close(desk.slab);
+                break 'run;
+            }
+            let track_ended = bridge.line(Which::Primary).and_then(|line| line.track()).and_then(|track| track.ended());
+            case_ok = feed.is_over() && track_ended.is_some_and(|it| it.last_key == Some(100));
+            feed.close(desk.slab);
+        }
+        {
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+            let mut actions = bridge.close(&mut routes, &mut desk);
+            actions.clear();
+        }
+        ok = ok && case_ok;
+    }
+
+    // Case 6: Response::Start { start: None, edge: Edge::Unknown } is a protocol violation (never valid from any adapter,
+    // and would otherwise drop `requested_from` and falsely finish on Response::End).
+    {
+        let mut bridge = TrackBridge::new(broadcast.id(), track.id());
+        let mut case_ok = false;
+        'run: {
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+            let ask = Ask { priority: 0, max_delay: None };
+            let Attached::To(_) = bridge.attach(None, ask, Some((50, 0)), &mut routes, &mut desk) else { break 'run };
+            let Some(Action::Subscribe { source, start, .. }) = bridge.action() else { break 'run };
+            let mut feed = Feed::new(source, start, false);
+            feed.described(
+                Described { info: Info { compression: Compression::None, ext: None }, timescale: 0, max_age: None },
+                &mut bridge,
+                &mut routes,
+                &mut desk,
+            );
+            let start_resp = Response::Start { id: 0, start: None, edge: Edge::Unknown };
+            case_ok = feed.said(start_resp, &mut bridge, &mut routes, &mut desk) == Heard::Violation;
+            feed.close(desk.slab);
+        }
+        {
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+            let mut actions = bridge.close(&mut routes, &mut desk);
+            actions.clear();
+        }
+        ok = ok && case_ok;
+    }
+
+    shard.close(&mut slab);
+    settle(&mut woken);
+    woken.destroy_empty();
+    routes.release_track(track);
+    routes.release(broadcast);
+    routes.disconnect(peer);
+    routes.revoke_scope(scope);
+    ok && slab.in_use() == 0 && routes.usage().tickets == 0 && routes.usage().permits == 0
+}
+
+/// Checks that `moq_wire_lite::serve::Serving` paired with a downstream `Feed`:
+/// - for `Anchor::Joined { group: 100 }` on an ended track at `last_key = 100` (`end = 101`) whose group 100 was dropped,
+///   emits `Response::Start { start: Some(100), .. }`, `Response::Drop { start: 100, end: 101 }`, and `Response::End { group: 101 }`;
+/// - for `Anchor::Joined { group: 101 }` (past end), emits `Response::Start { start: None, .. }` and `Response::End { group: 101 }`
+///   with no drops or skips;
+/// and that a downstream `Feed` completes cleanly in both cases without inventing skips or stranding `told`.
+pub fn serve_ended_missing_last_group_check() -> bool {
+    let now = Instant::from_nanos(1_000_000_000_000);
+    let Some(me) = NodeId::new(1) else { return false };
+    let mut routes = RouteNode::new(NodeName::new(me), true, now);
+    let Some(scope) = routes.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return false };
+    let Ok(path) = Path::new("cam") else {
+        routes.revoke_scope(scope);
+        return false;
+    };
+    let identity = minted(1);
+    let claim = Claim {
+        item: Attr { epoch: 0, above: 0 },
+        cost: 1,
+        priority: 0,
+        draining: false,
+        unavailable: false,
+        chain: Vec::new(),
+        marked: false,
+    };
+    let port = Port { cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Endpoint };
+    let Ok(peer) = routes.connect(port, Grants { publish: scope, subscribe: scope }) else {
+        routes.revoke_scope(scope);
+        return false;
+    };
+    let mut changes = Vec::new();
+    changes.push(((path.clone(), identity.clone()), Change::Live(claim)));
+    let mut msgs = Vec::new();
+    msgs.push(Msg::Edited);
+    msgs.push(Msg::Synced(Path::empty()));
+    msgs.push(Msg::Announce { changes });
+    let _ = routes.recv(peer, msgs);
+    let Some(broadcast) = routes.open(path, identity) else {
+        routes.disconnect(peer);
+        routes.revoke_scope(scope);
+        return false;
+    };
+    let Some(track) = routes.open_track(&broadcast, "video") else {
+        routes.release(broadcast);
+        routes.disconnect(peer);
+        routes.revoke_scope(scope);
+        return false;
+    };
+
+    let mut slab = StreamSlab::new(64, 4096);
+    let mut shard = Shard::new(1 << 16);
+    shard.open(0, None);
+    let mut woken = Vec::new();
+    let mut bridge = TrackBridge::new(broadcast.id(), track.id());
+    let mut coalescer = Coalescer::new();
+    let closes = Closes::new();
+    let mut ok = true;
+
+    let mut up_ready = false;
+    let mut up_which = Which::Primary;
+    'setup: {
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+        let ask = Ask { priority: 0, max_delay: None };
+        let Attached::To(which) = bridge.attach(None, ask, None, &mut routes, &mut desk) else { break 'setup };
+        let Some(Action::Subscribe { source, .. }) = bridge.action() else { break 'setup };
+        let opening = Opening {
+            info: Info { compression: Compression::None, ext: None },
+            live_key: Some(100),
+            largest: Some(100),
+            has_ended: true,
+            timescale: 0,
+            max_age: None,
+        };
+        bridge.opened(source, opening, &mut routes, &mut desk);
+        bridge.drop_groups(source, track_bridge::Dropped { start: 100, end: 101, permanent: false }, &mut desk);
+        bridge.finish(source, live_track::ring::TrackEnd { last_key: Some(100), end_ts: None }, &mut desk);
+        up_which = which;
+        up_ready = true;
+    }
+    ok = ok && up_ready;
+
+    // Case 1: floor == 100 (< end 101) -> Serving sends Start(Some(100)) + Drop(100..101) + End(101).
+    // Case 2: floor == 101 (== end 101) -> Serving sends Start(None | Some(101)) + End(101) with zero Drops/Skips.
+    'cases: for (floor, expect_drop) in [(100u64, true), (101u64, false)] {
+        if !ok {
+            break 'cases;
+        }
+        let mut serving = Serving::new(false);
+        let mut sink = RecordSink { has_group_end: true, opened: 0, frames: 0, finished: None, reset: None, said: Vec::new() };
+        let mut waiter = 1u64;
+        let mut case_ok = false;
+        'run: {
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+            let mut add = Vec::new();
+            add.push(Range {
+                priority: 0,
+                order: Order::Descending,
+                start: Anchor::Joined { group: floor, frame: 0, max_age: Some(Duration::ZERO) },
+                end: Anchor::None,
+            });
+            let edit = Edit { remove: &[], retune: &[], add: &add, is_wide: false };
+            if serving.edit(edit, &mut waiter, &mut coalescer, &mut desk, &mut sink).is_err() {
+                break 'run;
+            }
+            let mut handler = StubFetch { saw_open: false, pending: None };
+            poll_serving(&mut serving, &bridge, up_which, &closes, &mut coalescer, &mut handler, &mut desk, &mut sink);
+
+            let mut down_bridge = TrackBridge::new(broadcast.id(), track.id());
+            let mut down_ok = false;
+            'down: {
+                let ask = Ask { priority: 0, max_delay: Some(Duration::ZERO) };
+                let Attached::To(_) = down_bridge.attach(None, ask, Some((floor, 0)), &mut routes, &mut desk) else { break 'down };
+                let Some(Action::Subscribe { source: down_source, start: down_start, .. }) = down_bridge.action() else { break 'down };
+                let mut feed = Feed::new(down_source, down_start, false);
+                feed.described(
+                    Described { info: Info { compression: Compression::None, ext: None }, timescale: 0, max_age: None },
+                    &mut down_bridge,
+                    &mut routes,
+                    &mut desk,
+                );
+                let mut saw_start = false;
+                let mut saw_drop = false;
+                let mut saw_skip = false;
+                let mut saw_end = false;
+                'said: for said in sink.said.iter().copied() {
+                    match said {
+                        Response::Start { id: 0, start, edge: Edge::Largest { group: 100, .. } } => {
+                            if expect_drop {
+                                saw_start = start == Some(100);
+                            } else {
+                                saw_start = start.is_none() || start == Some(101);
+                            }
+                        }
+                        Response::Drop { start: 100, end: 101 } => saw_drop = true,
+                        Response::Skip { .. } => saw_skip = true,
+                        Response::End { group: 101 } => saw_end = true,
+                        _ => {}
+                    }
+                    if feed.said(said, &mut down_bridge, &mut routes, &mut desk) != Heard::Fine {
+                        feed.close(desk.slab);
+                        break 'down;
+                    }
+                }
+                let down_ended = down_bridge.line(Which::Primary).and_then(|line| line.track()).and_then(|t| t.ended());
+                down_ok = saw_start
+                    && saw_drop == expect_drop
+                    && !saw_skip
+                    && saw_end
+                    && feed.is_over()
+                    && down_ended.is_some_and(|it| it.last_key == Some(100));
+                feed.close(desk.slab);
+            }
+            let mut down_actions = down_bridge.close(&mut routes, &mut desk);
+            down_actions.clear();
+            case_ok = down_ok;
+        }
+        {
+            let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+            serving.close(&mut coalescer, &mut desk);
+        }
+        ok = ok && case_ok;
+    }
+
+    {
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+        let mut actions = bridge.close(&mut routes, &mut desk);
+        actions.clear();
+    }
+    let mut settled = coalescer.close(&mut slab);
+    'settled: while let Some(it) = settled.pop() {
+        it.redeem();
+    }
+    settled.destroy_empty();
     shard.close(&mut slab);
     settle(&mut woken);
     woken.destroy_empty();

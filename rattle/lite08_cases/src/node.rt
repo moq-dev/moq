@@ -516,7 +516,7 @@ impl Parts {
                     }
                 }
                 if stream.is_none() {
-                    bridge!(self.hub, failed(source, &mut self.hub.routes, None));
+                    bridge!(self.hub, failed(source, &mut self.hub.routes));
                 }
             }
             Action::Update { source, ask } => {

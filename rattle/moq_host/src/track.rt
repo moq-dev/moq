@@ -324,6 +324,8 @@ pub(crate) struct Parts {
     waiting: Vec<u64>,
     ticket: Option<Ticket>,
     is_for_routing: bool,
+    /// Whether `ticket` is held for non-fetch waiters (`want`, `waiting`, `shed`, `describe`) as opposed to only in-flight fetches.
+    is_for_other: bool,
     errands: VecDeque<(u64, Errand)>,
     /// Whether an answer to what someone asked may be there.
     is_due: bool,
@@ -503,6 +505,7 @@ impl Parts {
             waiting: Vec::new(),
             ticket: None,
             is_for_routing: false,
+            is_for_other: false,
             errands: VecDeque::new(),
             is_due: false,
             woken: Vec::new(),
@@ -561,6 +564,7 @@ impl Parts {
             waiting: _,
             ticket,
             is_for_routing: _,
+            is_for_other: _,
             errands: _,
             is_due: _,
             mut woken,
@@ -575,7 +579,7 @@ impl Parts {
             origin.routes.cancel(ticket);
         }
         let Readers { mut places, free: _ } = readers;
-        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
         'places: while let Some(place) = places.pop() {
             let Some(Place { reading, seat: _, due: _ }) = place else { continue };
             match reading {
@@ -594,7 +598,7 @@ impl Parts {
             feed.close(desk.slab);
         }
         sources.destroy_empty();
-        let mut actions = bridge.close(&mut origin.routes, None, &mut desk);
+        let mut actions = bridge.close(&mut origin.routes, &mut desk);
         actions.clear();
         pulls.close(desk.slab);
         let mut settled = coalescer.close(&mut slab);
@@ -615,9 +619,22 @@ impl Parts {
     }
 
     /// The parts that a call of the bridge needs, apart from each other.
-    fn desk(&mut self, now: Instant) -> (&mut TrackBridge, Option<&mut Monitor>, Desk<'_>) {
-        let desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
-        (&mut self.bridge, self.monitor.as_mut(), desk)
+    fn desk(&mut self, now: Instant) -> (&mut TrackBridge, Desk<'_>) {
+        let desk = Desk {
+            slab: &mut self.slab,
+            shard: &mut self.shard,
+            number: 0,
+            now,
+            woken: &mut self.woken,
+            monitor: self.monitor.as_mut(),
+        };
+        (&mut self.bridge, desk)
+    }
+
+    /// Whether any upstream fetch is currently in flight or queued for dispatch.
+    fn has_upstream_fetch(&self) -> bool {
+        !self.fetching.is_empty()
+            || self.errands.iter().any(|(_, errand)| matches!(errand, Errand::Fetch { .. }))
     }
 
     fn source(&mut self, conn: u64, sub: u64) -> Option<usize>
@@ -634,22 +651,38 @@ impl Parts {
     /// Has the origin know which tickets it waits with.
     fn sync(&mut self, number: u32, origin: &mut Origin) {
         let tickets = self.bridge.tickets();
-        if tickets == self.tickets {
-            return;
+        if tickets != self.tickets {
+            if let Some(ticket) = self.tickets.0 {
+                origin.unawaits(ticket);
+            }
+            if let Some(ticket) = self.tickets.1 {
+                origin.unawaits(ticket);
+            }
+            if let Some(ticket) = tickets.0 {
+                origin.awaits(ticket, number);
+            }
+            if let Some(ticket) = tickets.1 {
+                origin.awaits(ticket, number);
+            }
+            self.tickets = tickets;
         }
-        if let Some(ticket) = self.tickets.0 {
-            origin.unawaits(ticket);
+        let needs_fetch_watch = self.tickets == (None, None) && self.has_upstream_fetch();
+        if needs_fetch_watch && self.ticket.is_none() {
+            let ticket = origin.routes.watch(self.names.broadcast.id(), None);
+            origin.awaits(ticket.id(), number);
+            self.is_for_routing = false;
+            self.is_for_other = false;
+            if let Some(before) = self.ticket.replace(ticket) {
+                origin.unawaits(before.id());
+                origin.routes.cancel(before);
+            }
+        } else if !needs_fetch_watch && !self.is_for_other {
+            if let Some(ticket) = self.ticket.take() {
+                origin.unawaits(ticket.id());
+                origin.routes.cancel(ticket);
+                self.is_for_routing = false;
+            }
         }
-        if let Some(ticket) = self.tickets.1 {
-            origin.unawaits(ticket);
-        }
-        if let Some(ticket) = tickets.0 {
-            origin.awaits(ticket, number);
-        }
-        if let Some(ticket) = tickets.1 {
-            origin.awaits(ticket, number);
-        }
-        self.tickets = tickets;
     }
 
     // ---- Its readers
@@ -731,7 +764,14 @@ impl Parts {
         if let Some(due) = due {
             self.timers.remove(&(due, reader));
         }
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk {
+            slab: &mut self.slab,
+            shard: &mut self.shard,
+            number: 0,
+            now,
+            woken: &mut self.woken,
+            monitor: self.monitor.as_mut(),
+        };
         match reading {
             Reading::Here(viewer) => {
                 let ask = viewer.ask;
@@ -774,7 +814,7 @@ impl Parts {
     fn poll(&mut self, reader: usize, now: Instant) -> Got {
         let Some(Some(Place { reading: Reading::Here(viewer), .. })) = self.readers.places.get_mut(reader) else { return Got::Failed };
         let Some(line) = self.bridge.line(Which::Primary) else { return Got::Failed };
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken, monitor: None };
         let got = viewer.poll(line, &mut self.coalescer, &mut desk);
         self.retune(reader);
         // Nothing changes while the track is lent, so it can't have missed anything.
@@ -836,10 +876,17 @@ impl Parts {
         self.learn(About::new(info, None));
         self.is_due = true;
         let is_meta = self.wanted.is_meta;
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk {
+            slab: &mut self.slab,
+            shard: &mut self.shard,
+            number: 0,
+            now,
+            woken: &mut self.woken,
+            monitor: self.monitor.as_mut(),
+        };
         'sources: for source in self.sources.iter_mut() {
             if let Feeding::Ranges(feed) = &mut source.feed {
-                feed.described(described(&info, is_meta), &mut self.bridge, routes, self.monitor.as_mut(), &mut desk);
+                feed.described(described(&info, is_meta), &mut self.bridge, routes, &mut desk);
             }
         }
     }
@@ -862,12 +909,19 @@ impl Parts {
                 kept.push((key, until));
                 continue;
             }
-            let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+            let mut desk = Desk {
+                slab: &mut self.slab,
+                shard: &mut self.shard,
+                number: 0,
+                now,
+                woken: &mut self.woken,
+                monitor: self.monitor.as_mut(),
+            };
             match &mut source.feed {
                 Feeding::Ranges(feed) => {
-                    feed.done(key, Over::Cut, &mut self.closes, &mut self.bridge, self.monitor.as_mut(), &mut desk);
+                    feed.done(key, Over::Cut, &mut self.closes, &mut self.bridge, &mut desk);
                 }
-                Feeding::Direct(it) => self.bridge.end(it.source, key, Finish::Cut, self.monitor.as_mut(), &mut desk),
+                Feeding::Direct(it) => self.bridge.end(it.source, key, Finish::Cut, &mut desk),
             }
         }
         source.cut = kept;
@@ -1012,11 +1066,11 @@ impl Parts {
         let (source, is_over) = (self.sources[at].feed.source(), self.sources[at].feed.is_over());
         self.unsource(at);
         self.is_due |= self.sources.is_empty();
-        let (bridge, monitor, mut desk) = self.desk(now);
+        let (bridge, mut desk) = self.desk(now);
         if is_closed || is_over {
-            bridge.closed(source, routes, monitor, &mut desk);
+            bridge.closed(source, routes, &mut desk);
         } else {
-            bridge.failed(source, routes, monitor, &mut desk);
+            bridge.failed(source, routes, &mut desk);
             if self.asked.is_none() {
                 self.unknown();
             }
@@ -1045,6 +1099,45 @@ impl Parts {
         }
     }
 
+    /// Cancels an in-flight upstream fetch, clearing its local fetch tracking and enqueuing `Errand::Unsubscribe`.
+    /// Leaves `ties` and `paths` intact until `Parts::untie` or `Note::Lost` runs after `session.cancel` releases any held slices.
+    fn cancel_fetch(&mut self, fetch: u64) -> bool {
+        let Some((conn, sub, _)) = self.fetching.remove(&fetch) else { return false };
+        self.cut.retain(|it| it.0 != fetch);
+        self.errands.push_back((conn, Errand::Unsubscribe { sub }));
+        true
+    }
+
+    /// Whether a fetch on penalized `current`/`conn` has a different healthy upstream available.
+    fn should_reroute(&mut self, fetch: u64, current: PeerId, conn: u64, best: Answer, origin: &mut Origin) -> bool {
+        let id = self.names.broadcast.id();
+        if !origin.routes.is_penalized(current, id) {
+            return false;
+        }
+        let mut answer = best;
+        if let Answer::Upstream(peer, _) = answer {
+            let mut has_own = false;
+            'readers: for waiter in self.coalescer.readers(fetch) {
+                let Ok(at) = usize::try_from(waiter / WAITERS) else { continue };
+                if self.readers.peer(at).is_some_and(|serve| serve.peer == peer) {
+                    has_own = true;
+                    break 'readers;
+                }
+            }
+            if has_own {
+                match origin.routes.answer(id, Some(peer)) {
+                    Answer::Upstream(alt, node) => answer = Answer::Upstream(alt, node),
+                    _ => return false,
+                }
+            }
+        }
+        let desired = match answer {
+            Answer::Upstream(peer, _) => origin.conn_of(peer),
+            _ => None,
+        };
+        desired.is_some_and(|other| other != conn)
+    }
+
     /// Moves any in-flight fetches off connections whose peer has been penalized for this broadcast.
     fn reroute_fetches(&mut self, origin: &mut Origin) {
         if self.fetching.is_empty() {
@@ -1053,52 +1146,25 @@ impl Parts {
         let id = self.names.broadcast.id();
         let best = origin.routes.answer(id, None);
         let mut active = Vec::new();
-        'collect: for (fetch, (conn, sub, peer)) in self.fetching.iter() {
-            active.push((*fetch, *conn, *sub, *peer));
+        'collect: for (fetch, (conn, _, peer)) in self.fetching.iter() {
+            active.push((*fetch, *conn, *peer));
         }
         let mut moved = Vec::new();
-        'fetching: for (fetch, conn, sub, current) in active {
+        'fetching: for (fetch, conn, current) in active {
             let Some(current) = current else { continue 'fetching };
-            if !origin.routes.is_penalized(current, id) {
-                continue 'fetching;
-            }
-            let mut answer = best;
-            if let Answer::Upstream(peer, _) = answer {
-                let mut has_own = false;
-                'readers: for waiter in self.coalescer.readers(fetch) {
-                    let Ok(at) = usize::try_from(waiter / WAITERS) else { continue };
-                    if self.readers.peer(at).is_some_and(|serve| serve.peer == peer) {
-                        has_own = true;
-                        break 'readers;
-                    }
-                }
-                if has_own {
-                    match origin.routes.answer(id, Some(peer)) {
-                        Answer::Upstream(alt, node) => answer = Answer::Upstream(alt, node),
-                        _ => continue 'fetching,
-                    }
-                }
-            }
-            let desired = match answer {
-                Answer::Upstream(peer, _) => origin.conn_of(peer),
-                _ => None,
-            };
-            if desired.is_some_and(|other| other != conn) {
-                moved.push((fetch, conn, sub));
+            if self.should_reroute(fetch, current, conn, best, origin) {
+                moved.push(fetch);
             }
         }
-        'moved: for (fetch, conn, sub) in moved {
-            self.fetching.remove(&fetch);
-            self.cut.retain(|it| it.0 != fetch);
-            self.ties.remove(&(conn, sub));
-            self.paths.remove(&(conn, sub));
-            self.errands.push_back((conn, Errand::Unsubscribe { sub }));
-            if self.pulls.by(fetch) == Some(By::Wire) {
-                self.pulls.wire.moved(fetch, &mut self.slab);
-            } else {
-                self.pass_on(fetch);
+        'moved: for fetch in moved {
+            if self.cancel_fetch(fetch) {
+                if self.pulls.by(fetch) == Some(By::Wire) {
+                    self.pulls.wire.moved(fetch, &mut self.slab);
+                } else {
+                    self.pass_on(fetch);
+                }
+                self.is_due = true;
             }
-            self.is_due = true;
         }
     }
 
@@ -1239,7 +1305,7 @@ impl Parts {
     }
 
     fn end_reading(&mut self, reading: Reading, origin: &mut Origin, now: Instant) {
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken, monitor: None };
         let coalescer = &mut self.coalescer;
         match reading {
             Reading::Here(viewer) => viewer.close(coalescer, &mut desk),
@@ -1258,7 +1324,7 @@ impl Parts {
         routes: &RouteNode,
         now: Instant,
     ) -> Result<(), Refused> {
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken, monitor: None };
         let Some(Serve { serving: Answering::Ranges { serving, permit }, waiter, .. }) = self.readers.peer(reader) else { return Ok(()) };
         let Some(pass) = Pass::check(routes, permit) else {
             serving.revoke();
@@ -1340,7 +1406,7 @@ impl Parts {
             // On a warm relay or local publisher, an active primary line may hold open/closed groups not yet in cache.
             None => self.bridge.line(Which::Primary).filter(|line| line.status() != Status::Failed),
         };
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken, monitor: None };
         let (closes, coalescer) = (&self.closes, &mut self.coalescer);
         let did = match &mut session.wire {
             Wire::Hello { .. } | Wire::Eight(_) | Wire::Ietf(_) => Did::Pending,
@@ -1392,8 +1458,15 @@ impl Parts {
         self.is_awake = false;
         let next = TrackBridge::new(self.names.broadcast.id(), self.names.track.id());
         let bridge = std::mem::replace(&mut self.bridge, next);
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
-        let mut actions = bridge.close(&mut origin.routes, self.monitor.as_mut(), &mut desk);
+        let mut desk = Desk {
+            slab: &mut self.slab,
+            shard: &mut self.shard,
+            number: 0,
+            now,
+            woken: &mut self.woken,
+            monitor: self.monitor.as_mut(),
+        };
+        let mut actions = bridge.close(&mut origin.routes, &mut desk);
         self.actions.append(&mut actions);
         // The next line numbers its sources from the start again, so nothing of these may stay.
         'actions: for _ in 0..self.actions.len() {
@@ -1406,7 +1479,14 @@ impl Parts {
 
     /// Has the live track come for a peer that wants it.
     fn attach(&mut self, reader: usize, origin: &mut Origin, now: Instant) {
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk {
+            slab: &mut self.slab,
+            shard: &mut self.shard,
+            number: 0,
+            now,
+            woken: &mut self.woken,
+            monitor: self.monitor.as_mut(),
+        };
         let Some(Some(Place { reading: Reading::Peer(serve), seat, .. })) = self.readers.places.get_mut(reader) else { return };
         let (None, Some(ask)) = (serve.attached, serve.serving.ask()) else { return };
         let from = match &serve.serving {
@@ -1414,7 +1494,7 @@ impl Parts {
             Answering::Ranges { .. } | Answering::Object(_) => None,
         };
         let hint = from.map(|key| (key, 0));
-        match self.bridge.attach(Some(serve.peer), ask, hint, &mut origin.routes, self.monitor.as_mut(), &mut desk) {
+        match self.bridge.attach(Some(serve.peer), ask, hint, &mut origin.routes, &mut desk) {
             Attached::To(which) => {
                 // Before attaching, a bounded reader may have parked on the warm primary.
                 if which == Which::Secondary {
@@ -1465,7 +1545,7 @@ impl Parts {
 
     /// Brings those who wait for a fetch and whoever answers it together.
     fn bring(&mut self, now: Instant) {
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken, monitor: None };
         let mut woke = Vec::new();
         'pump: for _ in 0..MAX_STEPS {
             if !pump(&mut self.readers, &mut self.coalescer, &mut self.pulls, &mut woke, &mut desk) {
@@ -1500,10 +1580,10 @@ impl Parts {
         self.is_rider_due = false;
         let wants = cast.rides().map(|priority| Ask { priority, max_delay: Some(Duration::ZERO) });
         let before = self.rider.map(|rider| rider.ask);
-        let (bridge, monitor, mut desk) = self.desk(now);
+        let (bridge, mut desk) = self.desk(now);
         match (before, wants) {
             (None, Some(ask)) => {
-                bridge.attach(None, ask, None, &mut origin.routes, monitor, &mut desk);
+                bridge.attach(None, ask, None, &mut origin.routes, &mut desk);
                 self.is_awake = true;
             }
             (Some(before), Some(ask)) => {
@@ -1652,8 +1732,8 @@ impl Parts {
         if !is_here && (self.unmade.is_some() || !self.held.is_empty()) {
             // The broadcast is over, so nobody here ever makes it.
             if let Some(source) = self.unmade.take() {
-                let (bridge, monitor, mut desk) = self.desk(now);
-                bridge.closed(source, &mut origin.routes, monitor, &mut desk);
+                let (bridge, mut desk) = self.desk(now);
+                bridge.closed(source, &mut origin.routes, &mut desk);
             }
             'held: for fetch in std::mem::take(&mut self.held) {
                 self.calls.push_back(Call::Open { fetch });
@@ -1688,8 +1768,8 @@ impl Parts {
             Action::Subscribe { source, via: Via::Peer(peer, node), start, ask } => match origin.conn_of(peer) {
                 Some(conn) => self.errands.push_back((conn, Errand::Subscribe { source, start, ask, node })),
                 None => {
-                    let (bridge, monitor, mut desk) = self.desk(now);
-                    bridge.failed(source, &mut origin.routes, monitor, &mut desk);
+                    let (bridge, mut desk) = self.desk(now);
+                    bridge.failed(source, &mut origin.routes, &mut desk);
                 }
             },
             Action::Subscribe { source, via: Via::Local(_), .. } => {
@@ -1772,11 +1852,11 @@ impl Parts {
             }
             Call::Reset { fetch } => {
                 self.is_due = true;
-                if let Some((conn, sub, _)) = self.fetching.remove(&fetch) {
-                    self.errands.push_back((conn, Errand::Unsubscribe { sub }));
+                if self.cancel_fetch(fetch) {
                     return;
                 }
                 // Nobody was asked yet, and nobody is.
+                self.cut.retain(|it| it.0 != fetch);
                 self.waiting.retain(|it| *it != fetch);
                 self.held.retain(|it| *it != fetch);
                 'errands: for _ in 0..self.errands.len() {
@@ -1854,6 +1934,7 @@ impl Parts {
     fn watch(&mut self, number: u32, asker: Option<PeerId>, is_routing: bool, origin: &mut Origin) {
         if self.ticket.is_some() {
             if self.is_for_routing || !is_routing {
+                self.is_for_other = true;
                 return;
             }
             // The one before may have been woken already.
@@ -1862,7 +1943,9 @@ impl Parts {
         let ticket = origin.routes.watch(self.names.broadcast.id(), asker);
         origin.awaits(ticket.id(), number);
         self.is_for_routing = is_routing;
+        self.is_for_other = true;
         if let Some(before) = self.ticket.replace(ticket) {
+            origin.unawaits(before.id());
             origin.routes.cancel(before);
         }
     }
@@ -1873,6 +1956,8 @@ impl Parts {
             origin.unawaits(ticket.id());
             origin.routes.cancel(ticket);
         }
+        self.is_for_routing = false;
+        self.is_for_other = false;
         self.is_due = true;
         'waiting: for fetch in std::mem::take(&mut self.waiting) {
             self.calls.push_back(Call::Open { fetch });
@@ -2011,8 +2096,8 @@ impl Parts {
                 let mut feed = Feed::new(source, start, session.wire.is_counted());
                 if let Some(info) = self.info {
                     let is_meta = self.wanted.is_meta;
-                    let (bridge, monitor, mut desk) = self.desk(now);
-                    feed.described(described(&info, is_meta), bridge, &mut origin.routes, monitor, &mut desk);
+                    let (bridge, mut desk) = self.desk(now);
+                    feed.described(described(&info, is_meta), bridge, &mut origin.routes, &mut desk);
                 }
                 let is_told = !session.wire.is_counted();
                 self.sources.push(Source { conn, sub, feed: Feeding::Ranges(feed), refresh: None, is_told, cut: Vec::new() });
@@ -2052,6 +2137,14 @@ impl Parts {
             }
             Errand::Refresh { sub, key } => session.wire.refresh(sub, key),
             Errand::Fetch { fetch, node } => {
+                if let Some(peer) = session.peer {
+                    let best = origin.routes.answer(self.names.broadcast.id(), None);
+                    if self.should_reroute(fetch, peer, conn, best, origin) {
+                        self.calls.push_back(Call::Open { fetch });
+                        self.is_due = true;
+                        return;
+                    }
+                }
                 if !session.wire.is_ranged() {
                     self.pull(number, session, fetch, &origin.routes, now);
                     return;
@@ -2167,8 +2260,8 @@ impl Parts {
             }
             match errand {
                 Errand::Subscribe { source, .. } => {
-                    let (bridge, monitor, mut desk) = self.desk(now);
-                    bridge.closed(source, &mut origin.routes, monitor, &mut desk);
+                    let (bridge, mut desk) = self.desk(now);
+                    bridge.closed(source, &mut origin.routes, &mut desk);
                 }
                 Errand::Probe { probe } => self.unprobed(probe, now),
                 Errand::Fetch { fetch, .. } => self.calls.push_back(Call::Open { fetch }),
@@ -2302,10 +2395,10 @@ impl Parts {
         };
         direct.latest = opening.as_ref().and_then(|opening| opening.live_key);
         let source = direct.source;
-        let (bridge, monitor, mut desk) = self.desk(now);
+        let (bridge, mut desk) = self.desk(now);
         match opening {
-            Some(opening) => bridge.opened(source, opening, routes, monitor, &mut desk),
-            None => bridge.failed(source, routes, monitor, &mut desk),
+            Some(opening) => bridge.opened(source, opening, routes, &mut desk),
+            None => bridge.failed(source, routes, &mut desk),
         }
     }
 
@@ -2313,7 +2406,7 @@ impl Parts {
         let Some(direct) = self.direct(conn, sub) else { return Took::Stop };
         direct.latest = Some(direct.latest.unwrap_or(0).max(id.key()));
         let source = direct.source;
-        let (bridge, _, mut desk) = self.desk(now);
+        let (bridge, mut desk) = self.desk(now);
         bridge.open(source, id, first, &mut desk)
     }
 
@@ -2322,8 +2415,8 @@ impl Parts {
             frame.release(&mut self.slab);
             return Took::Stop;
         };
-        let (bridge, monitor, mut desk) = self.desk(now);
-        bridge.frame(source, key, frame, monitor, &mut desk)
+        let (bridge, mut desk) = self.desk(now);
+        bridge.frame(source, key, frame, &mut desk)
     }
 
     pub(crate) fn end_direct(&mut self, conn: u64, sub: u64, key: u64, finish: Finish, now: Instant) {
@@ -2335,8 +2428,8 @@ impl Parts {
                 }
             }
         }
-        let (bridge, monitor, mut desk) = self.desk(now);
-        bridge.end(source, key, finish, monitor, &mut desk);
+        let (bridge, mut desk) = self.desk(now);
+        bridge.end(source, key, finish, &mut desk);
     }
 
     pub(crate) fn drop_direct(&mut self, conn: u64, sub: u64, dropped: Dropped, now: Instant) {
@@ -2346,8 +2439,8 @@ impl Parts {
         if let Some(at) = self.source(conn, sub) {
             self.give_up(at, dropped.start, dropped.end, now);
         }
-        let (bridge, monitor, mut desk) = self.desk(now);
-        bridge.drop_groups(source, dropped, monitor, &mut desk);
+        let (bridge, mut desk) = self.desk(now);
+        bridge.drop_groups(source, dropped, &mut desk);
     }
 
     pub(crate) fn finish_direct(&mut self, conn: u64, sub: u64, end: TrackEnd, now: Instant) {
@@ -2358,8 +2451,8 @@ impl Parts {
         if let Some(at) = self.source(conn, sub) {
             self.give_up(at, 0, u64::MAX, now);
         }
-        let (bridge, monitor, mut desk) = self.desk(now);
-        bridge.finish(source, end, monitor, &mut desk);
+        let (bridge, mut desk) = self.desk(now);
+        bridge.finish(source, end, &mut desk);
     }
 
     /// The next answer to a fetch. Nobody waits for it any more if it comes of another subscription than that asked last.
@@ -2498,6 +2591,7 @@ impl Parts {
                 if let (Loss::Over, Some(fetch)) = (loss, fetch) {
                     if self.is_fetching(fetch, conn, sub) {
                         self.fetching.remove(&fetch);
+                        self.cut.retain(|it| it.0 != fetch);
                     }
                     return;
                 }
@@ -2616,7 +2710,7 @@ impl Parts {
         let tidings = ietf.tidings(request);
         let Some((link, port)) = ietf.split() else { return Served::Gone };
         port.owner = Some(request);
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken, monitor: None };
         let mut stage = Stage {
             line,
             facts: self.about.as_ref().map(|about| &about.objects),
@@ -2689,8 +2783,8 @@ impl Parts {
                 Start08::Position { group, frame } => Some((group, frame)),
                 _ => None,
             };
-            let (bridge, monitor, mut desk) = self.desk(now);
-            match bridge.attach(Some(peer), ask, hint, &mut origin.routes, monitor, &mut desk) {
+            let (bridge, mut desk) = self.desk(now);
+            match bridge.attach(Some(peer), ask, hint, &mut origin.routes, &mut desk) {
                 Attached::To(which) => {
                     attached = Some((which, ask));
                     self.is_awake = true;
@@ -2711,7 +2805,7 @@ impl Parts {
             origin.dismiss(permit);
             self.readers.cancel(at);
             if let Some((which, ask)) = attached {
-                let (bridge, _, mut desk) = self.desk(now);
+                let (bridge, mut desk) = self.desk(now);
                 bridge.detach(which, Some(peer), ask, &mut origin.routes, &mut desk);
             }
             return Err(Refusal::Internal);
@@ -2791,7 +2885,7 @@ impl Parts {
         }
         let line = attached.and_then(|which| self.bridge.line(which));
         let source = line.map(|line| Source08::Line(line));
-        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken, monitor: None };
         let mut stock = Stock {
             facts: self.about.as_ref().map(|about| &about.facts),
             source,
@@ -2852,9 +2946,9 @@ impl Parts {
         let Some(info) = self.info else { return };
         let live_key = self.bridge.line(Which::Primary).and_then(|line| line.live_key()).flatten();
         let Described { info, timescale, max_age } = described(&info, false);
-        let (bridge, monitor, mut desk) = self.desk(now);
+        let (bridge, mut desk) = self.desk(now);
         let opening = Opening { info, live_key, largest: None, timescale, max_age, has_ended: false };
-        bridge.opened(source, opening, routes, monitor, &mut desk);
+        bridge.opened(source, opening, routes, &mut desk);
     }
 }
 
@@ -3062,12 +3156,15 @@ impl Track {
         let number = self.number;
         if let Some(parts) = self.parts() {
             parts.run(number, session, origin, Instant::from_nanos(now));
+            parts.sync(number, origin);
         }
     }
 
     pub fn left(&mut self, conn: u64, origin: &mut Origin, now: u64) {
+        let number = self.number;
         if let Some(parts) = self.parts() {
             parts.left(conn, origin, Instant::from_nanos(now));
+            parts.sync(number, origin);
         }
     }
 
@@ -3077,10 +3174,10 @@ impl Track {
         let Some(parts) = self.parts() else { return };
         if parts.ticket.as_ref().is_some_and(|it| it.id() == ticket) {
             parts.look_again(origin);
-            return;
+        } else {
+            let (bridge, mut desk) = parts.desk(Instant::from_nanos(now));
+            bridge.woken(ticket, &mut origin.routes, &mut desk);
         }
-        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
-        bridge.woken(ticket, &mut origin.routes, monitor, &mut desk);
         parts.reroute_fetches(origin);
         parts.sync(number, origin);
     }
@@ -3162,8 +3259,8 @@ impl Track {
         'held: for fetch in std::mem::take(&mut parts.held) {
             parts.calls.push_back(Call::Open { fetch });
         }
-        let (bridge, monitor, mut desk) = parts.desk(now);
-        bridge.attach(None, NOBODY, None, &mut origin.routes, monitor, &mut desk);
+        let (bridge, mut desk) = parts.desk(now);
+        bridge.attach(None, NOBODY, None, &mut origin.routes, &mut desk);
         parts.ask_refresh();
         parts.step(now);
         parts.carry(number, origin, now);
@@ -3180,8 +3277,8 @@ impl Track {
         parts.requests.clear();
         parts.is_due = true;
         if let Some(source) = parts.unmade.take() {
-            let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
-            bridge.failed(source, &mut origin.routes, monitor, &mut desk);
+            let (bridge, mut desk) = parts.desk(Instant::from_nanos(now));
+            bridge.failed(source, &mut origin.routes, &mut desk);
         }
         'held: for fetch in std::mem::take(&mut parts.held) {
             parts.pulls.failed(fetch, &mut parts.slab);
@@ -3202,8 +3299,8 @@ impl Track {
         parts.is_due = true;
         parts.delist(number, origin);
         parts.unhandle();
-        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
-        bridge.closed(source, &mut origin.routes, monitor, &mut desk);
+        let (bridge, mut desk) = parts.desk(Instant::from_nanos(now));
+        bridge.closed(source, &mut origin.routes, &mut desk);
         bridge.detach(Which::Primary, None, NOBODY, &mut origin.routes, &mut desk);
         // What is left of it here goes with its readers.
         parts.is_awake = true;
@@ -3213,7 +3310,7 @@ impl Track {
     pub fn open(&mut self, key: u64, prev: Prev, now: u64) -> bool {
         let Some(parts) = self.parts() else { return false };
         let (Some(source), Some(id)) = (parts.local, Id::new(key, prev)) else { return false };
-        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
+        let (bridge, mut desk) = parts.desk(Instant::from_nanos(now));
         bridge.open(source, id, 0, &mut desk) == Took::Kept
     }
 
@@ -3222,38 +3319,38 @@ impl Track {
         let Some(parts) = self.parts() else { return Wrote::Unwanted };
         let Some(source) = parts.local else { return Wrote::Unwanted };
         let payload = if parts.fits(inflated_size) { Payload::copy(&mut parts.slab, bytes) } else { None };
-        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
+        let (bridge, mut desk) = parts.desk(Instant::from_nanos(now));
         let Some(payload) = payload else {
             // Without this frame, none that follows may take its place.
-            bridge.end(source, key, Finish::Cut, monitor, &mut desk);
+            bridge.end(source, key, Finish::Cut, &mut desk);
             return Wrote::Cut;
         };
         let frame = Frame { ts, payload, inflated_size, ext: None };
-        if bridge.frame(source, key, frame, monitor, &mut desk) == Took::Kept { Wrote::Kept } else { Wrote::Unwanted }
+        if bridge.frame(source, key, frame, &mut desk) == Took::Kept { Wrote::Kept } else { Wrote::Unwanted }
     }
 
     /// The group has all of its frames.
     pub fn end(&mut self, key: u64, finish: Finish, now: u64) {
         let Some(parts) = self.parts() else { return };
         let Some(source) = parts.local else { return };
-        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
-        bridge.end(source, key, finish, monitor, &mut desk);
+        let (bridge, mut desk) = parts.desk(Instant::from_nanos(now));
+        bridge.end(source, key, finish, &mut desk);
     }
 
     /// There is no group at this key, or not any more.
     pub fn skip(&mut self, key: u64, prev: Prev, now: u64) {
         let Some(parts) = self.parts() else { return };
         let (Some(source), Some(id)) = (parts.local, Id::new(key, prev)) else { return };
-        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
-        bridge.skip(source, id, monitor, &mut desk);
+        let (bridge, mut desk) = parts.desk(Instant::from_nanos(now));
+        bridge.skip(source, id, &mut desk);
     }
 
     /// The track has all of its groups.
     pub fn finish(&mut self, last_key: Option<u64>, end_ts: Option<u64>, now: u64) {
         let Some(parts) = self.parts() else { return };
         let Some(source) = parts.local else { return };
-        let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
-        bridge.finish(source, TrackEnd { last_key, end_ts }, monitor, &mut desk);
+        let (bridge, mut desk) = parts.desk(Instant::from_nanos(now));
+        bridge.finish(source, TrackEnd { last_key, end_ts }, &mut desk);
         if parts.is_listed {
             parts.is_ended = true;
             parts.is_due = true;
@@ -3354,8 +3451,8 @@ impl Track {
         let at = parts.readers.next();
         let viewer = Viewer::new((at as u64).saturating_mul(WAITERS), want);
         let ask = viewer.ask;
-        let (bridge, monitor, mut desk) = parts.desk(now);
-        bridge.attach(None, ask, None, &mut origin.routes, monitor, &mut desk);
+        let (bridge, mut desk) = parts.desk(now);
+        bridge.attach(None, ask, None, &mut origin.routes, &mut desk);
         let place = Place { reading: Reading::Here(viewer), seat: None, due: None };
         if let Some(Place { reading, seat: _, due: _ }) = parts.readers.put(at, place) {
             // A free place has nobody.
@@ -3540,9 +3637,16 @@ impl Track {
             }
         }
         let Some(at) = parts.source(conn, sub) else { return Heard::Stop };
-        let mut desk = Desk { slab: &mut parts.slab, shard: &mut parts.shard, number: 0, now, woken: &mut parts.woken };
+        let mut desk = Desk {
+            slab: &mut parts.slab,
+            shard: &mut parts.shard,
+            number: 0,
+            now,
+            woken: &mut parts.woken,
+            monitor: parts.monitor.as_mut(),
+        };
         let Feeding::Ranges(feed) = &mut parts.sources[at].feed else { return Heard::Stop };
-        feed.said(said, &mut parts.bridge, routes, parts.monitor.as_mut(), &mut desk)
+        feed.said(said, &mut parts.bridge, routes, &mut desk)
     }
 
     pub(crate) fn come(&mut self, conn: u64, sub: u64, fetch: Option<u64>, key: u64, first: u64, now: Instant) -> Heard {
@@ -3554,9 +3658,16 @@ impl Track {
             return parts.pulls.wire.open(fetch, key, first, &mut parts.slab);
         }
         let Some(at) = parts.source(conn, sub) else { return Heard::Stop };
-        let mut desk = Desk { slab: &mut parts.slab, shard: &mut parts.shard, number: 0, now, woken: &mut parts.woken };
+        let mut desk = Desk {
+            slab: &mut parts.slab,
+            shard: &mut parts.shard,
+            number: 0,
+            now,
+            woken: &mut parts.woken,
+            monitor: parts.monitor.as_mut(),
+        };
         let Feeding::Ranges(feed) = &mut parts.sources[at].feed else { return Heard::Stop };
-        feed.open(key, first, &mut parts.bridge, parts.monitor.as_mut(), &mut desk)
+        feed.open(key, first, &mut parts.bridge, &mut desk)
     }
 
     pub(crate) fn begin(
@@ -3578,9 +3689,16 @@ impl Track {
             return parts.pulls.wire.begin(fetch, key, ts, len, inflated_size);
         }
         let Some(at) = parts.source(conn, sub) else { return Heard::Stop };
-        let mut desk = Desk { slab: &mut parts.slab, shard: &mut parts.shard, number: 0, now, woken: &mut parts.woken };
+        let mut desk = Desk {
+            slab: &mut parts.slab,
+            shard: &mut parts.shard,
+            number: 0,
+            now,
+            woken: &mut parts.woken,
+            monitor: parts.monitor.as_mut(),
+        };
         let Feeding::Ranges(feed) = &mut parts.sources[at].feed else { return Heard::Stop };
-        feed.begin(key, ts, len, inflated_size, &mut parts.bridge, parts.monitor.as_mut(), &mut desk)
+        feed.begin(key, ts, len, inflated_size, &mut parts.bridge, &mut desk)
     }
 
     pub(crate) fn bytes(&mut self, conn: u64, sub: u64, fetch: Option<u64>, key: u64, bytes: &[u8], now: Instant) -> Heard {
@@ -3592,9 +3710,16 @@ impl Track {
             return parts.pulls.wire.bytes(fetch, key, bytes, &mut parts.slab);
         }
         let Some(at) = parts.source(conn, sub) else { return Heard::Stop };
-        let mut desk = Desk { slab: &mut parts.slab, shard: &mut parts.shard, number: 0, now, woken: &mut parts.woken };
+        let mut desk = Desk {
+            slab: &mut parts.slab,
+            shard: &mut parts.shard,
+            number: 0,
+            now,
+            woken: &mut parts.woken,
+            monitor: parts.monitor.as_mut(),
+        };
         let Feeding::Ranges(feed) = &mut parts.sources[at].feed else { return Heard::Stop };
-        feed.bytes(key, bytes, &mut parts.bridge, parts.monitor.as_mut(), &mut desk)
+        feed.bytes(key, bytes, &mut parts.bridge, &mut desk)
     }
 
     pub(crate) fn done(&mut self, conn: u64, sub: u64, fetch: Option<u64>, key: u64, over: Over, now: Instant) {
@@ -3620,9 +3745,16 @@ impl Track {
         if over == Over::Cut && parts.is_unnamed(at, key, now) {
             return;
         }
-        let mut desk = Desk { slab: &mut parts.slab, shard: &mut parts.shard, number: 0, now, woken: &mut parts.woken };
+        let mut desk = Desk {
+            slab: &mut parts.slab,
+            shard: &mut parts.shard,
+            number: 0,
+            now,
+            woken: &mut parts.woken,
+            monitor: parts.monitor.as_mut(),
+        };
         let Some(Source { feed: Feeding::Ranges(feed), .. }) = parts.sources.get_mut(at) else { return };
-        feed.done(key, over, &mut parts.closes, &mut parts.bridge, parts.monitor.as_mut(), &mut desk);
+        feed.done(key, over, &mut parts.closes, &mut parts.bridge, &mut desk);
     }
 
     /// A probe's subscription has a frame of this time.

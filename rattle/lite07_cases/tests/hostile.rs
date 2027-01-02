@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use lite07_cases::{Op, Out, Reply, World, feed_bounded_below_live_key_check, feed_position_end_check};
+use lite07_cases::{
+	Op, Out, Reply, World, feed_bounded_below_live_key_check, feed_position_end_check,
+	serve_ended_missing_last_group_check,
+};
 
 struct Random(u64);
 
@@ -344,10 +347,18 @@ fn feed_told_is_bounded_below_live_key() {
 }
 
 /// Failover onto a finished peer with `Start::Position { group: floor, .. }` completes cleanly on `Response::Start(None)` + `Response::End`
-/// when `floor >= end`, and does not prematurely finish when `floor < end`.
+/// when `floor >= end`, does not prematurely finish when `floor < end` without coverage, completes on explicit `Drop` or
+/// live-edge-only `start: Some(group)`, and rejects `(Edge::Unknown, None)` as a protocol violation.
 #[test]
 fn feed_position_floor_completes_finished_track() {
 	assert!(feed_position_end_check());
+}
+
+/// `Serving::settle` emits `Response::Start { start: Some(100) }` + `Response::Drop(100..101)` + `Response::End(101)`
+/// rather than an uncovered `start: None` when an ended track's final group is absent from `LiveTrack`.
+#[test]
+fn serve_ended_missing_last_group_covers_with_drop() {
+	assert!(serve_ended_missing_last_group_check());
 }
 
 /// Hostile TRACKS (0x8) requests and answers close only the hostile session and leak nothing.

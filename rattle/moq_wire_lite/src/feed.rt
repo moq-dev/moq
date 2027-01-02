@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use fetch_coalesce::span::Order;
-use health_monitor::Monitor;
 use live_track::id::{Id, Prev};
 use live_track::ring::TrackEnd;
 use live_track::track::Info;
@@ -157,14 +156,7 @@ impl Feed {
     }
 
     /// What the track is came.
-    pub fn described(
-        &mut self,
-        described: Described,
-        bridge: &mut TrackBridge,
-        routes: &mut RouteNode,
-        monitor: Option<&mut Monitor>,
-        desk: &mut Desk<'_>,
-    ) {
+    pub fn described(&mut self, described: Described, bridge: &mut TrackBridge, routes: &mut RouteNode, desk: &mut Desk<'_>) {
         if self.is_open || self.described.is_some() {
             release(described, desk.slab);
             return;
@@ -172,10 +164,10 @@ impl Feed {
         if let Some(before) = self.described.replace(described) {
             release(before, desk.slab);
         }
-        self.open_now(bridge, routes, monitor, desk);
+        self.open_now(bridge, routes, desk);
     }
 
-    fn open_now(&mut self, bridge: &mut TrackBridge, routes: &mut RouteNode, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    fn open_now(&mut self, bridge: &mut TrackBridge, routes: &mut RouteNode, desk: &mut Desk<'_>) {
         let Some(live_key) = self.live_key else { return };
         let Some(Described { info, timescale, max_age }) = self.described.take() else { return };
         self.is_open = true;
@@ -187,19 +179,12 @@ impl Feed {
             timescale,
             max_age,
         };
-        bridge.opened(self.source, opening, routes, monitor.as_deref_mut(), desk);
-        self.finish(bridge, monitor, desk);
+        bridge.opened(self.source, opening, routes, desk);
+        self.finish(bridge, desk);
     }
 
     /// The publisher said this of the subscription.
-    pub fn said(
-        &mut self,
-        said: Response,
-        bridge: &mut TrackBridge,
-        routes: &mut RouteNode,
-        mut monitor: Option<&mut Monitor>,
-        desk: &mut Desk<'_>,
-    ) -> Heard {
+    pub fn said(&mut self, said: Response, bridge: &mut TrackBridge, routes: &mut RouteNode, desk: &mut Desk<'_>) -> Heard {
         match said {
             Response::Start { id, start, edge } => {
                 if id > 0 || self.live_key.is_some() {
@@ -208,13 +193,20 @@ impl Feed {
                 if let Edge::Largest { group, .. } = edge {
                     self.largest = Some(group);
                 }
-                self.live_key = Some(match (edge, start) {
+                // `moq-lite-01..06` always sends `start: Some(_)` (`Edge::Unknown`), while `moq-lite-07` forbids
+                // `Edge::Unknown` on live-following ranges. For `(Edge::Largest { group, .. }, None)` (`moq-lite-07` empty
+                // range), keep `requested_from` so `floor > group` (`floor >= end`) completes cleanly on `Response::End`,
+                // while `floor <= group` requires explicit groups/`Drop`/`Old`/`Skip` for `[floor, end)` and never invents
+                // a skip or false end. A live-edge-only start uses `start: Some(group)`.
+                let live_key = match (edge, start) {
+                    (Edge::Unknown, None) => return Heard::Violation,
                     (Edge::Largest { group, .. }, None) => Some(self.requested_from.unwrap_or(group)),
                     (Edge::Empty, _) => None,
                     // It brings all from where it starts, which may be before the latest group.
                     (_, start) => start,
-                });
-                self.open_now(bridge, routes, monitor, desk);
+                };
+                self.live_key = Some(live_key);
+                self.open_now(bridge, routes, desk);
             }
             Response::End { group } => {
                 if self.end.is_some() {
@@ -224,10 +216,10 @@ impl Feed {
                 if self.live_key.is_none() {
                     // It ended without a group.
                     self.live_key = Some(None);
-                    self.open_now(bridge, routes, monitor, desk);
+                    self.open_now(bridge, routes, desk);
                     return Heard::Fine;
                 }
-                self.finish(bridge, monitor, desk);
+                self.finish(bridge, desk);
             }
             Response::Drop { start, end } | Response::Old { start, end, .. } => {
                 // How old they are doesn't matter here: it says only that this subscription doesn't bring them.
@@ -237,13 +229,13 @@ impl Feed {
                         self.named.push(key);
                     }
                 }
-                self.mark(start, end, bridge, monitor.as_deref_mut(), desk);
-                bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, monitor.as_deref_mut(), desk);
-                self.finish(bridge, monitor, desk);
+                self.mark(start, end, bridge, desk);
+                bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, desk);
+                self.finish(bridge, desk);
             }
             Response::Skip { start, end } => {
-                self.skip(start, end, bridge, monitor.as_deref_mut(), desk);
-                self.finish(bridge, monitor, desk);
+                self.skip(start, end, bridge, desk);
+                self.finish(bridge, desk);
             }
         }
         Heard::Fine
@@ -253,7 +245,7 @@ impl Feed {
     ///
     /// Compacts from key 0 so disjoint drops or skips strictly below `live_key` stay bounded by `MAX_TOLD` too, and runs up to
     /// two passes because filling `[0, first_run)` alone only extends the first run without reducing the run count.
-    fn mark(&mut self, start: u64, end: u64, bridge: &mut TrackBridge, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    fn mark(&mut self, start: u64, end: u64, bridge: &mut TrackBridge, desk: &mut Desk<'_>) {
         self.told.mark(start, end);
         'compact: for _ in 0..2 {
             if self.told.len() <= MAX_TOLD {
@@ -261,7 +253,7 @@ impl Feed {
             }
             if let Some((start, end)) = self.told.gap(0, u64::MAX) {
                 self.told.mark(start, end);
-                bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, monitor.as_deref_mut(), desk);
+                bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, desk);
             }
         }
     }
@@ -276,7 +268,7 @@ impl Feed {
         }
     }
 
-    fn skip(&mut self, start: u64, end: u64, bridge: &mut TrackBridge, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    fn skip(&mut self, start: u64, end: u64, bridge: &mut TrackBridge, desk: &mut Desk<'_>) {
         // One that came, and that isn't whole, is taken back.
         let mut keys: Vec<u64> = Vec::new();
         'cut: for key in self.cut.iter() {
@@ -292,18 +284,18 @@ impl Feed {
         let is_known = !keys.is_empty();
         'keys: for key in keys {
             if let Some(id) = Id::new(key, self.prev(key)) {
-                bridge.skip(self.source, id, monitor.as_deref_mut(), desk);
+                bridge.skip(self.source, id, desk);
             }
         }
         self.proven.skip(start, end);
-        self.mark(start, end, bridge, monitor.as_deref_mut(), desk);
+        self.mark(start, end, bridge, desk);
         if is_known {
             return;
         }
         // Whoever waits for the last of these hears of all that is proven before it.
         let Some(last) = end.checked_sub(1) else { return };
         if let Some(id) = Id::new(last, self.prev(last)) {
-            bridge.skip(self.source, id, monitor, desk);
+            bridge.skip(self.source, id, desk);
         }
     }
 
@@ -321,7 +313,7 @@ impl Feed {
     }
 
     /// A Group Stream began, at this frame of the group.
-    pub fn open(&mut self, key: u64, first: u64, bridge: &mut TrackBridge, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> Heard {
+    pub fn open(&mut self, key: u64, first: u64, bridge: &mut TrackBridge, desk: &mut Desk<'_>) -> Heard {
         if self.end.is_some_and(|end| key >= end) {
             return Heard::Violation;
         }
@@ -329,83 +321,75 @@ impl Feed {
             return Heard::Stop;
         }
         let Some(id) = Id::new(key, self.prev(key)) else { return Heard::Violation };
-        self.mark(key, key.saturating_add(1), bridge, monitor.as_deref_mut(), desk);
+        self.mark(key, key.saturating_add(1), bridge, desk);
         self.latest = Some(self.latest.unwrap_or(0).max(key));
         if self.groups.len() >= MAX_STREAMS {
             // It has to come from elsewhere.
-            bridge.drop_groups(self.source, Dropped { start: key, end: key.saturating_add(1), permanent: false }, monitor, desk);
+            bridge.drop_groups(self.source, Dropped { start: key, end: key.saturating_add(1), permanent: false }, desk);
             return Heard::Stop;
         }
         if bridge.open(self.source, id, first, desk) == Took::Stop {
-            self.stopped(key, bridge, monitor, desk);
+            self.stopped(key, bridge, desk);
             return Heard::Stop;
         }
         self.groups.push(Assembly::new(key, first));
         Heard::Fine
     }
 
-    pub fn begin(&mut self, key: u64, ts: u64, len: u64, inflated_size: Option<u64>, bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> Heard {
+    pub fn begin(&mut self, key: u64, ts: u64, len: u64, inflated_size: Option<u64>, bridge: &mut TrackBridge, desk: &mut Desk<'_>) -> Heard {
         let Some(at) = self.at(key) else { return Heard::Stop };
         if !self.groups[at].begin(ts, len, inflated_size) {
             return Heard::Violation;
         }
-        self.hand(at, bridge, monitor, desk)
+        self.hand(at, bridge, desk)
     }
 
-    pub fn bytes(&mut self, key: u64, bytes: &[u8], bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> Heard {
+    pub fn bytes(&mut self, key: u64, bytes: &[u8], bridge: &mut TrackBridge, desk: &mut Desk<'_>) -> Heard {
         let Some(at) = self.at(key) else { return Heard::Stop };
         if !self.groups[at].push(bytes, desk.slab) {
             // There is no room, so the rest has to come from elsewhere.
-            self.close_at(at, Finish::Cut, bridge, monitor, desk);
+            self.close_at(at, Finish::Cut, bridge, desk);
             return Heard::Stop;
         }
-        self.hand(at, bridge, monitor, desk)
+        self.hand(at, bridge, desk)
     }
 
-    fn hand(&mut self, at: usize, bridge: &mut TrackBridge, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> Heard
+    fn hand(&mut self, at: usize, bridge: &mut TrackBridge, desk: &mut Desk<'_>) -> Heard
         requires { at < length self.old.groups }
     {
         let group = &mut self.groups[at];
         let key = group.key();
         let Some(frame) = group.take(desk.slab) else { return Heard::Fine };
-        if bridge.frame(self.source, key, frame, monitor.as_deref_mut(), desk) != Took::Stop {
+        if bridge.frame(self.source, key, frame, desk) != Took::Stop {
             return Heard::Fine;
         }
         let group = self.groups.remove(at);
         let gone = group.key();
         self.named.retain(|named| *named != gone);
         group.close(desk.slab);
-        self.stopped(gone, bridge, monitor, desk);
+        self.stopped(gone, bridge, desk);
         Heard::Stop
     }
 
     /// A Group Stream was stopped, so it won't say how far the group spans. If another source brought all of it, the track
     /// knows, and that may have been the last one.
-    fn stopped(&mut self, key: u64, bridge: &mut TrackBridge, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    fn stopped(&mut self, key: u64, bridge: &mut TrackBridge, desk: &mut Desk<'_>) {
         'lines: for which in [Which::Primary, Which::Secondary] {
             if let Some(end) = bridge.line(which).and_then(Line::track).and_then(|track| span_of(track, key)) {
                 self.proven.group(key, end.max(key.saturating_add(1)));
-                self.mark(key, end, bridge, monitor.as_deref_mut(), desk);
+                self.mark(key, end, bridge, desk);
                 break 'lines;
             }
         }
-        self.finish(bridge, monitor, desk);
+        self.finish(bridge, desk);
     }
 
     /// A Group Stream is over.
-    pub fn done(
-        &mut self,
-        key: u64,
-        over: Over,
-        closes: &mut Closes,
-        bridge: &mut TrackBridge,
-        mut monitor: Option<&mut Monitor>,
-        desk: &mut Desk<'_>,
-    ) {
+    pub fn done(&mut self, key: u64, over: Over, closes: &mut Closes, bridge: &mut TrackBridge, desk: &mut Desk<'_>) {
         if let Over::Whole { end_ts } = over {
             // The proof holds even for a group that nobody here needs any more.
             self.proven.group(key, end_ts.max(key.saturating_add(1)));
-            self.mark(key, end_ts, bridge, monitor.as_deref_mut(), desk);
+            self.mark(key, end_ts, bridge, desk);
         }
         if let Some(at) = self.at(key) {
             let group = &self.groups[at];
@@ -417,12 +401,12 @@ impl Feed {
                 Over::Closed => Finish::Closed,
                 Over::Cut => Finish::Cut,
             };
-            self.close_at(at, finish, bridge, monitor.as_deref_mut(), desk);
+            self.close_at(at, finish, bridge, desk);
         }
-        self.finish(bridge, monitor, desk);
+        self.finish(bridge, desk);
     }
 
-    fn close_at(&mut self, at: usize, finish: Finish, bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>)
+    fn close_at(&mut self, at: usize, finish: Finish, bridge: &mut TrackBridge, desk: &mut Desk<'_>)
         requires { at < length self.old.groups }
     {
         let group = self.groups.remove(at);
@@ -436,11 +420,11 @@ impl Feed {
             }
             self.cut.push(key);
         }
-        bridge.end(self.source, key, finish, monitor, desk);
+        bridge.end(self.source, key, finish, desk);
     }
 
     /// Ends the track once each group of it came, or was said not to.
-    fn finish(&mut self, bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    fn finish(&mut self, bridge: &mut TrackBridge, desk: &mut Desk<'_>) {
         let (Some(end), Some(live_key)) = (self.end, self.live_key) else { return };
         if self.is_over || !self.is_open || self.told.gap(live_key.unwrap_or(end), end).is_some() {
             return;
@@ -454,7 +438,7 @@ impl Feed {
             },
             None => None,
         };
-        bridge.finish(self.source, TrackEnd { last_key, end_ts: None }, monitor, desk);
+        bridge.finish(self.source, TrackEnd { last_key, end_ts: None }, desk);
     }
 
     /// Lets go of all, once the source is not needed any more, or is gone.

@@ -881,7 +881,7 @@ impl Parts {
         let mut coalescer = coalescer;
         let mut shard = shard;
         let mut woken = woken;
-        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: monitor.as_mut() };
         let Numbered { mut readers, mut fetches } = waiting;
         'readers: while let Some((_, reader)) = readers.pop() {
             reader.close(&mut coalescer, &mut desk);
@@ -891,7 +891,7 @@ impl Parts {
             past.close(&mut coalescer, &mut desk);
         }
         fetches.destroy_empty();
-        let mut actions = bridge.close(&mut routes, monitor.as_mut(), &mut desk);
+        let mut actions = bridge.close(&mut routes, &mut desk);
         actions.clear();
         let Upstream { told: _, mut answers } = upstream;
         'answers: while let Some((_, answer)) = answers.pop_front() {
@@ -941,11 +941,12 @@ impl Parts {
             number: 0,
             now: self.now,
             woken: &mut self.woken,
+            monitor: self.monitor.as_mut(),
         };
         'events: for _ in 0..1000 {
             let Some(event) = self.routes.event() else { return };
             if let Event::Woken(ticket) = event {
-                self.bridge.woken(ticket, &mut self.routes, self.monitor.as_mut(), &mut desk);
+                self.bridge.woken(ticket, &mut self.routes, &mut desk);
             }
         }
     }
@@ -994,14 +995,20 @@ impl Parts {
 
     fn act(&mut self, op: Op) -> Reply {
         let now = self.now;
-        let mut desk =
-            Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut desk = Desk {
+            slab: &mut self.slab,
+            shard: &mut self.shard,
+            number: 0,
+            now,
+            woken: &mut self.woken,
+            monitor: self.monitor.as_mut(),
+        };
         match op {
             Op::Advance(count) => {
                 self.now = now.saturating_add(millis(count));
                 self.routes.clock(self.now);
                 self.routes.timeout(self.now);
-                if let Some(monitor) = &mut self.monitor {
+                if let Some(monitor) = desk.monitor.as_deref_mut() {
                     monitor.timeout(self.now, &mut self.routes);
                     // Each probe says that the track goes on, elsewhere.
                     for probe in monitor.probes() {
@@ -1069,7 +1076,7 @@ impl Parts {
                     reader,
                     View { ask, seat: None, cursors: VecDeque::new(), pull_cursors: VecDeque::new() },
                 );
-                self.bridge.attach(None, ask, None, &mut self.routes, self.monitor.as_mut(), &mut desk);
+                self.bridge.attach(None, ask, None, &mut self.routes, &mut desk);
                 self.ready.push_back(reader);
                 Reply::Done
             }
@@ -1173,7 +1180,7 @@ impl Parts {
             Op::Opened { source, live_key, max_age, has_ended } => {
                 let info = Info { compression: Compression::None, ext: None };
                 let opening = Opening { info, live_key, largest: None, timescale: self.timescale, max_age: max_age.map(millis), has_ended };
-                self.bridge.opened(source, opening, &mut self.routes, self.monitor.as_mut(), &mut desk);
+                self.bridge.opened(source, opening, &mut self.routes, &mut desk);
                 Reply::Done
             }
             Op::Open { source, key, prev, first } => match Id::new(key, live(prev)) {
@@ -1184,37 +1191,37 @@ impl Parts {
                 let bytes = bytes(key, index, len);
                 let Some(payload) = Payload::copy(desk.slab, &bytes) else { return Reply::Refused };
                 let frame = Frame { ts: key.saturating_add(index), payload, inflated_size: None, ext: None };
-                Reply::Took(self.bridge.frame(source, key, frame, self.monitor.as_mut(), &mut desk))
+                Reply::Took(self.bridge.frame(source, key, frame, &mut desk))
             }
             Op::EndGroup { source, key, finish } => {
-                self.bridge.end(source, key, finish, self.monitor.as_mut(), &mut desk);
+                self.bridge.end(source, key, finish, &mut desk);
                 Reply::Done
             }
             Op::Skip { source, key, prev } => {
                 if let Some(id) = Id::new(key, live(prev)) {
-                    self.bridge.skip(source, id, self.monitor.as_mut(), &mut desk);
+                    self.bridge.skip(source, id, &mut desk);
                 }
                 Reply::Done
             }
             Op::Drop { source, start, end } => {
-                self.bridge.drop_groups(source, Dropped { start, end, permanent: false }, self.monitor.as_mut(), &mut desk);
+                self.bridge.drop_groups(source, Dropped { start, end, permanent: false }, &mut desk);
                 Reply::Done
             }
             Op::DropPermanent { source, start, end } => {
-                self.bridge.drop_groups(source, Dropped { start, end, permanent: true }, self.monitor.as_mut(), &mut desk);
+                self.bridge.drop_groups(source, Dropped { start, end, permanent: true }, &mut desk);
                 Reply::Done
             }
             Op::Finish { source, last_key } => {
                 let end = TrackEnd { last_key, end_ts: None };
-                self.bridge.finish(source, end, self.monitor.as_mut(), &mut desk);
+                self.bridge.finish(source, end, &mut desk);
                 Reply::Done
             }
             Op::Closed { source } => {
-                self.bridge.closed(source, &mut self.routes, self.monitor.as_mut(), &mut desk);
+                self.bridge.closed(source, &mut self.routes, &mut desk);
                 Reply::Done
             }
             Op::Failed { source } => {
-                self.bridge.failed(source, &mut self.routes, self.monitor.as_mut(), &mut desk);
+                self.bridge.failed(source, &mut self.routes, &mut desk);
                 Reply::Done
             }
             Op::Fetch => {
@@ -1283,14 +1290,7 @@ impl Parts {
                     return Reply::Refused;
                 }
                 let ask = Ask { priority, max_delay: max_delay.map(millis) };
-                let to = self.bridge.attach(
-                    Some(PeerId(peer)),
-                    ask,
-                    start,
-                    &mut self.routes,
-                    self.monitor.as_mut(),
-                    &mut desk,
-                );
+                let to = self.bridge.attach(Some(PeerId(peer)), ask, start, &mut self.routes, &mut desk);
                 let Attached::To(which) = to else { return Reply::Refused };
                 self.servers.insert(
                     sub,

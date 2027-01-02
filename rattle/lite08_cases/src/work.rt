@@ -251,7 +251,7 @@ impl Hub {
             let Some(event) = self.routes.event() else { break };
             is_busy = true;
             if let Event::Woken(ticket) = event {
-                bridge!(self, woken(ticket, &mut self.routes, None));
+                bridge!(self, woken(ticket, &mut self.routes));
             }
         }
         is_busy
@@ -335,7 +335,7 @@ impl Hub {
         }
         let Hub { slab, shard, content, times, woken, now, routes, .. } = self;
         let shop = if timing { times } else { content };
-        let mut desk = Desk { slab, shard, number: shop.number, now: *now, woken };
+        let mut desk = Desk { slab, shard, number: shop.number, now: *now, woken, monitor: None };
         serve.close(error, routes, &mut shop.coalescer, &mut desk, streams, wire);
     }
 
@@ -343,7 +343,7 @@ impl Hub {
     pub(crate) fn pump(&mut self, timing: bool) -> bool {
         let Hub { slab, shard, content, times, woken, now, .. } = self;
         let shop = if timing { times } else { content };
-        let mut desk = Desk { slab, shard, number: shop.number, now: *now, woken };
+        let mut desk = Desk { slab, shard, number: shop.number, now: *now, woken, monitor: None };
         let mut polled = Vec::new();
         let mut is_busy = false;
         for _ in 0..1000 {
@@ -408,7 +408,7 @@ impl Hub {
                     }
                 } else {
                     let peer = find(links, at.0).map(|i| links[i].peer);
-                    match bridge!(self, attach(peer, ask, Some((boundary, 0)), &mut self.routes, None)) {
+                    match bridge!(self, attach(peer, ask, Some((boundary, 0)), &mut self.routes)) {
                         Attached::To(which) => {
                             if let Some(server) = self.content.servers.all.get_mut(idx) {
                                 server.which = Some(which);
@@ -526,7 +526,7 @@ impl Hub {
                     None => None,
                 }
             };
-            let mut desk = Desk { slab: &mut *slab, shard: &mut *shard, number: *number, now: *now, woken: &mut *woken };
+            let mut desk = Desk { slab: &mut *slab, shard: &mut *shard, number: *number, now: *now, woken: &mut *woken, monitor: None };
             let mut stock = Stock {
                 facts: facts.as_ref(),
                 source,
@@ -673,8 +673,8 @@ impl Hub {
             half.reset(&error, &mut wire);
         }
         refused.destroy_empty();
-        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
-        let mut actions = bridge.close(&mut routes, None, &mut desk);
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken, monitor: None };
+        let mut actions = bridge.close(&mut routes, &mut desk);
         actions.clear();
         close_shop(content, &mut routes, &mut desk, &mut wire);
         close_shop(times, &mut routes, &mut desk, &mut wire);
