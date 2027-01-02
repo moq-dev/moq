@@ -66,6 +66,7 @@ import {
 	removeRun,
 	runGaps,
 	runsFrom,
+	type SkipProofs,
 	type SkipRunCursor,
 	type SkipsSeenState,
 	type StagedTrack,
@@ -9158,6 +9159,14 @@ export class Subscriber {
 			return serving ? hooks.fedIn(serving, start, end) : subscriber.#state.drops.fedIn(start, end);
 		};
 		hooks.skipSource = (subscriber) => subscriber.#resume?.route ?? subscriber.#state.drops;
+		hooks.skipsRemoved = (subscriber, seen, start, end) => {
+			if (subscriber.#resume) return subscriber.#resume.skipsRemoved(seen, start, end);
+			const drops = subscriber.#state.drops;
+			if (seen.revision === drops.revision) return false;
+			const removed = drops.removedSince(seen.revision);
+			seen.revision = drops.revision;
+			return !removed || removed.some((run) => run.start < end && run.end > start);
+		};
 		hooks.skipsSince = (subscriber, seen, below) => {
 			if (subscriber.#resume) return subscriber.#resume.skipsSince(seen, below);
 			const drops = subscriber.#state.drops;
@@ -11921,6 +11930,11 @@ export class Ordered {
 	 */
 	isSkipped(start: bigint, end: bigint): boolean {
 		return this.#subscriber.isSkipped(start, end);
+	}
+
+	/** Whether a previously proven skip in the buffered span could have been forgotten. @internal */
+	skipsRemoved(seen: SkipProofs, start: bigint, end: bigint): boolean {
+		return hooks.skipsRemoved(this.#subscriber, seen, start, end);
 	}
 
 	/**

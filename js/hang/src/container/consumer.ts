@@ -234,6 +234,10 @@ const FRAME_COST = 64;
 const GROUP_COST = 256;
 
 interface Group {
+	next?: Group;
+	through?: Group;
+	suffix?: Span;
+	position?: number; // In the folded half, counting backwards from one
 	consumer: Moq.Group.Consumer;
 	frames: ReceivedFrame[]; // decode order
 	gap?: Causes; // Why groups just below this one were given up, until something of this one is read.
@@ -254,10 +258,177 @@ interface Group {
 	released?: boolean; // Dropped from #groups, with what it held refunded
 }
 
-// The earliest and latest known frame timestamps of the buffered groups from each index on.
-interface Spans {
-	min: (number | undefined)[];
-	max: (number | undefined)[];
+// Only the head's frame cursor moves. In every later group the first timestamp is fixed
+// and the latest can only increase, so extending their span never needs to undo a sample.
+class Span {
+	min = Infinity;
+	max = -Infinity;
+	first?: Group;
+	last?: Group;
+
+	include(group: Group): void {
+		if (group.start !== undefined && group.latest !== undefined)
+			this.extend(group.start, group.latest, group, group);
+	}
+
+	extend(min: number, max: number, first?: Group, last?: Group): void {
+		this.min = Math.min(this.min, min);
+		this.max = Math.max(this.max, max);
+		if (first && (!this.first || first.consumer.start < this.first.consumer.start)) this.first = first;
+		if (last && (!this.last || last.consumer.start > this.last.consumer.start)) this.last = last;
+	}
+}
+
+/**
+ * A FIFO with a sliding aggregate over everything after its head. New arrivals extend one
+ * span. When the head reaches them, fold them backwards once, so each retirement already
+ * has the span of the remaining suffix. No timestamp ordering assumption (even across GOPs).
+ * @internal
+ */
+export class Groups {
+	head?: Group;
+	tail?: Group;
+	// In key order, like the FIFO, but only groups that could still yield a wire frame.
+	readonly pending = new Set<Group>();
+	#back = new Span();
+	// A frame arriving out of order can extend every suffix containing its group. Record
+	// only those extensions in a Fenwick tree over the reversed groups. A suffix is then
+	// a prefix query, logarithmic even when a whole batch of streams finishes out of order.
+	#late?: (Span | undefined)[];
+
+	readable(): Iterable<Group> {
+		return this.pending;
+	}
+
+	push(group: Group): void {
+		if (this.tail) this.tail.next = group;
+		else this.head = group;
+		this.tail = group;
+		this.pending.add(group);
+	}
+
+	decoded(group: Group): void {
+		if (group === this.head) return;
+		if (group.position === undefined) {
+			this.#back.include(group);
+			return;
+		}
+		this.#late ??= [];
+		const late = this.#late;
+		const count = this.head?.next?.position ?? 0;
+		for (let i = group.position; i <= count; i += i & -i) {
+			const span = late[i] ?? new Span();
+			span.include(group);
+			late[i] = span;
+		}
+	}
+
+	// The head alone may be partially read. A drained group still contributes its latest.
+	span() {
+		const head = this.head;
+		const next = head?.next;
+		const front = next?.suffix;
+		if (next && front && this.#late) {
+			for (let i = next.position ?? 0; i > 0; i -= i & -i) {
+				const span = this.#late[i];
+				if (span) front.extend(span.min, span.max, span.first, span.last);
+			}
+		}
+		return {
+			min: Math.min(
+				head?.frames[0]?.timestamp.asMicros() ?? head?.latest ?? Infinity,
+				front?.min ?? Infinity,
+				this.#back.min,
+			),
+			max: Math.max(head?.latest ?? -Infinity, front?.max ?? -Infinity, this.#back.max),
+			successor: (front?.first ?? this.#back.first)?.start,
+			newest: this.#back.last ?? front?.last ?? head,
+		};
+	}
+
+	// The next member now starts the same run (the previous head was drained or skipped).
+	drained(head: Group): void {
+		if (head.next && head.through && head.through !== head.next) head.next.through = head.through;
+		head.through = undefined;
+	}
+
+	shift(): void {
+		const head = this.head;
+		if (!head) return;
+		this.pending.delete(head);
+		this.drained(head);
+		this.head = head.next;
+		if (!this.head) this.tail = undefined;
+		if (this.#late) {
+			const position = this.head?.next?.position;
+			if (position === undefined) this.#late = undefined;
+			else this.#late.length = position + 1;
+		}
+		if (this.head && !this.head.suffix) {
+			const fold = [];
+			for (let it = this.head.next; it; it = it.next) fold.push(it);
+			let suffix = new Span();
+			for (let i = fold.length - 1; i >= 0; i--) {
+				const group = fold[i];
+				suffix = Object.assign(new Span(), suffix);
+				suffix.include(group);
+				group.suffix = suffix;
+				group.position = fold.length - i;
+			}
+			this.#back = new Span();
+		}
+		head.next = undefined;
+		head.suffix = undefined;
+	}
+
+	// A run links its first group straight to its last. Only finished groups can become
+	// interior, and latest never decreases along a link, so reading the head changes only
+	// the range start. A later group may extend the run without touching its interior.
+	#skips = { revision: 0 };
+
+	ranges(ordered: Moq.Track.Ordered): BufferedRanges {
+		const { head, tail } = this;
+		if (head && tail && ordered.skipsRemoved(this.#skips, head.consumer.start, tail.consumer.start)) {
+			for (let group: Group | undefined = head; group; group = group.next) group.through = undefined;
+		}
+		const ranges: BufferedRanges = [];
+		let prev: Group | undefined;
+		let run: Group | undefined;
+		let start: Duration | undefined;
+		let end = 0;
+		for (let group = head; group; ) {
+			const first = group.frames[0];
+			if (!first || group.latest === undefined) {
+				run = undefined;
+				group = group.next;
+				continue;
+			}
+			const last: Group = group.through ?? group;
+			const at = first.timestamp.asMicros();
+			const done = prev?.consumer.done ? prev : undefined;
+			const contiguous =
+				done &&
+				(ptsContiguous(done.end, at) || ordered.isSkipped(done.consumer.start + 1n, group.consumer.start));
+			if (run && contiguous && (prev?.latest ?? Infinity) <= group.latest) run.through = last;
+			else run = group;
+
+			if (start === undefined || (end < at && !contiguous)) {
+				if (start !== undefined) ranges.push({ start, end: Duration.micros(end) });
+				start = first.timestamp;
+				end = group.latest;
+			}
+			end = Math.max(end, last.latest ?? group.latest);
+			prev = last;
+			group = last.next;
+		}
+		if (start !== undefined) ranges.push({ start, end: Duration.micros(end) });
+		return ranges;
+	}
+
+	find(key: bigint): Group | undefined {
+		for (let it = this.head; it; it = it.next) if (it.consumer.start === key) return it;
+		return undefined;
+	}
 }
 
 // Two adjacent groups are treated as timeline-contiguous when the next group's first PTS is within
@@ -356,7 +527,7 @@ export class Consumer {
 	// or the caller's live observer, which may be disabled between updates.
 	#observation: "delivery" | "owned" | "external" | "paused";
 	// Why groups were given up since the last one buffered, if any were.
-	#gap?: Causes;
+	#gap?: Set<Cause>;
 	// When each gap given up before the join's boundary was known landed, by the key it ends at: told to
 	// the estimate once the boundary is known. Only gaps ahead of the first group are kept, the newest
 	// MAX_UNJOINED at most, with ends and landings both ascending.
@@ -372,7 +543,8 @@ export class Consumer {
 	#used = 0;
 	// Group watchers and the track loop parked on a full max buffer.
 	#room: (() => void)[] = [];
-	#groups: Group[] = [];
+	#groups = new Groups();
+	#scale?: Time.Timescale;
 	#active?: bigint; // the cursor: the start of the group being read, or a key just past it
 	// Presentation end (max PTS + duration) of the group we most recently advanced past, so next()'s
 	// promotion guard can tell a timeline-continuous next group from one sitting after a gap.
@@ -422,7 +594,7 @@ export class Consumer {
 
 	/** The next buffered timestamp if still in the given group, for a reader holding its last read. @internal */
 	continuation(group: bigint): Duration | undefined {
-		const head = this.#groups[0];
+		const head = this.#groups.head;
 		return head?.consumer.start === group ? head.frames[0]?.timestamp : undefined;
 	}
 
@@ -548,10 +720,8 @@ export class Consumer {
 		this.#signals.cleanup(() => {
 			if (this.#observation === "owned") this.#track.close();
 			this.#ordered.close();
-			for (const group of this.#groups) {
-				group.consumer.close();
-			}
-			this.#groups.length = 0;
+			for (let group = this.#groups.head; group; group = group.next) group.consumer.close();
+			this.#groups = new Groups();
 			// Parked watchers see the abort and return.
 			this.#wake();
 		});
@@ -570,7 +740,7 @@ export class Consumer {
 		try {
 			for (;;) {
 				// Past the max buffer, later groups wait in the transport's cache.
-				while (this.#full() && this.#groups.length >= 2 && !this.#signals.abort.aborted) await this.#park();
+				while (this.#full() && this.#groups.head?.next && !this.#signals.abort.aborted) await this.#park();
 				if (this.#signals.abort.aborted) break;
 
 				const item = await ordered.nextItem();
@@ -597,7 +767,8 @@ export class Consumer {
 					}
 					if (pulled.kind !== "group") {
 						const cause = pulled.kind === "shed" ? "shed" : agedOut(pulled.error) ? "expired" : "missing";
-						this.#gap = new Set(this.#gap).add(cause);
+						this.#gap ??= new Set();
+						this.#gap.add(cause);
 						if (cause === "expired") {
 							// A read already waiting learns why.
 							this.#notify?.();
@@ -720,7 +891,7 @@ export class Consumer {
 
 		// Only probe past a nonempty window when the reader consumed it
 		// entirely for priming and is waiting for more input.
-		while (!signal.aborted && refill.priming && (this.#groups.length || !this.#notify)) await this.#park();
+		while (!signal.aborted && refill.priming && (this.#groups.head || !this.#notify)) await this.#park();
 		return !signal.aborted && !refill.priming;
 	}
 
@@ -882,7 +1053,8 @@ export class Consumer {
 	}
 
 	#settled(): boolean {
-		return this.#groups.every((group) => group.fault !== undefined || group.consumer.done);
+		for (const group of this.#groups.pending) if (!group.fault && !group.consumer.done) return false;
+		return true;
 	}
 
 	// Take and decode every wire frame the transport already holds, oldest group first, each only while
@@ -894,7 +1066,8 @@ export class Consumer {
 			let decoded = false;
 			// A frame past the cursor, which can show the groups ahead of it are too slow to wait for.
 			let ahead = false;
-			for (const group of this.#groups) {
+			for (const group of this.#groups.readable()) {
+				if (!this.#admits(group)) break;
 				while (!group.fault && this.#admits(group)) {
 					let wire = group.first;
 					if (wire) {
@@ -910,10 +1083,12 @@ export class Consumer {
 					}
 					if (!wire) break;
 					this.#decode(group, wire);
+					this.#groups.decoded(group);
 					if (group.fault) this.#faulted.set(true);
 					decoded = true;
 					if (group.consumer.start !== this.#active) ahead = true;
 				}
+				if (group.fault || (!group.first && group.consumer.done)) this.#groups.pending.delete(group);
 			}
 			if (!decoded) return;
 			this.#updateBuffered();
@@ -1010,6 +1185,7 @@ export class Consumer {
 			}
 		}
 		group.scale = wire.timestamp.scale;
+		this.#scale ??= group.scale;
 		const rest = wire.payload.byteLength - views;
 		if (decoded.length > 0 && rest > 0) {
 			group.costs[group.costs.length - 1] += rest;
@@ -1115,45 +1291,15 @@ export class Consumer {
 		if (this.#active === undefined) return false;
 
 		let skipped = 0;
-		const start = this.#groups[0]?.consumer.start;
-		// The span left after each further skip, computed once the first skip shows more may follow.
-		let spans: Spans | undefined;
-		// Skipping from the front cannot change the newest stamped group's start.
-		let newestStart: number | undefined;
-		// The index of the first stamped group past the head, kept across skips so a run of unstamped
-		// groups ahead of it stays linear: each skip shifts it down one, and only a skip onto it rescans.
-		let stamped = 0;
-
+		const start = this.#groups.head?.consumer.start;
 		// Keep skipping the oldest group while the buffered span exceeds the max delay.
 		// This also handles holes between group starts: if #active points to a missing
 		// group, the span proves the missing content is too old to wait for.
-		while (this.#groups.length >= 2) {
+		while (this.#groups.head?.next) {
 			const threshold = this.#ageBudget();
-			const first = this.#groups[0];
+			const first = this.#groups.head;
 
-			// Check the difference between the earliest and latest known frames.
-			let min: number | undefined;
-			let max: number | undefined;
-
-			if (skipped === 0) {
-				for (const group of this.#groups) {
-					if (group.latest === undefined) continue;
-					newestStart = group.start;
-
-					const frame = group.frames.at(0)?.timestamp.asMicros() ?? group.latest;
-					if (min === undefined || frame < min) min = frame;
-					if (max === undefined || group.latest > max) max = group.latest;
-				}
-			} else {
-				// A skip removes only the oldest group, so one pass over what the first skip left gives
-				// the span after every later one, and a bulk skip stays linear in the buffered groups.
-				spans ??= this.#spans();
-				min = spans.min[skipped - 1];
-				max = spans.max[skipped - 1];
-			}
-
-			if (min === undefined || max === undefined) break;
-
+			const { min, max, successor, newest } = this.#groups.span();
 			const age = max - min;
 			if (age <= threshold) break;
 			if (this.#edge === undefined) {
@@ -1163,7 +1309,7 @@ export class Consumer {
 				// past that point. Rust's start skip, in `Consumer::poll_event_once`, measures the same.
 				// `max` is the live edge of the groups left, so this stays O(1) per skip.
 				if (this.#warming()) {
-					const successor = this.#groups[1].start;
+					const successor = this.#groups.head.next.start;
 					if (successor === undefined) break;
 					const target = this.#startTarget(this.#reach(this.#delay.peek()), max);
 					if (target !== undefined && successor > target) break;
@@ -1175,12 +1321,10 @@ export class Consumer {
 				// past every missing group in between, which a group arriving below it then never delivers.
 				// An unstamped group between ages out on a later pass, as the head. Mirrors Rust's skip of
 				// a blocking group, which measures from `poll_next_group`.
-				if (stamped < 1) stamped = this.#groups.findIndex((group, i) => i > 0 && group.start !== undefined);
-				const successor = stamped < 1 ? undefined : this.#groups[stamped].start;
 				// Rust reads ready frames before checking for a stall. Here the watcher can run while
 				// the decoder is busy. Age queued audio by group starts so a successor longer than
 				// the budget cannot evict its predecessor. A blocked head still uses the newest frame.
-				const edge = this.#format.kind === "audio" && first.frames.length > 0 ? newestStart : max;
+				const edge = this.#format.kind === "audio" && first.frames.length > 0 ? newest?.start : max;
 				if (successor === undefined || edge === undefined || edge - successor < threshold) break;
 			}
 
@@ -1188,10 +1332,9 @@ export class Consumer {
 			const ended = this.#ended(first);
 			if (ended === null && first.media && this.#format.kind === "video") this.#timeEnd(first);
 			this.#groups.shift();
-			stamped--;
-			this.#pass(first, this.#groups[0]?.consumer.start);
+			this.#pass(first, this.#groups.head?.consumer.start);
 
-			const next = this.#groups[0];
+			const next = this.#groups.head;
 			const nextStart = next?.frames.at(0)?.timestamp.asMicros() ?? next?.end;
 			const marker = !first.empty && !first.media;
 			// Unread media is thrown away, and `first.end` counts it, so contiguity alone would hide it.
@@ -1218,26 +1361,6 @@ export class Consumer {
 		return skipped > 0;
 	}
 
-	// The earliest and latest known frames of the buffered groups from each index on: the span left
-	// once that many of the oldest groups are skipped, undefined where none of them has a frame.
-	#spans(): Spans {
-		const count = this.#groups.length;
-		const spans: Spans = { min: new Array(count), max: new Array(count) };
-		let min: number | undefined;
-		let max: number | undefined;
-		for (let i = count - 1; i >= 0; i--) {
-			const group = this.#groups[i];
-			if (group.latest !== undefined) {
-				const frame = group.frames.at(0)?.timestamp.asMicros() ?? group.latest;
-				if (min === undefined || frame < min) min = frame;
-				if (max === undefined || group.latest > max) max = group.latest;
-			}
-			spans.min[i] = min;
-			spans.max[i] = max;
-		}
-		return spans;
-	}
-
 	// Skip the stalled active group once it has presented up to where the next group
 	// begins (its furthest frame end reaches the next group's first timestamp). Only
 	// fires when the active group is fully consumed and still open, so we never drop
@@ -1245,11 +1368,11 @@ export class Consumer {
 	#tryDurationSkip(): boolean {
 		if (this.#active === undefined) return false;
 
-		const active = this.#groups[0];
+		const active = this.#groups.head;
 		if (!active || active.consumer.start !== this.#active) return false;
 		if (this.#ended(active) !== undefined || active.frames.length > 0 || active.end === undefined) return false;
 
-		const next = this.#groups[1];
+		const next = active.next;
 		const nextStart = next?.frames.at(0)?.timestamp.asMicros();
 		if (!next || nextStart === undefined || active.end < nextStart) return false;
 
@@ -1267,11 +1390,11 @@ export class Consumer {
 	#skipStalled(): boolean {
 		if (this.#active === undefined) return false;
 
-		const head = this.#groups[0];
+		const head = this.#groups.head;
 		if (!head || head.consumer.start !== this.#active) return false;
 		if (head.fault || head.frames.length > 0 || this.#ended(head) !== undefined) return false;
 
-		const next = this.#groups[1];
+		const next = head.next;
 		if (!next) return false;
 
 		this.#groups.shift();
@@ -1314,7 +1437,7 @@ export class Consumer {
 	// Whether `group` may decode another wire frame: the max buffer has room, or it is the head with
 	// nothing buffered, so reading never waits on its own lookahead.
 	#admits(group: Group): boolean {
-		return !this.#full() || (group === this.#groups[0] && group.frames.length === 0);
+		return !this.#full() || (group === this.#groups.head && group.frames.length === 0);
 	}
 
 	// Whether `group`'s watcher should stop: the group was dropped, so what it decodes would never be
@@ -1330,6 +1453,7 @@ export class Consumer {
 
 	// Let parked watchers re-check the max buffer: something was refunded, or the head or cursor moved.
 	#wake(): void {
+		if (!this.#room.length) return;
 		const room = this.#room;
 		this.#room = [];
 		for (const resolve of room) resolve();
@@ -1395,7 +1519,7 @@ export class Consumer {
 			if (this.#error) throw this.#error;
 
 			const ended = this.#closed.peek();
-			if (this.#groups.length === 0) {
+			if (!this.#groups.head) {
 				if (ended !== undefined) {
 					if (agedOut(ended)) this.#evicted.set(true);
 					if (ended instanceof Error) throw ended;
@@ -1412,8 +1536,8 @@ export class Consumer {
 			// end to show where it starts. A finished group leaves the cursor just past its start, below
 			// the next buffered group, which this step then reaches.
 			let deadline: Instant | undefined;
-			if (this.#active !== undefined && this.#groups.length > 0) {
-				const head = this.#groups[0];
+			if (this.#active !== undefined && this.#groups.head) {
+				const head = this.#groups.head;
 				if (head.consumer.start > this.#active) {
 					// An open GOP's leading pictures decode after its keyframe but present before it, so
 					// frames after the first may show the head continues; until then its first frame waits.
@@ -1455,12 +1579,13 @@ export class Consumer {
 				}
 			}
 
-			const head = this.#groups.at(0);
+			const head = this.#groups.head;
 			const start = this.#edge === undefined && this.#live ? this.#startWhole() : "read";
 			if (start === "passed") continue;
 			if (start === "read" && head && this.#active !== undefined && head.consumer.start <= this.#active) {
 				const key = head.consumer.start;
 				const frame = head.frames.shift();
+				if (!head.frames.length && head.through) this.#groups.drained(head);
 				if (frame) {
 					head.gap = undefined;
 					this.#refund(head, head.costs.shift() ?? 0);
@@ -1552,7 +1677,7 @@ export class Consumer {
 				if (this.#format.kind === "audio" && this.#checkMaxDelay()) continue;
 				// The successor can go quiet too. Its arrival starts one bounded wait for late
 				// audio, even if neither group ever supplies another frame or closes.
-				const successor = this.#groups[1]?.frames.at(0);
+				const successor = head.next?.frames.at(0);
 				if (this.#format.kind === "audio" && successor && Number.isFinite(this.#ageBudget())) {
 					deadline = successor.arrival.saturatingAdd(Duration.micros(this.#ageBudget()));
 				}
@@ -1569,7 +1694,7 @@ export class Consumer {
 			this.#wake();
 
 			// Nothing is left to read ahead of whatever was lost. A join that read nothing lost nothing.
-			const gap = this.#groups.length > 0 ? this.#groups[0].gap : this.#gap;
+			const gap = this.#groups.head ? this.#groups.head.gap : this.#gap;
 			const aged = this.#lostAged || gap?.has("expired") === true;
 			this.#evicted.set(aged && this.#edge !== undefined);
 
@@ -1601,19 +1726,19 @@ export class Consumer {
 	// its way. Nothing read of it yet means the reader can still start on the newer one, so it waits for
 	// all of the group. Mirrors Rust's `Consumer::poll_covering` and `Consumer::poll_whole_start`.
 	#startWhole(): "read" | "wait" | "passed" {
-		const head = this.#groups.at(0);
+		const head = this.#groups.head;
 		if (!head || this.#active === undefined || head.consumer.start > this.#active) return "read";
 		// Decoding ahead raises its own faults, so a group that has one is read up to it.
 		if (head.fault) return "read";
 		if (this.#joining) return "wait";
-		const successor = this.#groups.at(1);
+		const successor = head.next;
 		const joined = this.#joined;
 
 		const delay = this.#delay.peek();
 		if ((delay.min ?? null) !== null && joined !== undefined) {
 			// The edge at the join, so a reader slow to take its first item starts where it joined.
 			const edge =
-				this.#groups.find((group) => group.consumer.start === joined)?.latest ??
+				this.#groups.find(joined)?.latest ??
 				(head.scale ? (Number(joined) / head.scale) * 1_000_000 : undefined);
 			const starts = successor?.start;
 			if (edge !== undefined) {
@@ -1644,7 +1769,7 @@ export class Consumer {
 	// Pass over the head before the first item: nothing was read, so it is no gap.
 	#passStart(head: Group): "passed" {
 		this.#groups.shift();
-		this.#active = this.#groups.at(0)?.consumer.start ?? head.consumer.start + 1n;
+		this.#active = this.#groups.head?.consumer.start ?? head.consumer.start + 1n;
 		this.#discard(head);
 		this.#updateBuffered();
 		return "passed";
@@ -1705,9 +1830,9 @@ export class Consumer {
 	// publisher's largest, which a full max buffer leaves in the transport.
 	#behind(): number | undefined {
 		if (this.#edge === undefined) return undefined;
-		const scale = this.#groups[0]?.scale;
+		const scale = this.#scale;
 		const largest = scale && this.#largest !== undefined ? (Number(this.#largest) / scale) * 1_000_000 : undefined;
-		const latest = this.#groups.findLast((group) => group.latest !== undefined)?.latest;
+		const latest = this.#groups.span().newest?.latest;
 		if (largest === undefined && latest === undefined) return undefined;
 		return Math.max(0, Math.max(largest ?? 0, latest ?? 0) - this.#edge);
 	}
@@ -1724,37 +1849,7 @@ export class Consumer {
 	}
 
 	#updateBuffered(): void {
-		const ranges: BufferedRanges = [];
-
-		let prev: Group | undefined;
-		// The open range, its end in microseconds: only the merged ranges become Durations, not
-		// every group on every update.
-		let start: Duration | undefined;
-		let end = 0;
-
-		for (const group of this.#groups) {
-			const first = group.frames.at(0);
-			if (!first || group.latest === undefined) continue;
-
-			// Nothing lies between a finished group and the next when the publisher declared the starts
-			// between skipped, or when the next starts where the previous one's media ends.
-			const contiguous =
-				prev?.consumer.done &&
-				(this.#ordered.isSkipped(prev.consumer.start + 1n, group.consumer.start) ||
-					ptsContiguous(prev.end, first.timestamp.asMicros()));
-			if (start !== undefined && (end >= first.timestamp.asMicros() || contiguous)) {
-				end = Math.max(end, group.latest);
-			} else {
-				if (start !== undefined) ranges.push({ start, end: Duration.micros(end) });
-				start = first.timestamp;
-				end = group.latest;
-			}
-
-			prev = group;
-		}
-		if (start !== undefined) ranges.push({ start, end: Duration.micros(end) });
-
-		this.#buffered.set(ranges);
+		this.#buffered.set(this.#groups.ranges(this.#ordered));
 	}
 
 	/** Stop consuming and release the track and all buffered groups. */

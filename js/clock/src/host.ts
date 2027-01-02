@@ -5,6 +5,8 @@ import type { Backend } from "./backend.ts";
 export type TestGuard = { real: boolean; denied?: string };
 export const guard: {
 	test?: TestGuard;
+	// The test preload can drain microtasks directly through the host event loop.
+	drain?: (ready: () => void) => void;
 	// The test preload replaces this to track host timers across internal reschedules.
 	schedule?: (check: () => void, delay: number, armed?: string) => ReturnType<typeof setTimeout>;
 } = {};
@@ -94,5 +96,5 @@ export const host: Backend = {
 // A host task drains every already-queued microtask, including promise chains;
 // counting Promise.resolve() turns would impose an arbitrary depth limit.
 export function drain(): Promise<void> {
-	return new Promise((resolve) => host.task(resolve));
+	return new Promise(guard.drain ?? host.task);
 }

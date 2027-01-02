@@ -33,6 +33,7 @@ export class Skips {
 	// Sorted, disjoint, never adjacent.
 	#runs: Kept[] = [];
 	#revision = 0;
+	#forgotten = 0;
 	// The earliest run's deadline, so a check that nothing is due costs no walk.
 	#oldest?: number;
 	readonly #expiry: Duration;
@@ -113,6 +114,7 @@ export class Skips {
 	// per run.
 	#forget(at: number): void {
 		if (this.#oldest === undefined || at < this.#oldest) return;
+		this.#forgotten++;
 		this.#runs = this.#runs.filter((run) => at < run.expires);
 		this.#oldest = undefined;
 		for (const run of this.#runs) this.#oldest = Math.min(this.#oldest ?? run.expires, run.expires);
@@ -134,6 +136,11 @@ export class Skips {
 		if (key === 0n) return 0n;
 		const run = this.#runs[first(this.#runs, key - 1n)];
 		return run && run.end === key ? key - run.start : 0n;
+	}
+
+	/** Generation of the last expiry. Adding skips preserves every existing proof. */
+	get forgotten(): number {
+		return this.#forgotten;
 	}
 
 	/** The current revision, for {@link since}. */
