@@ -94,7 +94,7 @@ fn media_loss() {
     }
     // The previous frame was ACKed just before transmission, or over a round ago.
     let sent = now.saturating_add(Duration::from_millis(if fresh { 13 } else { 121 }));
-    let path = bbr.rtt_step_down.as_mut().unwrap();
+    let path = bbr.kbr.as_mut().unwrap();
     path.last_ack = Some(now);
     path.path_min_rtt = Some(if inflated_min {
         Duration::from_millis(80)
@@ -175,4 +175,38 @@ fn congestion_window() {
     assert!(bbr.cwnd >= bbr.min_pipe_cwnd);
     assert!(bbr.cwnd <= bbr.inflight_shortterm.max(bbr.min_pipe_cwnd));
     assert!(!bbr.full_bw_reached || bbr.cwnd <= bbr.max_inflight);
+}
+
+// All three callers of start_probe_bw_refill converge here. Fill permission
+// can change later in Up, after checking the wait and sending duplicates.
+#[kani::proof]
+fn fresh_probe_fill() {
+    let now = Instant::ZERO;
+    let mut bbr = Bbr3::new(
+        Arc::new(Config::kbr()),
+        Init::new(now, 1200, Duration::ZERO),
+    );
+    bbr.bw_probe_fill = match kani::any::<u8>() {
+        0 => ProbeFill::Waiting,
+        1 => ProbeFill::Available,
+        _ => ProbeFill::Filling,
+    };
+    bbr.full_bw_reached = true;
+    bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Down);
+    bbr.round_start = true;
+    if kani::any() {
+        bbr.undo_state = Some(BbrState::ProbeBw(ProbeBwSubstate::Up));
+        bbr.on_spurious_loss();
+    } else {
+        bbr.is_bw_probe_stopping = true;
+        bbr.prev_probe_precautionary = kani::any();
+        // With no cycle stamp the ordinary time check also enters Refill.
+        bbr.update_probe_bw_cycle_phase(0, now);
+    }
+    assert_eq!(bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Refill));
+    assert_eq!(bbr.bw_probe_fill, ProbeFill::Waiting);
+    bbr.round_start = true;
+    bbr.update_probe_bw_cycle_phase(0, now);
+    assert_eq!(bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Up));
+    assert_eq!(bbr.bw_probe_fill, ProbeFill::Waiting);
 }

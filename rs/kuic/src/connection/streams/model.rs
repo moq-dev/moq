@@ -1,4 +1,4 @@
-//! Interleave MAX_DATA, MAX_STREAM_DATA, writes, FIN, STOP_SENDING and RESET_STREAM_AT.
+//! Interleave MAX_DATA, MAX_STREAM_DATA, writes, packet sends, FIN, STOP_SENDING and RESET_STREAM_AT.
 //! Opening with one byte of credit lets either limit become the only blocker.
 
 use super::*;
@@ -10,6 +10,7 @@ enum Event {
 	Connection,
 	Stream,
 	Write,
+	SendPacket,
 	Finish,
 	Stop,
 	Reset,
@@ -40,6 +41,8 @@ impl Machine for Sender {
 			.open(Dir::Uni, Default::default())
 			.unwrap();
 		let mut written = 0;
+		let mut sent = 0;
+		let mut blocked = None;
 		let mut prefix = None;
 		let mut finished = false;
 		let mut stopped = false;
@@ -73,10 +76,29 @@ impl Machine for Sender {
 						assert!(matches!(poll, Poll::Ready(Err(_))));
 					} else if written == limit.min(connection) {
 						assert!(poll.is_pending());
+						if written == connection {
+							blocked = Some(connection);
+							assert!(pending.data_blocked);
+						}
 					} else {
 						assert_eq!(poll, Poll::Ready(Ok(1)));
 						written += 1;
 						prefix.get_or_insert_with(|| tx.offset());
+					}
+				}
+				Event::SendPacket => {
+					// One packet fits everything queued so far. Later writes can
+					// extend the stream past the bytes committed to the wire.
+					let mut frames = frame::StreamMetaVec::new();
+					s.write_frames(&mut Vec::new(), 0..1200, true, &mut frames);
+					let end = if reset {
+						u64::from(!stopped && written > 0)
+					} else {
+						written
+					};
+					if end > sent {
+						assert_eq!(frames[0].offsets, sent..end);
+						sent = end;
 					}
 				}
 				Event::Finish => {
@@ -91,14 +113,20 @@ impl Machine for Sender {
 				Event::Reset => {
 					let offset = prefix.unwrap_or_else(|| tx.offset());
 					assert_eq!(tx.reset_at(offset, 0u32.into()).is_ok(), !reset);
-					// No packets go out in this model. Only a promised prefix counts.
-					final_size.get_or_insert(u64::from(!stopped && written > 0));
+					let reliable = u64::from(!stopped && written > 0);
+					final_size.get_or_insert(sent.max(reliable));
 				}
 			}
 			assert_eq!(s.max_data, connection);
-			assert_eq!(s.data_sent, final_size.unwrap_or(written));
+			let charged = final_size.unwrap_or(written);
+			assert_eq!(s.data_sent, charged);
+			assert_eq!(
+				s.can_send_data_blocked(),
+				blocked == Some(connection) && charged == connection
+			);
 			if let Some(send) = s.send[&id].as_deref() {
 				assert_eq!(send.max_data, limit);
+				assert_eq!(send.sent_len(), sent);
 				assert_eq!(s.buffered_data, send.pending.buffered());
 				assert_eq!(send.peer_stopped(), stopped);
 				assert_eq!(send.is_reset(), final_size.is_some());
@@ -115,9 +143,10 @@ impl Machine for Sender {
 	}
 
 	fn events(&self, out: &mut Vec<Event>) {
-		if self.0.len() < 6 {
+		if self.0.len() < 7 {
 			for e in [
 				Event::Write,
+				Event::SendPacket,
 				Event::Finish,
 				Event::Stop,
 				Event::Reset,
@@ -131,7 +160,7 @@ impl Machine for Sender {
 		}
 	}
 	fn quiet(&self) -> Result<(), &'static str> {
-		assert_eq!(self.0.len(), 6);
+		assert_eq!(self.0.len(), 7);
 		Ok(())
 	}
 }
@@ -142,6 +171,15 @@ fn final_size_outlives_reliable_prefix() {
 	klaw::checker(Sender::default())
 		.cover("stopped after a reset", |s| {
 			s.0 == [Write, Connection, Stream, Write, Reset, Stop]
+		})
+		.cover("sent bytes still exhaust MAX_DATA after STOP_SENDING", |s| {
+			s.0 == [Write, SendPacket, Write, Stop, Reset]
+		})
+		.cover("STOP_SENDING abandons the unsent tail", |s| {
+			s.0 == [Write, SendPacket, Connection, Stream, Write, Stop, Reset]
+		})
+		.cover("reset refunds only the unsent tail", |s| {
+			s.0 == [Connection, Stream, Write, Write, SendPacket, Write, Reset]
 		})
 		.check()
 		.unwrap();

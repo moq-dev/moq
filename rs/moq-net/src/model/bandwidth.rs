@@ -35,12 +35,44 @@ pub use kixel_net::{
 	bandwidth::{Cap, Limit},
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct State {
+	/// Highest raw rate, used when probing is off.
 	bitrate: Option<Rate>,
-	/// A session without a probe sender cannot use another session's probes.
-	/// On equal estimates prefer the one that can spend the full budget.
-	unprobed: bool,
+	probe: Probe,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Probe {
+	/// A transport estimate that can reserve headroom.
+	#[default]
+	Available,
+	/// A session with no probe sender.
+	Unavailable,
+	/// An unprobed session wins only while the faster transport reserves headroom.
+	Alternative(Rate),
+	/// A reservation has already accounted for headroom at its source.
+	Grant(bool),
+}
+
+impl State {
+	fn budget(self, registry: &Registry) -> (Rate, bool) {
+		let rate = self.bitrate.unwrap_or(Rate::ZERO);
+		if !registry.probed() {
+			return (rate, false);
+		}
+		match self.probe {
+			Probe::Grant(probed) => (rate, probed),
+			Probe::Unavailable => (rate, false),
+			Probe::Alternative(budget) => (budget, false),
+			Probe::Available if registry.direction == Direction::Send => (with_headroom(rate), true),
+			Probe::Available => (rate, true),
+		}
+	}
+}
+
+fn with_headroom(rate: Rate) -> Rate {
+	Rate::from_bps(rate.as_bps() - rate.as_bps().div_ceil(5))
 }
 
 /// Produces bandwidth estimates, notifying consumers when the value changes.
@@ -62,7 +94,7 @@ impl Producer {
 		Self {
 			state: kio::Producer::new(State {
 				bitrate: None,
-				unprobed: !probes,
+				probe: if probes { Probe::Available } else { Probe::Unavailable },
 			}),
 		}
 	}
@@ -249,11 +281,52 @@ enum Source {
 /// greatest [`Side`] that has a session counting.
 #[derive(Default)]
 struct Adopters {
-	/// The last of `rates`, or `None` while no session counts.
 	estimate: Producer,
-	/// Each counted session's estimate, ordered so the one to divide is last. A dialed session
-	/// without one still outranks the accepted ones, so the senders hold.
-	rates: kio::Lock<BTreeSet<(Side, State, track::Audience)>>,
+	rates: kio::Lock<Rates>,
+}
+
+type SessionRate = (Side, Option<Rate>, track::Audience);
+
+/// Keep the leader of each class so a zero target can switch to the raw
+/// maximum immediately, without scanning sessions or waiting for a new sample.
+#[derive(Default)]
+struct Rates {
+	probing: BTreeSet<SessionRate>,
+	unprobed: BTreeSet<SessionRate>,
+}
+
+impl Rates {
+	fn sessions(&mut self, state: State) -> &mut BTreeSet<SessionRate> {
+		if state.probe == Probe::Unavailable {
+			&mut self.unprobed
+		} else {
+			&mut self.probing
+		}
+	}
+
+	fn best(&self) -> State {
+		let probing = self.probing.last().map(|&(side, rate, _)| (side, rate));
+		let unprobed = self.unprobed.last().map(|&(side, rate, _)| (side, rate));
+		// A dialed session without an estimate still outranks accepted ones.
+		if let Some((_, bitrate)) = unprobed
+			&& unprobed >= probing
+		{
+			return State {
+				bitrate,
+				probe: Probe::Unavailable,
+			};
+		}
+		let Some((side, bitrate)) = probing else {
+			return State::default();
+		};
+		let probe = match (bitrate, unprobed) {
+			(Some(rate), Some((other, Some(full)))) if side == other && full >= with_headroom(rate) => {
+				Probe::Alternative(full)
+			}
+			_ => Probe::Available,
+		};
+		State { bitrate, probe }
+	}
 }
 
 impl Adopters {
@@ -261,14 +334,14 @@ impl Adopters {
 	fn set(&self, (side, audience): (Side, track::Audience), last: Option<State>, rate: Option<State>) {
 		let mut rates = self.rates.lock();
 		if let Some(last) = last {
-			rates.remove(&(side, last, audience));
+			rates.sessions(last).remove(&(side, last.bitrate, audience));
 		}
 		if let Some(rate) = rate {
-			rates.insert((side, rate, audience));
+			rates.sessions(rate).insert((side, rate.bitrate, audience));
 		}
 		// Under the lock, so concurrent updates publish in the order they land. Nothing closes
 		// the producer while `self` holds it.
-		let best = rates.last().map(|(_, state, _)| *state).unwrap_or_default();
+		let best = rates.best();
 		if let Ok(mut state) = self.estimate.state.write()
 			&& *state != best
 		{
@@ -674,7 +747,7 @@ impl Allocator {
 	/// also [`Default`], so a config that never sets one encodes at its configured rate.
 	///
 	/// Shared with sessions, as by [`Server::with_allocator`](crate::Server::with_allocator), it
-	/// divides the highest send estimate among those subscribed to a track reserved here, so a
+	/// divides the highest usable send budget among those subscribed to a track reserved here, so a
 	/// slow reader affects only itself and the senders back off once every reader is slow. A
 	/// session subscribed to none of them does not count, and while none does the reservations
 	/// report `None`. Sessions a [`Client`](crate::Client) dialed set the rate over any a
@@ -758,11 +831,11 @@ impl Reservation {
 	/// reported and so needs a handle of its own.
 	pub fn rate(&self) -> Option<Rate> {
 		match &self.0 {
-			Claims::One(claim) => claim.share.grant(),
+			Claims::One(claim) => claim.share.grant().0,
 			Claims::Lowest(claims) => {
 				let mut lowest = Lowest::default();
 				for claim in claims {
-					lowest.add(claim.share.live(), false);
+					lowest.add(claim.share.live());
 				}
 				lowest.rate()
 			}
@@ -869,10 +942,11 @@ struct Lowest {
 
 impl Lowest {
 	/// Count one connection's reading, `None` once it dropped out, and whether it is probed.
-	fn add(&mut self, reading: Option<Reading>, probed: bool) {
+	fn add(&mut self, reading: Option<Reading>) {
 		let Some(reading) = reading else {
 			return;
 		};
+		let probed = reading.probed;
 		self.reader |= reading.read;
 		self.serving |= reading.serving;
 		let Some(rate) = reading.rate else {
@@ -1074,7 +1148,7 @@ impl Viewer {
 	/// `None` while the connection has no receive estimate, telling a player to hold its
 	/// current selection.
 	pub fn rate(&self) -> Option<Rate> {
-		self.0.share.grant()
+		self.0.share.grant().0
 	}
 
 	/// A handle reading this viewer's current slice of the receive estimate.
@@ -1165,16 +1239,6 @@ impl Registry {
 	fn probed(&self) -> bool {
 		self.probes > 0 && self.target() > Rate::ZERO
 	}
-
-	/// Only a probing transport can raise an application-limited estimate.
-	fn budget(&self, sample: State) -> Rate {
-		let estimate = sample.bitrate.unwrap_or(Rate::ZERO);
-		if self.direction == Direction::Send && !sample.unprobed && self.probed() {
-			Rate::from_bps((u128::from(estimate.as_bps()) * 4 / 5) as u64)
-		} else {
-			estimate
-		}
-	}
 }
 
 /// One registered track's standing reservation.
@@ -1253,14 +1317,15 @@ struct Share {
 
 impl Share {
 	/// This share's slice right now.
-	fn grant(&self) -> Option<Rate> {
-		// Without an estimate there is nothing to divide, and whether the track is read only
-		// matters to a combined reservation, so skip planning (and watching every track's demand).
+	fn grant(&self) -> (Option<Rate>, bool) {
 		let estimate = self.estimate.sample();
-		estimate.bitrate?;
-		self.grants
-			.slice(&self.registry, estimate, self.id)
-			.map(|slice| slice.rate)
+		// Without an estimate there is nothing to divide. Only a combined
+		// reservation needs to watch demand in this case.
+		if estimate.bitrate.is_none() {
+			return (None, estimate.budget(&self.registry.read()).1);
+		}
+		let (slice, probed) = self.grants.slice(&self.registry, estimate, self.id);
+		(slice.map(|slice| slice.rate), probed)
 	}
 
 	/// This share's slice right now and whether its connection reads the track, `None` once
@@ -1268,8 +1333,10 @@ impl Share {
 	fn reading(&self) -> Option<Reading> {
 		let estimate = self.estimate.sample();
 		// Divided over nothing without an estimate, which still says whether the track is read.
-		let slice = self.grants.slice(&self.registry, estimate, self.id)?;
+		let (slice, probed) = self.grants.slice(&self.registry, estimate, self.id);
+		let slice = slice?;
 		Some(Reading {
+			probed,
 			rate: estimate.bitrate.map(|_| slice.rate),
 			read: slice.read,
 			serving: slice.serving,
@@ -1288,18 +1355,6 @@ impl Share {
 	/// Whether the estimate or the registry is gone for good.
 	fn gone(&self) -> bool {
 		self.estimate.is_closed() || self.registry.is_closed()
-	}
-
-	/// Whether a session probes for this share's registry, toward a target above zero.
-	/// A zero target stops probing for these claims, though the session may still probe
-	/// for its peer's target.
-	fn probed(&self) -> bool {
-		if let Inner::Whole(state) = &self.estimate.inner
-			&& state.read().unprobed
-		{
-			return false;
-		}
-		self.registry.read().probed()
 	}
 
 	/// Arm `waiter` for everything that could move this share's slice or whether a session
@@ -1341,6 +1396,7 @@ impl Share {
 /// One connection's view of a claim.
 #[derive(Copy, Clone)]
 struct Reading {
+	probed: bool,
 	/// Its slice, `None` while the connection has no estimate.
 	rate: Option<Rate>,
 	/// Whether the connection reads the claim's track.
@@ -1397,7 +1453,7 @@ struct Grants {
 
 impl Grants {
 	/// `id`'s slice of `estimate`, dividing it again only when something it depends on moved.
-	fn slice(&self, registry: &kio::Consumer<Registry>, estimate: State, id: u64) -> Option<Slice> {
+	fn slice(&self, registry: &kio::Consumer<Registry>, estimate: State, id: u64) -> (Option<Slice>, bool) {
 		let mut plan = self.plan.lock();
 		// Read before the tracks are, so a move while they are read invalidates this plan.
 		let epoch = self.watch.epoch.load(Ordering::SeqCst);
@@ -1405,7 +1461,7 @@ impl Grants {
 		let generation = registry.generation;
 		// Cache the usable budget so probe and override changes re-divide even
 		// when the raw estimate stays put, without re-sorting the claims.
-		let estimate = registry.budget(estimate);
+		let (estimate, probed) = estimate.budget(&registry);
 		match plan.as_mut() {
 			Some(current) if current.generation == generation && current.epoch == epoch => {
 				drop(registry);
@@ -1415,7 +1471,7 @@ impl Grants {
 			}
 			_ => *plan = Some(Plan::new(registry, &self.watch, estimate, epoch)),
 		}
-		plan.as_ref().and_then(|plan| plan.slice(id))
+		(plan.as_ref().and_then(|plan| plan.slice(id)), probed)
 	}
 }
 
@@ -1643,7 +1699,7 @@ fn poll_lowest(shares: &mut [Share], waiter: &kio::Waiter) -> Option<(Option<Rat
 		// One gone for good drops out.
 		if share.poll_armed(waiter).is_ok() {
 			live = true;
-			lowest.add(share.reading(), share.probed());
+			lowest.add(share.reading());
 		}
 	}
 	live.then(|| (lowest.rate(), lowest.probed()))
@@ -1688,21 +1744,21 @@ impl Consumer {
 
 	/// Read the estimate and its transport capability in one snapshot.
 	fn sample(&self) -> State {
-		let bitrate = match &self.inner {
+		let (bitrate, probed) = match &self.inner {
 			Inner::Whole(state) => return *state.read(),
 			Inner::Share(share) => share.grant(),
 			Inner::Lowest(shares) => {
 				let mut lowest = Lowest::default();
 				for share in shares {
-					lowest.add(share.live(), false);
+					lowest.add(share.live());
 				}
-				lowest.rate()
+				(lowest.rate(), lowest.probed())
 			}
-			Inner::Unavailable => None,
+			Inner::Unavailable => (None, false),
 		};
 		State {
 			bitrate,
-			unprobed: false,
+			probe: Probe::Grant(probed),
 		}
 	}
 
@@ -1718,17 +1774,7 @@ impl Consumer {
 	/// estimate, which no reservation backs. [`poll_changed`](Self::poll_changed)
 	/// reports a change to this too.
 	pub fn probed(&self) -> bool {
-		match &self.inner {
-			Inner::Share(share) => share.probed(),
-			Inner::Lowest(shares) => {
-				let mut lowest = Lowest::default();
-				for share in shares {
-					lowest.add(share.live(), share.probed());
-				}
-				lowest.probed()
-			}
-			Inner::Whole(_) | Inner::Unavailable => false,
-		}
+		matches!(self.sample().probe, Probe::Grant(true))
 	}
 
 	/// The bandwidth estimate once it changes, or `None` when it has become unavailable.
@@ -1770,7 +1816,7 @@ impl Consumer {
 			// arming anything rather than reporting a `None` the caller would re-read forever.
 			Inner::Unavailable => return Poll::Pending,
 			Inner::Share(share) => match share.poll_armed(waiter) {
-				Ok(()) => (share.grant(), share.probed()),
+				Ok(()) => share.grant(),
 				Err(err) => return Poll::Ready(Err(err)),
 			},
 			Inner::Lowest(shares) => match poll_lowest(shares, waiter) {

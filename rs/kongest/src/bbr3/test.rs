@@ -1312,3 +1312,85 @@ fn sharing_across_min_rtt_resets() {
     // windows. Forgetting the path minimum at each reset allowed 114.
     assert!(opportunities <= 30, "{opportunities}");
 }
+
+/// The first round in Down still takes feedback from a filled Up. Neither
+/// shortcut into Refill may carry that permission into the next probe.
+fn early_refill(spurious: bool) {
+    use super::{Bbr3, BbrState, ProbeBwSubstate, ProbeFill};
+
+    let now = Instant::ZERO;
+    let mut bbr = Bbr3::new(Variant::Kbr.config(), init(MSS as u16));
+    bbr.full_bw_reached = true;
+    bbr.start_probe_bw_up();
+    bbr.check_probe_loss = true;
+    bbr.maybe_fill_probe_bw_up(now);
+    bbr.on_probe_filled(0, &mut crate::Delivery::default());
+    bbr.start_probe_bw_down(now);
+    assert_eq!(bbr.bw_probe_fill, ProbeFill::Filling);
+    if spurious {
+        bbr.undo_state = Some(BbrState::ProbeBw(ProbeBwSubstate::Up));
+        bbr.on_spurious_loss();
+    } else {
+        bbr.prev_probe_precautionary = true;
+        bbr.round_start = true;
+        bbr.update_probe_bw_cycle_phase(0, now);
+    }
+    assert_eq!(bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Refill));
+    bbr.round_start = true;
+    bbr.update_probe_bw_cycle_phase(0, now);
+    assert_eq!(bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Up));
+    bbr.maybe_fill_probe_bw_up(now);
+    assert_eq!(bbr.bw_probe_fill, ProbeFill::Waiting);
+    bbr.maybe_fill_probe_bw_up(now.saturating_add(bbr.bw_probe_wait + ms(1)));
+    assert_eq!(bbr.bw_probe_fill, ProbeFill::Available);
+}
+
+#[test]
+fn precautionary_refill_waits_for_duplicates() {
+    early_refill(false);
+}
+
+#[test]
+fn spurious_refill_waits_for_duplicates() {
+    early_refill(true);
+}
+
+/// Receive timestamps take over queue detection, but a low-delay media loss
+/// must still enter recovery without locking out duplicate probes.
+#[test]
+fn delay_bound_keeps_media_loss_discount() {
+    use crate::{Ack, Acked, Delivery, Lost, Packet, Sent};
+
+    let mut config = Config::kbr();
+    config.delay_bound(true);
+    let mut bbr = super::Bbr3::new(Arc::new(config), init(1200));
+    let mut delivery = Delivery::default();
+    let mut now = Instant::ZERO;
+    for i in 1..=3 {
+        let sent = Sent::new(now, 1200, 1200);
+        let mut packet = delivery.on_sent(sent);
+        bbr.on_sent(sent, &mut packet);
+        let mut acked = Acked::new(now, 1200, packet);
+        acked.received = Some(ms(i * 40));
+        now = now.saturating_add(ms(40));
+        let packets = [acked];
+        let ack = Ack::new(now, &packets, 0, ms(40));
+        delivery.on_ack(&ack);
+        bbr.on_ack(ack, &mut delivery);
+    }
+    assert!(bbr.delay.as_ref().unwrap().active());
+    let packet = Packet {
+        tx_in_flight: 6000,
+        is_app_limited: true,
+        ..Packet::default()
+    };
+    bbr.process_lost_packet(
+        &Lost::new(now, 1200, packet),
+        now.saturating_add(ms(40)),
+        1200,
+        false,
+    );
+    assert!(bbr.in_recovery);
+    assert!(!bbr.loss_in_round);
+    assert!(bbr.probe_rtt_congested.is_none());
+}
