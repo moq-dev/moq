@@ -3436,6 +3436,75 @@ describe("live decode-ahead backpressure", () => {
 		}
 	});
 
+	it("wakes a full encoded queue once the playhead makes it trailing under saturated decodeQueueSize", async () => {
+		const clock = manualAt(0);
+		const feeds = new Feeds();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, initial: Duration.millis(300) });
+		const PrevDecoder = globalThis.VideoDecoder;
+		const asyncSubmitted: number[] = [];
+		class StalledCodec {
+			static isConfigSupported = PrevDecoder.isConfigSupported;
+			state = "unconfigured";
+			decodeQueueSize = 0;
+			configure() {
+				this.state = "configured";
+			}
+			addEventListener() {}
+			removeEventListener() {}
+			decode(chunk: EncodedVideoChunk) {
+				asyncSubmitted.push(chunk.timestamp);
+				// Never dequeues or emits output: decodeQueueSize stays at MAX_DECODED with #parked === 0.
+				this.decodeQueueSize++;
+			}
+			flush() {
+				return Promise.resolve();
+			}
+			reset() {
+				this.decodeQueueSize = 0;
+				this.state = "unconfigured";
+			}
+			close() {
+				this.state = "closed";
+			}
+		}
+		const globals = stubGlobals({ VideoDecoder: StalledCodec });
+		try {
+			playback.enabled.set(false);
+			await yieldNow();
+			playback.enabled.set(true);
+
+			// Fill decodeQueueSize to MAX_DECODED (4).
+			for (let i = 0; i < 4; i++) feeds.push(1, sample(0n, i * 16_000, i === 0));
+			await waitFor(
+				() => asyncSubmitted.length,
+				(count) => count === 4,
+			);
+			// Fill #queue past half of QUEUE_BYTES (24 MiB) before #trailing() becomes true:
+			// frame 4 (13 MiB) enters #queue, frame 5 (13 MiB) parks on #waitForDequeue because
+			// #queueBytes + frameBytes > QUEUE_BYTES while sync.now() (0) <= head (64ms) + maxDelay (300ms).
+			const large = new Uint8Array(13 * 1024 * 1024);
+			feeds.push(1, sample(1n, 64_000, true, large));
+			feeds.push(1, sample(2n, 80_000, true, new Uint8Array(13 * 1024 * 1024)));
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.frames,
+				(count) => count === 5,
+			);
+			await yieldNow();
+			expect(playback.decoder.out.stats.peek()?.frames).toBe(5);
+
+			// Advance wall clock past delay (300ms) + head (64ms) + maxDelay (300ms) = 664ms.
+			// Without a staleness wakeup, #waitForDequeue stays parked forever even though #trailing() is now true.
+			await clock.advance(700);
+			await yieldNow();
+			expect(playback.decoder.out.stats.peek()?.frames).toBe(6);
+		} finally {
+			globals[Symbol.dispose]();
+			feeds.close();
+			playback.close();
+			clock.installed.close();
+		}
+	});
+
 	it("discards queued encoded frames on a timeline break and decodes the new keyframe", async () => {
 		const clock = manualAt(0);
 		const feeds = new Feeds();

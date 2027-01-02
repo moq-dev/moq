@@ -6,6 +6,8 @@ export const BUFFERING = Duration.millis(500);
 
 // A replacement codec earns another restart after five seconds of continuous progress.
 const HEALTHY = Duration.secs(5);
+// Slowest unadvertised video cadence (1 fps) accepted as steady without a slower declared rate.
+const MAX_OBSERVED_INTERVAL = Duration.secs(1).asMicros();
 
 /** Track both playout and media time so neither a stall nor a decode burst counts as recovery. @internal */
 export class PlaybackHealth {
@@ -30,22 +32,26 @@ export class PlaybackHealth {
 			this.#start = sample;
 			return false;
 		}
-		// Allow two frame intervals for slow video. When slower than advertised,
-		// require similar consecutive steps so a stall followed by a burst cannot
-		// count as steady progress. A full recovery window is always a stall.
+		// Allow two frame intervals for slow video, capping unadvertised cadences at 1 fps so
+		// multi-second stalls never masquerade as a steady frame rate. Require similar consecutive
+		// steps so a stall followed by a burst cannot count as steady progress.
 		const step = micros - last.media;
-		const interval = this.#declared === undefined ? 0 : Math.max(this.#declared, this.#observed ?? step);
+		const maxInterval = this.#declared === undefined ? 0 : Math.max(this.#declared, MAX_OBSERVED_INTERVAL);
+		const interval =
+			this.#declared === undefined ? 0 : Math.max(this.#declared, this.#observed ?? Math.min(step, maxInterval));
 		const gap = Math.min(HEALTHY.asMicros(), Math.max(BUFFERING.asMicros(), 2 * interval));
-		this.#observed = step;
 		if (
 			sample.at.since(last.at).asMicros() >= gap ||
 			step <= 0 ||
 			step >= gap ||
+			(this.#declared !== undefined && this.#observed === undefined && step > maxInterval) ||
 			interval >= Math.max(BUFFERING.asMicros(), 2 * step, 2 * (this.#declared ?? 0))
 		) {
 			this.#start = sample;
+			this.#observed = undefined;
 			return false;
 		}
+		this.#observed = Math.min(step, maxInterval);
 		return sample.at.since(this.#start.at).ge(HEALTHY) && micros - this.#start.media >= HEALTHY.asMicros();
 	}
 }

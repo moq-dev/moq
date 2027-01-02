@@ -82,6 +82,11 @@ impl State {
 		}
 	}
 
+	/// Record a socket RTT sample observed by the driver.
+	pub(crate) fn observe_socket_rtt(&mut self, now: kio::clock::Instant, sample: Duration) {
+		self.socket_rtt.observe(now, sample);
+	}
+
 	/// Freeze the final sample. A later read of a closed session isn't another measurement.
 	pub(crate) fn release_socket(&mut self, rtt: Option<Duration>, rate: Option<u64>) {
 		if let Some(sample) = rtt {

@@ -29,4 +29,29 @@ impl RttWindow {
 	pub fn min_rtt(&self) -> Option<Duration> {
 		self.buckets.iter().flatten().copied().min()
 	}
+
+	/// The baseline as of `now`, ignoring buckets older than the 60-second window.
+	pub(crate) fn min_rtt_at(&self, now: Instant) -> Option<Duration> {
+		let start = self.start?;
+		let steps = now.saturating_duration_since(start).as_secs() / 10;
+		let keep = self
+			.buckets
+			.len()
+			.saturating_sub(steps.min(self.buckets.len() as u64) as usize);
+		self.buckets[..keep].iter().flatten().copied().min()
+	}
+
+	/// Drop buckets older than the 60-second window as of `now`.
+	pub(crate) fn expire(&mut self, now: Instant) {
+		let Some(start) = &mut self.start else {
+			return;
+		};
+		let steps = now.saturating_duration_since(*start).as_secs() / 10;
+		if steps != 0 {
+			let count = steps.min(self.buckets.len() as u64) as usize;
+			self.buckets.rotate_right(count);
+			self.buckets[..count].fill(None);
+			*start = start.saturating_add(Duration::from_secs(steps * 10));
+		}
+	}
 }

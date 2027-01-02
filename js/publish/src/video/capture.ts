@@ -302,8 +302,12 @@ class Frames extends Distributor<VideoFrame> {
 								(held.frame?.timestamp ?? -Infinity) + 1,
 							);
 							if (timestamp !== frame.timestamp) {
-								const after = new VideoFrame(frame, { timestamp });
-								frame.close();
+								let after: VideoFrame;
+								try {
+									after = new VideoFrame(frame, { timestamp });
+								} finally {
+									frame.close();
+								}
 								frame = after;
 							}
 							deliver(controller, frame);

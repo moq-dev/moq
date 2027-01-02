@@ -773,7 +773,10 @@ impl<R: Route> Conn<R> {
 	}
 
 	pub fn min_rtt(&self) -> Option<Duration> {
-		self.paths[R::data_path(self)].data.rtt_window.min_rtt()
+		self.paths[R::data_path(self)]
+			.data
+			.rtt_window
+			.min_rtt_at(self.liveness.heard)
 	}
 
 	#[cfg(test)]

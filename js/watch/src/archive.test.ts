@@ -321,6 +321,27 @@ test("a seek into an entirely skipped final archive catalog continues on live", 
 	});
 });
 
+test("a seek into an unfinished entirely skipped archive catalog falls back to live", async () => {
+	const next = { version: 6, ...Catalog.VideoConfigSchema.parse({ codec: "vp8" }) };
+	const lastCatalog = { video: { renditions: { next } } };
+	await rewind({ recorded: [[0, GOP]], lastCatalog, ended: false }, async ({ player, watch }) => {
+		player.seek(Duration.millis(2 * GOP));
+		const { pictures } = await watch(SETTLE);
+		expect(player.out.broadcast.peek()).toBe(player.broadcast);
+		expect(pictures.at(-1)?.publisher).toBe(LIVE);
+	});
+});
+
+test("a seek into earlier readable history plays from an archive whose latest catalog is skipped", async () => {
+	const next = { version: 6, ...Catalog.VideoConfigSchema.parse({ codec: "vp8" }) };
+	const lastCatalog = { video: { renditions: { next } } };
+	await rewind({ recorded: [[0, GOP]], lastCatalog, ended: false }, async ({ player, watch }) => {
+		player.seek(Duration.millis(0));
+		const { pictures } = await watch(SAMPLE);
+		expect(publishers(since(pictures, RECORDED, 0))).toEqual([RECORDED]);
+	});
+});
+
 test("the end of the archive splices onto the live broadcast", async () => {
 	const shift = 100 * GOP;
 	await rewind({ shift, recorded: [[0, 4 * GOP]], ended: true }, async ({ player, watch }) => {

@@ -298,11 +298,20 @@ export class Rewind {
 
 	// Playback that reached the end of the archive continues on the live broadcast.
 	#runEnd(effect: Effect): void {
-		const { sync, mode, ended, starved } = this.#props;
+		const { sync, mode, ended, starved, tail } = this.#props;
 		if (effect.get(mode) !== "dvr" || effect.get(this.#side) !== "archive") return;
+		const origin = effect.get(sync.origin);
+		// Once the archive resolved this origin to an all-skipped catalog with no media playing,
+		// fall back to live even if the archive track is still open. Earlier readable history at
+		// another origin is still reachable because origin.id matches only after history resolves.
+		const unsupported =
+			!origin.pending &&
+			effect.get(this.archive.origin)?.id === origin.id &&
+			effect.get(this.archive.out.status) === "unsupported" &&
+			!effect.get(tail);
 		// Media that never started has nothing to end, unless there was nothing to start.
 		const over =
-			effect.get(this.archive.drained) &&
+			(effect.get(this.archive.drained) || unsupported) &&
 			((effect.get(sync.anchored) && effect.get(ended)) || effect.get(starved));
 		const pending = this.#request.peek();
 		if (over && !pending) this.#request.set({ kind: "end", at: this.#position() });

@@ -8,7 +8,7 @@ import { SupportProbe } from "../support-probe.ts";
 import type { Origin } from "../sync.ts";
 import { keep, Openings, type Playhead, type Selected, UNPLACED, windowed } from "../window.ts";
 import { decoderConfigKey, type PlaybackIdentity, playbackIdentity } from "./config.ts";
-import { choose, enabledRenditions, MARGIN, pinned, price, steers } from "./selection.ts";
+import { choose, eligible, enabledRenditions, MARGIN, pinned, price, steers } from "./selection.ts";
 import { accepted } from "./supported.ts";
 
 // The media a rendition reads: its track, in the broadcast its catalog entry names.
@@ -84,7 +84,20 @@ class UpgradeBackoff {
 	promoted(id: string, at: Instant = now()): void {
 		const entry = this.#entries.get(id) ?? { failures: 0 };
 		entry.promoted = at;
+		entry.headroom = undefined;
+		entry.descending = false;
 		this.#entries.set(id, entry);
+	}
+
+	#protected(entry: UpgradeBackoffEntry, at: Instant, opening: boolean): boolean {
+		if (opening) return true;
+		return entry.promoted !== undefined && (entry.descending || at.since(entry.promoted).lt(BACKOFF_STABLE));
+	}
+
+	#reset(id: string, entry: UpgradeBackoffEntry): void {
+		entry.failures = 0;
+		entry.headroom = undefined;
+		if (entry.promoted === undefined) this.#entries.delete(id);
 	}
 
 	/** Forgets the failures of a rendition that stayed on screen. */
@@ -122,19 +135,25 @@ class UpgradeBackoff {
 		else this.unmark(id);
 	}
 
-	observeHeadroom(id: string, headroom: boolean, at: Instant = now()): void {
+	observeHeadroom(id: string, headroom: boolean, at: Instant = now(), opening = false): void {
 		const entry = this.#entries.get(id);
 		if (!entry || entry.failures === 0) return;
 		if (!headroom) {
 			entry.headroom = undefined;
 			return;
 		}
+		if (entry.promoted !== undefined && (entry.descending || at.since(entry.promoted).lt(BACKOFF_STABLE))) return;
 		const since = entry.headroom ?? at;
 		entry.headroom = since;
-		if (!at.since(since).lt(this.#cooldown(entry.failures).add(BACKOFF_RESET))) this.#entries.delete(id);
+		if (
+			!this.#protected(entry, at, opening) &&
+			!at.since(since).lt(this.#cooldown(entry.failures).add(BACKOFF_RESET))
+		) {
+			this.#reset(id, entry);
+		}
 	}
 
-	permits(id: string, rate: number, bitrate: number, at: Instant = now()): boolean {
+	permits(id: string, rate: number, bitrate: number, at: Instant = now(), opening = false): boolean {
 		const entry = this.#entries.get(id);
 		if (!entry) return true;
 		if (entry.failures === 0) return true;
@@ -146,8 +165,8 @@ class UpgradeBackoff {
 		const since = entry.headroom ?? at;
 		entry.headroom = since;
 		const cooldown = this.#cooldown(entry.failures);
-		if (!at.since(since).lt(cooldown.add(BACKOFF_RESET))) {
-			this.#entries.delete(id);
+		if (!this.#protected(entry, at, opening) && !at.since(since).lt(cooldown.add(BACKOFF_RESET))) {
+			this.#reset(id, entry);
 			return true;
 		}
 		return !at.since(since).lt(cooldown);
@@ -156,6 +175,7 @@ class UpgradeBackoff {
 	deadline(at: Instant = now()): Instant | undefined {
 		let earliest: Instant | undefined;
 		for (const entry of this.#entries.values()) {
+			if (entry.failures === 0) continue;
 			for (const candidate of [
 				entry.headroom?.saturatingAdd(this.#cooldown(entry.failures)),
 				entry.headroom?.saturatingAdd(this.#cooldown(entry.failures).add(BACKOFF_RESET)),
@@ -334,7 +354,7 @@ export class Source {
 	#context?: {
 		broadcast: BroadcastReader | undefined;
 		origin: unknown;
-		targetKey: string;
+		steering: boolean;
 		rate: number | undefined;
 	};
 
@@ -475,13 +495,8 @@ export class Source {
 		const steering = steers(available, target);
 		if (steering) this.#rate = effect.get(this.in.rate) ?? this.#rate;
 		const rate = this.#rate;
-		const targetKey = JSON.stringify(target) ?? "";
 		const context = this.#context;
-		const sameContext =
-			context !== undefined &&
-			context.broadcast === broadcast &&
-			context.origin === origin &&
-			context.targetKey === targetKey;
+		const sameStream = context !== undefined && context.broadcast === broadcast && context.origin === origin;
 		const observed = this.#observing(effect, available);
 		const catalogIdentity = new Map(
 			Object.entries(showing).map(([id, config]) => [
@@ -498,14 +513,22 @@ export class Source {
 			}
 		}
 		this.#catalogIdentity = catalogIdentity;
+		const catalog = effect.get(this.#out.catalog);
+		const eligibleSet = eligible(catalog, candidates, target);
 		const running = this.#running.peek();
 		const old = this.#track;
-		// Keep the full-rate allowance on an opening through estimate noise. A target
-		// change or failed opening hands it back to the rendition still playing.
-		const hold = sameContext && old !== undefined && Object.hasOwn(candidates, old) ? old : (running ?? old);
+		const oldAllowed = old !== undefined && Object.hasOwn(eligibleSet, old);
+		const runningAllowed = running !== undefined && Object.hasOwn(eligibleSet, running);
+		// Explicit pins (`target.name`/`target.bitrate`) and orientation/cap-forced switches off the
+		// playing rendition reset the ABR context, matching Rust's `turned_away`. Ordinary viewport
+		// resizes and failed intermediate candidates do not.
+		const sameContext = sameStream && steering && (running === undefined || runningAllowed);
+		// Keep the full-rate allowance on an opening through estimate noise. A target change
+		// excluding it or a failed opening hands it back to the rendition still playing.
+		const hold = sameContext && context.steering && oldAllowed ? old : (running ?? old);
 		// With nothing left to try, stay on the rendition whose failure shows.
 		const held = failed && old !== undefined && Object.hasOwn(showing, old);
-		const chosen = held ? old : choose(effect.get(this.#out.catalog), candidates, target, rate, observed, hold);
+		const chosen = held ? old : choose(catalog, candidates, target, rate, observed, hold);
 		let selected = chosen;
 		const at = now();
 		const priced = (id: string | undefined) =>
@@ -517,35 +540,47 @@ export class Source {
 				id,
 				steering && rate !== undefined && bitrate !== undefined && bitrate <= Math.round(rate * MARGIN),
 				at,
+				this.#upgrade?.id === id,
 			);
 		}
 		// Upgrades and down-switches are judged against the rendition on screen, which the selection
 		// leaves as soon as its replacement starts opening. With nothing playing there is neither.
 		const runningPrice = priced(running);
 		if (running !== undefined) this.#backoff.stable(running, at);
-		if (chosen !== old) {
+		if (!sameContext) {
+			// Explicit pins, orientation/cap-forced switches, and broadcast/origin changes are
+			// intentional switches and never count as ABR failures.
+			this.#upgrade = undefined;
+			if (running !== undefined) this.#backoff.unmark(running);
+		} else if (chosen !== old) {
 			const oldPrice = priced(old);
 			const chosenPrice = priced(chosen);
 			if (
-				sameContext &&
 				running !== undefined &&
 				runningPrice !== undefined &&
-				old !== undefined &&
-				Object.hasOwn(candidates, old) &&
-				oldPrice !== undefined &&
 				chosen !== undefined &&
 				chosenPrice !== undefined &&
 				rate !== undefined
 			) {
-				const dropped = context.rate !== undefined && rate < context.rate;
+				const dropped = context.steering && context.rate !== undefined && rate < context.rate;
 				const upgrade = this.#upgrade;
-				let current = old;
-				if (upgrade?.id === old && dropped && chosenPrice < oldPrice) {
+				let current = oldAllowed ? old : running;
+				if (
+					context.steering &&
+					oldAllowed &&
+					oldPrice !== undefined &&
+					upgrade?.id === old &&
+					dropped &&
+					chosenPrice < oldPrice
+				) {
 					if (upgrade.opening) this.#backoff.fail(old);
 					current = running;
 				}
 				this.#upgrade = undefined;
-				if (chosenPrice > runningPrice && !this.#backoff.permits(chosen, rate, chosenPrice, at)) {
+				if (
+					chosenPrice > runningPrice &&
+					!this.#backoff.permits(chosen, rate, chosenPrice, at, upgrade?.id === chosen)
+				) {
 					const permitted = Object.fromEntries(
 						Object.entries(candidates).filter(([id]) => {
 							const bitrate = priced(id);
@@ -553,11 +588,11 @@ export class Source {
 								id === current ||
 								bitrate === undefined ||
 								bitrate <= runningPrice ||
-								this.#backoff.permits(id, rate, bitrate, at)
+								this.#backoff.permits(id, rate, bitrate, at, upgrade?.id === id)
 							);
 						}),
 					);
-					selected = choose(effect.get(this.#out.catalog), permitted, target, rate, observed, current);
+					selected = choose(catalog, permitted, target, rate, observed, current);
 				}
 				const selectedPrice = priced(selected);
 				if (selected !== undefined && selectedPrice !== undefined && selectedPrice > runningPrice) {
@@ -565,16 +600,14 @@ export class Source {
 				}
 				if (selectedPrice === undefined || selectedPrice >= runningPrice) this.#backoff.hold(running);
 				else if (dropped) this.#backoff.descend(running, at);
-				else if (rate === context.rate) this.#backoff.unmark(running);
+				else if (context.steering && rate === context.rate) this.#backoff.unmark(running);
 			} else {
-				// Target, viewport, catalog, and failure changes are intentional switches and never count as
-				// ABR failures.
 				this.#upgrade = undefined;
 				if (running !== undefined) this.#backoff.unmark(running);
 			}
 		}
 		this.#track = selected;
-		this.#context = { broadcast, origin, targetKey, rate };
+		this.#context = { broadcast, origin, steering, rate };
 		this.#armBackoffTimer();
 		// Even an empty selection belongs to its catalog, so a seek to it can clear the picture.
 		effect.set(this.#from, broadcast);

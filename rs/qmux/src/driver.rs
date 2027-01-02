@@ -306,7 +306,8 @@ impl<T: Transport> Run<T> {
 			// transport ending must report the close.
 			state.check_lost();
 		}
-		if state.conn.poll_timeout().is_some_and(|at| now >= at) {
+		let timed_out = state.conn.poll_timeout().is_some_and(|at| now >= at);
+		if timed_out {
 			state.conn.handle_timeout(now);
 		}
 
@@ -380,7 +381,7 @@ impl<T: Transport> Run<T> {
 		}
 		// Count only what reached the socket: the transport may hold records until its flush
 		// finishes, which then steps the driver again to publish them.
-		let moved = written > 0 || received;
+		let moved = written > 0 || received || timed_out;
 		let wire_due = match flushed {
 			true => self.publish_wire(now, moved),
 			false => {
@@ -424,14 +425,12 @@ impl<T: Transport> Run<T> {
 		}
 	}
 
-	/// Copy the socket's byte counts to the session's wire counters, at most once per
-	/// [`WIRE_INTERVAL`] since reading them is a syscall. Returns when the next read is due if
-	/// records moved since the last one: the driver wakes then even if nothing else would, so
-	/// the last bytes of a burst are counted and an idle connection runs no timer.
+	/// Copy the socket's byte counts and RTT to the session, at most once per [`WIRE_INTERVAL`]
+	/// since reading them is a syscall. Returns when the next read is due if records moved since
+	/// the last one: the driver wakes then even if nothing else would, so the last bytes of a
+	/// burst are counted and an idle connection runs no timer.
 	fn publish_wire(&mut self, now: Instant, moved: bool) -> Option<Instant> {
-		if !self.inner.wire.counts_bytes() {
-			return None;
-		}
+		self.socket.as_ref()?;
 		self.wire_stale |= moved;
 		if !self.wire_stale {
 			return None;
@@ -478,15 +477,21 @@ impl<T> Run<T> {
 		self.inner.lock().release_socket(rtt, rate);
 	}
 
-	/// Copy the socket's byte counts to the session's wire counters now.
+	/// Copy the socket's byte counts and RTT sample to the session now.
 	fn read_wire(&mut self, now: Instant) {
 		self.wire_read = Some(now);
 		self.wire_stale = false;
+		let Some(socket) = self.socket.as_ref() else {
+			return;
+		};
 		if self.inner.wire.counts_bytes()
-			&& let Some(bytes) = self.socket.as_ref().and_then(|socket| socket.bytes())
+			&& let Some(bytes) = socket.bytes()
 		{
 			self.inner.wire.set_sent_bytes(bytes.sent);
 			self.inner.wire.set_received_bytes(bytes.received);
+		}
+		if let Some(sample) = socket.rtt() {
+			self.inner.lock().observe_socket_rtt(now, sample);
 		}
 	}
 }

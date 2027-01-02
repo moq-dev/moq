@@ -1,5 +1,5 @@
 import { Distributor, type Fanout, rotateDimensions } from "@moq/browser/video";
-import { Duration, type Instant, now, type Wall } from "@moq/clock";
+import { Duration, type Instant, now, sleep, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
@@ -1445,7 +1445,7 @@ class Rendition {
 					!this.#trailing()
 				) {
 					if (!this.sync.playing.peek()) this.#pending.set(next);
-					await this.#waitForDequeue(effect.abort);
+					await this.#waitForDequeue(effect.abort, true);
 					if (this.#pending.peek()) this.#pending.set(undefined);
 					if (effect.abort.aborted) return;
 				}
@@ -1652,16 +1652,40 @@ class Rendition {
 		}
 	}
 
-	#waitForDequeue(signal: AbortSignal): Promise<void> {
+	#waitForDequeue(signal: AbortSignal, stale = false): Promise<void> {
 		if (signal.aborted) return Promise.resolve();
 		return new Promise((resolve) => {
+			let timer: AbortController | undefined;
+			let disposes: (() => void)[] = [];
 			const done = () => {
 				signal.removeEventListener("abort", done);
+				timer?.abort();
+				for (const dispose of disposes) dispose();
+				disposes = [];
 				if (this.#drainWake === done) this.#drainWake = undefined;
 				resolve();
 			};
 			this.#drainWake = done;
 			signal.addEventListener("abort", done, { once: true });
+			if (!stale) return;
+			const index = this.#queue[this.#head]?.kind === "gap" ? this.#head + 1 : this.#head;
+			const head = this.#queue[index];
+			if (head?.kind !== "frame") return;
+			disposes = [
+				this.sync.out.maxDelay.changed(done),
+				this.sync.out.delay.changed(done),
+				this.sync.out.reference.changed(done),
+				this.sync.playing.changed(done),
+				this.sync.paused.changed(done),
+				this.sync.speed.changed(done),
+			];
+			const playhead = this.sync.now();
+			if (playhead === undefined || this.sync.paused.peek() !== undefined) return;
+			const deadline = head.frame.timestamp.add(this.sync.out.maxDelay.peek());
+			const speed = Math.max(1, this.sync.speed.peek());
+			const wait = Duration.millis(Math.ceil(deadline.saturatingSub(playhead).asMillis() / speed) + 1);
+			timer = new AbortController();
+			void sleep(wait, { signal: timer.signal, ref: false }).then(done, () => {});
 		});
 	}
 

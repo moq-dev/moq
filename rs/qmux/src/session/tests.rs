@@ -1149,6 +1149,50 @@ async fn socket_rtt_window_ages_out_the_kernel_seed() {
 	assert_eq!(client.min_rtt(), Some(Duration::from_millis(90)));
 }
 
+#[tokio::test(start_paused = true)]
+async fn driver_samples_socket_rtt_before_metrics_is_called() {
+	use std::sync::atomic::{AtomicU64, Ordering};
+
+	struct Socket(AtomicU64);
+	impl crate::SocketStats for Socket {
+		fn rtt(&self) -> Option<Duration> {
+			Some(Duration::from_millis(self.0.load(Ordering::Relaxed)))
+		}
+
+		fn min_rtt(&self) -> Option<Duration> {
+			Some(Duration::from_millis(30))
+		}
+	}
+
+	let socket = Arc::new(Socket(AtomicU64::new(40)));
+	let mut quiet = config(Version::QMux02);
+	quiet.rtt_interval = None;
+	quiet.idle_timeout = None;
+	let (client, server) = tokio::io::duplex(PIPE);
+	let client = Session::connect(
+		Stream::new(client).with_socket_stats(socket.clone() as crate::SharedSocketStats),
+		quiet.clone(),
+	);
+	let server = Session::accept(Stream::new(server), quiet);
+	let (client, server) = tokio::join!(client, server);
+	let client = spawn(client.expect("client handshake"));
+	let server = spawn(server.expect("server handshake"));
+
+	// Move traffic at t=20s while RTT is 50ms, without calling metrics()/min_rtt() yet.
+	socket.0.store(50, Ordering::Relaxed);
+	tokio::time::advance(Duration::from_secs(20)).await;
+	let mut send = client.open_uni(SendOptions::default()).await.unwrap();
+	write_all(&mut send, payload(64, 1)).await;
+	send.finish().unwrap();
+	read_all(&mut server.accept_uni().await.unwrap()).await.unwrap();
+	kio::clock::sleep(crate::driver::WIRE_INTERVAL + Duration::from_millis(1)).await;
+
+	// Advance to t=65s (the t=0 30ms seed aged out, while the t=20s 50ms sample is still within 60s).
+	socket.0.store(90, Ordering::Relaxed);
+	tokio::time::advance(Duration::from_secs(45)).await;
+	assert_eq!(client.min_rtt(), Some(Duration::from_millis(50)));
+}
+
 /// Socket statistics that report a fixed round trip and note when they are dropped, as
 /// `TcpStats` closes its duplicate descriptor.
 struct Dropped {

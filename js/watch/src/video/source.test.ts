@@ -1041,6 +1041,162 @@ describe("Source viewer ceiling", () => {
 		}
 	});
 
+	it("keeps backoff failures while a stalled retry stays opening past BACKOFF_RESET", async () => {
+		const rate = new Signal<number | undefined>(3_000_000);
+		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+
+			// First abort -> failures = 1 (2s cooldown).
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			rate.set(5_000_000);
+			await clock.advance(Duration.secs(2));
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+
+			// Stay opening past cooldown + BACKOFF_RESET (2s + 12s = 14s).
+			await clock.advance(Duration.secs(13));
+			expect(source.out.track.peek()).toBe("1080p");
+
+			// Aborting the stalled retry must escalate failures to 2 (4s cooldown), not reset to 1 (2s).
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			rate.set(5_000_000);
+			await clock.advance(Duration.millis(3_999));
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1));
+			await waitFor(source.out.track, (value) => value === "1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("preserves rapid-downswitch tracking when promoted before BACKOFF_STABLE past BACKOFF_RESET", async () => {
+		const rate = new Signal<number | undefined>(3_000_000);
+		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+
+			// First abort -> failures = 1 (2s cooldown).
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			rate.set(5_000_000);
+			await clock.advance(Duration.secs(2));
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+
+			// Promoted at t=13s (just before 2s + 12s = 14s).
+			await clock.advance(Duration.secs(11));
+			source.promoted("1080p");
+
+			// Advance past t=14s (still < 6s after promotion) and trigger a rate observation before dropping.
+			await clock.advance(Duration.secs(2));
+			rate.set(5_100_000);
+			await yieldNow();
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+
+			// Rapid down-switch must still be charged (failures = 2 -> 4s cooldown).
+			rate.set(5_000_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(3_999));
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1));
+			await waitFor(source.out.track, (value) => value === "1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("keeps ABR backoff and promotion marks across a 1 px viewport resize", async () => {
+		const rate = new Signal<number | undefined>(3_000_000);
+		const target = new Signal<Target | undefined>({ width: 2000, height: 1200 });
+		const source = new Source({ broadcast: mockBroadcast(ladder()), rate, target });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			rate.set(5_000_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+
+			// A 1 px ResizeObserver update must not bypass 1080p's cooldown.
+			target.set({ width: 1999, height: 1200 });
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1_999));
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1));
+			await waitFor(source.out.track, (value) => value === "1080p");
+
+			// A 1 px resize while a promoted rendition is < BACKOFF_STABLE must not clear its promotion mark.
+			source.opening("1080p");
+			source.promoted("1080p");
+			target.set({ width: 1998, height: 1200 });
+			await yieldNow();
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("keeps ABR backoff when an intermediate pending candidate fails to decode", async () => {
+		const renditions = {
+			...ladder(),
+			"1440p": config("avc1.640028", { codedWidth: 2560, codedHeight: 1440, bitrate: 6_000_000 }),
+		};
+		const rate = new Signal<number | undefined>(3_000_000);
+		const source = new Source({ broadcast: mockBroadcast(renditions), rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+
+			// Abort 1440p so it enters a 2s cooldown.
+			rate.set(8_000_000);
+			await waitFor(source.out.track, (value) => value === "1440p");
+			source.opening("1440p");
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+
+			// With 1440p backed off, 8M selects 1080p as the next permitted upgrade.
+			rate.set(8_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			const playback = source.playback.peek();
+			if (!playback) throw new Error("missing playback identity");
+
+			// 1080p fails to decode: 1440p must still stay gated until its 2s cooldown elapses.
+			source.fail({ path: Path.from("live"), id: "1080p" }, playback, undefined);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1_999));
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1));
+			await waitFor(source.out.track, (value) => value === "1440p");
+		} finally {
+			source.close();
+		}
+	});
+
 	it("holds the last rate while it is unknown, and ranks alone before the first", async () => {
 		const rate = new Signal<number | undefined>(undefined);
 		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
