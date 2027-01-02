@@ -202,14 +202,14 @@ pub fn jwk(data: &[u8]) -> bool {
 		_ => match VerifyingSet::from_str(text) {
 			Ok(set) => {
 				for key in set.keys() {
-					let _ = encode(key);
+					let _ = encode(key.as_ref());
 				}
 				for issued in issued() {
 					if let Ok(key) = set.key(&issued.token)
 						&& key.verify_claims(&issued.token).is_ok()
 					{
 						assert_eq!(
-							material(&key),
+							material(key.as_ref()),
 							material(&keys()[issued.key]),
 							"{text} verified {}",
 							issued.token

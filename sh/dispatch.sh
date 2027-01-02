@@ -128,6 +128,9 @@ export QUEST_WORKERS
 #   fix             `just fix` runs it too; check and ci run every module.
 #   strict          Runs only under CI_STRICT (just ci / merge queue), unless
 #                   named explicitly in CHECK_MODULES; still selected by --query.
+#   pr=COMMAND      Further restrict diff runs, even on orchestration edits.
+#                   Called with the module name, except for --all and explicit
+#                   CHECK_MODULES picks. Use pr=false for full-gate checks.
 #   flake='...'     The flake.lock root inputs it reads that few modules do,
 #                   which select it, and only the modules naming them, when a
 #                   flake.lock change moves only such inputs.
@@ -143,7 +146,7 @@ export QUEST_WORKERS
 #                   flake.lock pinning its version, which can move every file's
 #                   verdict, and selects the module too. --all and modules
 #                   without it check every file.
-declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() strict=() memo=() full=() flake=() origin=()
+declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() strict=() pr=() memo=() full=() flake=() origin=()
 checks=()
 fixes=()
 module() {
@@ -162,6 +165,7 @@ module() {
             alone) solo=1 ;;
             fix) fixes+=("$name") ;;
             strict) strict[$name]=1 ;;
+            pr=*) pr[$name]=${option#pr=} ;;
             memo) memo[$name]=1 ;;
             flake=*) flake[$name]=${option#flake=} ;;
             full=*) full[$name]=${option#full=} ;;
@@ -266,6 +270,13 @@ for module in "${modules[@]}"; do
     pattern=${scope[$module]}
     if [[ -z "$all" && -n "$pattern" ]] && ! grep -qE "$pattern" "$selecting" && ! reads_moved_input "$module" && ! edited "$module"; then
         continue
+    fi
+    if [[ "$base" != --all && -v "pr[$module]" && ! -v "only[$module]" ]]; then
+        "${pr[$module]}" "$module" || {
+            [[ $? == 1 ]] && continue
+            echo "error: failed to select $module" >&2
+            exit 2
+        }
     fi
     # Selection must not depend on the tools setup has yet to install.
     if [[ -n "$query" ]]; then

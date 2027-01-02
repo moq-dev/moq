@@ -50,7 +50,7 @@ Re-verify exact file paths and hit counts against `sh/rs/error-branch.allow` on 
 
 - `python3 sh/rs/scan.py --write` and `python3 sh/rs/scan.py` (confirming 0 remaining `debt:` rows across these 6 crates)
 - `just rs fast moq-hls`, `just rs fast moq-mux`, `just rs fast moq-json`, `just rs fast moq-ffi`, `just rs fast moq-video`, `just rs fast moq-audio`, `just rs fast moq-net`
-- `just test interop --all` (required by `AGENTS.md` because `moq-ffi` and gateway `moq-hls` are modified)
+- `just test interop --changed origin/main` (required by `AGENTS.md` because `moq-ffi` and gateway `moq-hls` are modified)
 - `just ci`
 
 Public API: additive public typed outcomes on `moq-json` (`stream::AppendOutcome` / `Producer::try_append`), `moq-mux` (`Clock::capture_clamped` or `try_capture`), and any post-`cutover-rs` `moq-net` handle methods needed for `Closed`/`Denied`/`Unroutable`/`Unavailable` callers; no breaking changes or FFI ABI changes. Wire: none.

@@ -201,8 +201,12 @@ class SelectTest(unittest.TestCase):
                 env.update(CHANGED_BASE="HEAD", LOCK_SEEDS="".join(f"{seed}\n" for seed in lock_seeds))
             if strict:
                 env["CI_STRICT"] = "1"
+            # Exercise the same public recipe the isolated shard and full gate use.
+            command = ["bash", "sh/rs/select.sh", action, str(changed)]
+            if action == "minimal":
+                command = [shutil.which("just"), "rs", "minimal", "--all" if paths == ("--all",) else str(changed)]
             subprocess.run(
-                ["bash", "sh/rs/select.sh", action, str(changed)],
+                command,
                 cwd=ROOT,
                 env=env,
                 check=True,
@@ -377,8 +381,23 @@ class SelectTest(unittest.TestCase):
             return set(names)
 
         self.assertEqual(checked("rs/moq-webrtc/src/lib.rs") & {"moq-webrtc", "moq-hls"}, {"moq-webrtc"})
-        everything = checked("rs/justfile")
-        # Those Nightly's Features checks alone, and the ones a default feature gates.
+        everything = checked("--all")
+        self.assertEqual(checked("rs/justfile"), everything)
+        # Compare both passes with the full library inventory, including crates
+        # outside the fixed list that Nightly also lints and documents.
+        packages = json.loads(
+            subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT)
+        )["packages"]
+        self.assertEqual(
+            everything,
+            {
+                package["name"]
+                for package in packages
+                if package["features"]
+                and package["name"] != "workspace-features"
+                and any(set(target["kind"]) & {"lib", "rlib", "cdylib", "staticlib"} for target in package["targets"])
+            },
+        )
         shard = re.search(r"for crate in (.*); do", (ROOT / "rs/justfile").read_text()).group(1).split()
         self.assertIn("moq-hls", shard)
         self.assertLessEqual({*shard, "qmux", "moq-rtmp", "moq-tokio", "moq-webrtc"}, everything)
@@ -550,6 +569,8 @@ class SelectTest(unittest.TestCase):
         nightly = subprocess.run(
             ["just", "--show", "rs::features"], cwd=ROOT, check=True, capture_output=True, text=True
         ).stdout
+        isolated = nightly.split("isolated)", 1)[1].split(";;", 1)[0]
+        self.assertIn("run just rs minimal --all\n", isolated)
         recipes = ("net-fuzz", "media-defaults", "wasm")
         for recipe in recipes:
             self.assertIn(f"run just rs {recipe}\n", nightly)

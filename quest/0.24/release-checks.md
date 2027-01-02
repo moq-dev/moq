@@ -21,6 +21,7 @@ Prior settled decisions carried forward:
 - Decided 2026-12-15 (maintainer, `/quest-back` + `quest advise`): ✅ **Fast `main` + full `stable` gates** - keep `NVIDIA` (`just rs nvidia` on `nixos`'s `public-nvidia`) post-land on `push: [main]` with Discord `#alerts`, and make it a mandatory `release-gate` member once concurrent GPU load coexistence on `nixos` (`kixel.ai` nightly + CARLA demo container) is verified per [GPU CI](/quest/0.24/gpu-ci.md) (this quest does not wait on [GPU CI](/quest/0.24/gpu-ci.md) to land the rest of `release-gate`).
 - Decided 2026-12-21 (maintainer): ✅ closed first GHA-only attempt [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) to target Quest's shared `main`/`stable` flow; use the closed branch as reference for moq's `quest/0/` guard and publisher split.
 - Decided 2026-12-26 (maintainer): ✅ Instructions (`instructions.yml`) is no longer a release-gate member and stays a `batch`-tier signal suite in [nightly batch](/quest/0.24/nightly-batch.md) (after `quest/0.24/batch-count.md` and `release-count.md` were dropped).
+- Decided 2027-01-01 (maintainer, [CI tiers](https://github.com/moq-dev/moq/pull/15222)): ✅ Carry full Biome, fallow (`js dead-code`) and `rs minimal --all` (Features `isolated`, without the workspace-hack) into `release-gate`. Until this cutover the `release` queue's `just gate` still runs all Kani suites and Rattle Miri, and Weekly release's `just gate -proofs` still runs Rattle Miri. Exclude both weekly signals when porting Gate.
 
 ### Split between Quest's `stable` `release-gate` tier and moq's GHA publishers
 
@@ -40,7 +41,7 @@ Membership rule: **every suite currently run by Nightly and Weekly release** (`.
 - Interop, `quic-interop`, and `ietf-conformance`: Interop never gates.
 - Smoke: tests already-published registries and other implementations.
 - Emulated legs: `android / Android emulator` (KVM x86_64 AVD) and `runner-vm / check` (NixOS qemu VM test).
-- Weekly/batch signal-only suites in [nightly batch](/quest/0.24/nightly-batch.md): TLA+, Audio quality, miri, fuzz, benches and Benchmark site, `test route-bench`, `test steady`, Rust/JS coverage, mesh replays, Instructions (`batch` tier), shipping sizes, and OSS scanner build (`cache.yml`).
+- Weekly/batch signal-only suites in [nightly batch](/quest/0.24/nightly-batch.md): TLA+, Audio quality, Kani, Miri (including `rattle-rust miri`), fuzz, benches and Benchmark site, `test route-bench`, `test steady`, Rust/JS coverage, mesh replays, Instructions (`batch` tier), shipping sizes, and OSS scanner build (`cache.yml`).
 
 **Kept by moq in GitHub Actions (strictly for publishing + `quest/0/` guard):**
 

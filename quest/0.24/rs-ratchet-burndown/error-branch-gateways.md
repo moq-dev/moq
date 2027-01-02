@@ -50,7 +50,7 @@ Re-verify exact file paths and hit counts against `sh/rs/error-branch.allow` on 
 
 - `python3 sh/rs/scan.py --write` and `python3 sh/rs/scan.py` (confirming 0 remaining `debt:` rows across these 5 crates in `0.24` `phase = "breaking"`, or 0 non-deprecated `debt:` rows if executed in `additive`)
 - `just rs fast moq-srt`, `just rs fast moq-rtsp`, `just rs fast moq-cli`, `just rs fast moq-webrtc`, `just rs fast moq-transcode`, `just rs fast moq-gst`
-- `just test interop --all` (required by `AGENTS.md` for gateway changes)
+- `just test interop --changed origin/main` (required by `AGENTS.md` for gateway changes)
 - `just ci`
 
 Public API: additive public typed outcomes on `moq-rtsp` (`PullOutcome` / `Client::pull_outcome`, consumed by `rs/moq-cli/src/rtsp.rs`), `moq-mux` (importer decode outcome for `moq-gst`), and any post-`cutover-rs` `moq-net`/`moq-mux` lookup/follow outcome needed by `moq-srt`/`moq-transcode`/`moq-gst`; deleting `moq_rtsp::Error::is_final` when executed in `0.24` `phase = "breaking"` (mark PR title `!` and document in `## Impact`), or deprecating it for `remove-deprecated-apis.md` if run in `additive`. Wire: none.

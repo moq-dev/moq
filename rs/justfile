@@ -73,8 +73,8 @@ doc-changed $LIST:
 lint-targets-changed $LIST:
     sh/rs/select.sh lint-targets "$LIST"
 
-# Check each library crate a changed-file list reaches alone, without its default features.
-minimal-changed $LIST:
+# Check each library alone without its default features, given --all or a changed-file list.
+minimal $LIST:
     sh/rs/select.sh minimal "$LIST"
 
 # Like `check-test`, but only the crates in a changed-file list plus their dependents.
@@ -275,7 +275,9 @@ features *shards:
         case $shard in
             isolated)
                 run bash sh/local.sh bash sh/rs/net-tree.sh
-                # Each library alone, since a sibling or a test can supply a feature it needs.
+                # Every library with features, both alone and with its test targets.
+                run just rs minimal --all
+                # Also run Clippy and rustdoc on these libraries in isolation.
                 for crate in kio kixel-net moq-net moq-json hang moq-stats moq-mux moq-auth moq-hls; do
                     run env CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER="$(command -v clippy-driver)" bash sh/local.sh cargo check --locked --manifest-path "rs/$crate/Cargo.toml" --no-default-features --lib
                     run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --manifest-path "rs/$crate/Cargo.toml" --no-deps

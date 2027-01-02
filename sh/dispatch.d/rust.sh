@@ -22,8 +22,8 @@ module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(
 module rs_doc "${scope[rs]}" tools='cargo jq python3' compiles=check lane=rust parallel=rs_doc strict memo
 module rs_lint_targets "${scope[rs]}" tools='cargo jq python3' compiles=check lane=rust parallel=rs_lint_targets memo
 # Each selected library crate alone with `--no-default-features`, its tests included, which a workspace build hides by
-# unifying features. Strict, as each crate rebuilds its dependencies in a shape of its own.
-module rs_minimal "${scope[rs]}" tools='cargo jq python3' compiles=check lane=rust parallel=rs_minimal strict memo
+# unifying features. Nightly's isolated shard and the full gate cover every library.
+module rs_minimal "${scope[rs]}" tools='cargo jq python3' compiles=check lane=rust parallel=rs_minimal strict pr=false memo
 # Compile the Rust guide and README fences against the local crates, sharing Cargo's target.
 # A crate change can break a fence too, but selecting every rs/ diff cost the
 # queue a minute each; Weekly release's `just gate` catches that drift.
@@ -70,21 +70,22 @@ module coverage_tables '^(rs/|\.claude/skills/verify-|sh/coverage-tables\.py$)' 
 # the test phase enforces the remaining clippy checks in its existing build.
 check_rs() { if [[ "$rs_list" == --all ]]; then run just rs lint-changed "$rs_list"; else MOQ_CHANGED_FILES="$rs_list" run just rs lint-changed "$rs_list"; fi; }
 check_rs_target() {
+    local target=${1%-changed}
     if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-        CARGO_TARGET_DIR="$PWD/target/check-$1" run just rs "$1-changed" "$rs_list"
+        CARGO_TARGET_DIR="$PWD/target/check-$target" run just rs "$1" "$rs_list"
     elif [[ -n "${CHECK_PARALLEL_RUST:-}" ]]; then
         # The phase runs in its own shell. Remove only this run's target when it exits.
         # mbx may have evicted the directory behind the target symlink.
         mkdir -p "$(realpath -m "$PWD/target")"
-        check_target=$(mktemp -d "$PWD/target/check-$1.XXXXXX")
+        check_target=$(mktemp -d "$PWD/target/check-$target.XXXXXX")
         trap 'rm -rf "$check_target"' EXIT
-        CARGO_TARGET_DIR="$check_target" run just rs "$1-changed" "$rs_list"
+        CARGO_TARGET_DIR="$check_target" run just rs "$1" "$rs_list"
     else
-        run just rs "$1-changed" "$rs_list"
+        run just rs "$1" "$rs_list"
     fi
 }
-check_rs_doc() { check_rs_target doc; }
-check_rs_lint_targets() { check_rs_target lint-targets; }
+check_rs_doc() { check_rs_target doc-changed; }
+check_rs_lint_targets() { check_rs_target lint-targets-changed; }
 check_rs_minimal() { check_rs_target minimal; }
 test_rs() { run just rs test-changed "$rs_list"; }
 fix_rs() { run just rs fix-changed "$rs_list"; }
