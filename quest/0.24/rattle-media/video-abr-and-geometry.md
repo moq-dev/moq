@@ -4,7 +4,7 @@
 
 Move `rs/moq-video`'s pure rate/resolution adaptation, frame-geometry, and color/pixel-pipeline math (bitrate/target-latency/resolution ABR controller, rotation/crop/aspect/resize filter planning, HDR-to-SDR tone-map math, and software YUV/resize orchestration over `kodecs-yuv`) into a proven `#![never_panics]` `#![total]` native Rattle crate (`rattle/moq_video_math`), emitting `rs/moq-video` via `snek`/`mir2rs` (`snek rs materialize` / `snek rs verify-package`) and deleting the superseded Rust math/scaler logic.
 
-Non-goals: encode/decode session lifecycles and backend selection (split into parallel [video-pipeline-lifecycle.md](/quest/0.24/rattle-media/video-pipeline-lifecycle.md)); removing Vulkan/CUDA/ObjC/Win32/PipeWire Rust driver wrappers here (handled in [native-audio-video-foreign-shims.md](/quest/parked/rattle-native-exit/native-audio-video-foreign-shims.md)); breaking `rs/moq-video` public APIs.
+Non-goals: encode/decode session lifecycles and backend selection (split into parallel [video-encode-pipeline.md](/quest/0.24/rattle-media/video-encode-pipeline.md) and [video-decode-pipeline.md](/quest/0.24/rattle-media/video-decode-pipeline.md)); removing Vulkan/CUDA/ObjC/Win32/PipeWire Rust driver wrappers here (handled in [native-audio-video-foreign-shims.md](/quest/parked/rattle-native-exit/native-audio-video-foreign-shims.md)); breaking `rs/moq-video` public APIs.
 
 ## Plan
 
@@ -28,7 +28,8 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Rewrite moq-video encode/decode pipeline lifecycle and recovery cores in native Rattle](/quest/0.24/rattle-media/video-pipeline-lifecycle.md) - sibling `moq-video` pipeline lifecycle migration
+- [Rewrite moq-video encode pipeline lifecycle and queue scheduling in native Rattle](/quest/0.24/rattle-media/video-encode-pipeline.md) - sibling `moq-video` encode lifecycle migration
+- [Rewrite moq-video decode pipeline lifecycle and picture-loss recovery in native Rattle](/quest/0.24/rattle-media/video-decode-pipeline.md) - sibling `moq-video` decode lifecycle migration
 - [Replace Rust OS/GPU/audio FFI shells in moq-audio and moq-video with native Rattle foreign shims](/quest/parked/rattle-native-exit/native-audio-video-foreign-shims.md) - retires remaining Vulkan/CUDA/ObjC/Win32/PipeWire Rust driver wrappers
 
 ## Hosts

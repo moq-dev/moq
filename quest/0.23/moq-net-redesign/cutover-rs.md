@@ -73,6 +73,7 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 ## Required
 
 - [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) - liveness, peer-bound, wakeup, and slab-leak fixes before cutover
+- [Reroute moq_host fetches on parts.ticket wakeups and formalize Feed Start::Position end contract](/quest/0.23/moq-net-redesign/rattle-failover-fetch-reroute.md) - fixes stranded known-upstream fetches on penalized peers and formalizes `Feed` `Start::Position` end handling before cutover
 
 ## Closes
 

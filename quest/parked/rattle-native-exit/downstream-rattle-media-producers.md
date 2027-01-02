@@ -2,7 +2,7 @@
 
 ## Goal
 
-Expose curated, pinned native Rattle `[external]` media producer interfaces on `rattle/moq_video_{pipeline,io}` (Vulkan opaque-FD + timeline-semaphore NVENC/RADV hardware H.264 encode with fail-closed capability detection and catalog probing, plus encoder-agnostic software H.264 encode preferring `kodecs-h264` over OpenH264) and `rattle/moq_audio_core` (Opus encode with resampling and `reanchor`/`discontinuity`), avoiding an unsafe C ABI hop in `moq-ffi`, and prove one measured vertical slice from an isolated downstream `[c]` staticlib and standalone native binary under ASan/TSan (covering device-loss, wrong-device, double-close, cancellation, and Rust-vs-Rattle output/timestamp parity).
+Expose curated, pinned native Rattle `[external]` media producer interfaces on `rattle/moq_video_{encode,io}` (Vulkan opaque-FD + timeline-semaphore NVENC/RADV hardware H.264 encode with fail-closed capability detection and catalog probing, plus encoder-agnostic software H.264 encode preferring `kodecs-h264` over OpenH264) and `rattle/moq_audio_{bus,dsp}` (Opus encode with resampling and `reanchor`/`discontinuity`), avoiding an unsafe C ABI hop in `moq-ffi`, and prove one measured vertical slice from an isolated downstream `[c]` staticlib and standalone native binary under ASan/TSan (covering device-loss, wrong-device, double-close, cancellation, and Rust-vs-Rattle output/timestamp parity).
 
 Non-goals: mirroring `rs/moq-video` or `rs/moq-audio` internals wholesale over a hand-written C ABI in `rs/moq-ffi`; duplicating hardware or software codecs owned by `moq-dev/kodecs`; retiring the existing Rust `moq-video`/`moq-audio` crates before downstream packaged integrations pass; migrating `moq-dev/demos` itself.
 
@@ -21,16 +21,16 @@ Decided 2027-01-01 (maintainer, `/quest-import` of `#15202`): ✅ plan `[M]` in 
 
 ### Steps
 
-1. **Curated video producer `[external]` interface (`rattle/moq_video_{pipeline,io}`):**
+1. **Curated video producer `[external]` interface (`rattle/moq_video_{encode,io}`):**
    - Define opaque slot/timeline/fence handles with explicit allocator/free, device/driver UUID affinity, layout/stride/timescale ownership, and single-reader contracts matching `rs/moq-video/src/frame/vulkan.rs:17-429`.
    - Expose hardware Vulkan opaque-FD + timeline-semaphore H.264 encode (NVENC and Vulkan Video / RADV via `kodecs-{nvenc,vkvideo}`) and catalog rendition probing with explicit, fail-closed capability detection (reject unimportable handles or mismatched devices loudly rather than silently falling back).
    - Expose encoder-agnostic software H.264 encode (preferring `kodecs-h264`, with optional OpenH264 backend where enabled) for CPU RGBA/YUV frame publishing.
-2. **Curated audio producer `[external]` interface (`rattle/moq_audio_core`):**
+2. **Curated audio producer `[external]` interface (`rattle/moq_audio_{bus,dsp}`):**
    - Expose PCM-to-Opus publishing with channel remix, sample-rate resampling, and explicit `reanchor` and `discontinuity` semantics matching `rs/moq-audio/src/encode/producer.rs:105-1133`.
 3. **Measured vertical slice and sanitizer/parity proof:**
-   - Build and test one isolated downstream native Rattle `[c]` staticlib (modeling `libgpu_bridge.a` linked into a C++17 host) and one standalone native Rattle publisher binary (modeling `rattle/boy`) consuming only the pinned `[external]` producer interfaces (zero Rust `moq-video`/`moq-audio`/`ash`).
+   - Build and test one isolated downstream native Rattle `[c]` staticlib (linked into a C++17 host) and one standalone native Rattle publisher binary consuming only the pinned `[external]` producer interfaces (zero Rust `moq-video`/`moq-audio`/`ash`).
    - Run under ASan and TSan covering: GPU reset / device-loss teardown, wrong-device UUID rejection, idempotent double-close, mid-encode cancellation, and Rust-vs-Rattle encoded output and timestamp parity.
-   - Document the proven (Rattle MIR core) vs tested (Vulkan/NVENC/RADV/codec foreign shims) trust boundary and run `snek prove --check`, `just test interop --all`, and `just ci`.
+   - Document the proven (Rattle MIR core) vs tested (Vulkan/NVENC/RADV/codec foreign shims) trust boundary and run `snek prove --check`, `just test interop --changed origin/main`, and `just ci`.
 
 Public API: additive (curated native Rattle `[external]` media producer interfaces). Wire: none.
 
@@ -40,6 +40,7 @@ Public API: additive (curated native Rattle `[external]` media producer interfac
 
 ## Required
 
+- [Rewrite moq-watch, moq-publish, moq-transcode, moq-audio, and moq-video cores in native Rattle](/quest/0.24/rattle-media/README.md) - `0.24` pure Rattle audio and video cores
 - [Replace Rust OS/GPU/audio FFI shells in moq-audio and moq-video with native Rattle foreign shims](/quest/parked/rattle-native-exit/native-audio-video-foreign-shims.md) - establishes native Rattle `moq_video_io` and `moq_audio_io` foreign shims over `kodecs-*`
 
 ## Waiting
@@ -53,7 +54,6 @@ Public API: additive (curated native Rattle `[external]` media producer interfac
 ## Related
 
 - [Expose a curated native Rattle client runtime facade for downstream binaries](/quest/parked/rattle-native-exit/downstream-rattle-client-runtime.md) - sibling client runtime facade consumed alongside these media producers
-- [Rewrite moq-watch, moq-publish, moq-transcode, moq-audio, and moq-video cores in native Rattle](/quest/0.24/rattle-media/README.md) - `0.24` pure Rattle audio and video cores
 - [Migrate moq-ffi off UniFFI to snek ffi v2](/quest/parked/snek-ffi-v2.md) - separate FFI binding generator migration
 - [Expose zero-copy Windows D3D11 and Linux DMA-BUF decoded surfaces in moq-ffi](/quest/0.23.x/ffi-desktop-gpu-surfaces.md) - decoded-surface FFI boundary for reference
 - [moq-dev/demos#190](https://github.com/moq-dev/demos/pull/190) - downstream zero-Rust Rattle consumer plan

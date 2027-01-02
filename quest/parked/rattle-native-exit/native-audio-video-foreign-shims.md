@@ -14,7 +14,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` full off-Rust Rattle/snek roadmap)
 
 1. **Audio device `[foreign]` shims (`rattle/moq_audio_io`):**
    - Wire Linux audio directly onto `moq-dev/kodecs`'s native-Rattle `kodecs-alsa` and `kodecs-pipewire` (`[external]` Rattle deps).
-   - Replace `cpal` and `objc2-*` Rust wrappers on macOS/iOS (CoreAudio/ScreenCaptureKit), Windows (WASAPI), and Android (AAudio) with minimal, audited C/ObjC/COM `[foreign]` shims + runtime `dlopen`/`dlsym` (`kixel-ai/rattle#240`, `#241`, `kixel-ai/snek#959`) feeding `rattle/moq_audio_core`'s lock-free ring.
+   - Replace `cpal` and `objc2-*` Rust wrappers on macOS/iOS (CoreAudio/ScreenCaptureKit), Windows (WASAPI), and Android (AAudio) with minimal, audited C/ObjC/COM `[foreign]` shims + runtime `dlopen`/`dlsym` (`kixel-ai/rattle#240`, `#241`, `kixel-ai/snek#959`) feeding `rattle/moq_audio_bus`'s lock-free ring.
 2. **Video GPU/capture/render `[foreign]` shims (`rattle/moq_video_io`):**
    - Consume `kodecs-{nvenc,vaapi,v4l,vkvideo,videotoolbox,mediafoundation,mediacodec}` directly from Rattle, and replace remaining `ash`, `cudarc`, `objc2*`, `ashpd`, and `libloading` Rust capture/render shells with thin `[foreign]` runtime-loaded C/ObjC/COM shims.
 3. **Materialized `crates.io` support & cross-platform verification:**
@@ -32,7 +32,7 @@ Public API: none (published `crates.io` crates continue via `mir2rs`). Wire: non
 - kixel-ai/rattle: land `extern "C" fn` callbacks (`#239`), C FFI primitives (`union`, `extern "system"`, fn-ptrs, volatile, `#240`), and multi-OS `#[cfg(target_os)]` / `ioctl` / `mmap` / `dlopen` (`#241`). Check that `#239`, `#240`, and `#241` are closed and pinned in `snek.toml`.
 - kixel-ai/snek: land `mir2rs` `[foreign]` / platform-gated shims in materialized packages (`#932`) and hosted `dlopen`/`dlsym` (`#959`). Check that `#932` and `#959` are closed and published in the pinned `snek` release.
 
-## Related
+## Required
 
 - [Rewrite moq-watch, moq-publish, moq-transcode, moq-audio, and moq-video cores in native Rattle](/quest/0.24/rattle-media/README.md) - `0.24` pure Rattle audio/video cores that these shims drive
 

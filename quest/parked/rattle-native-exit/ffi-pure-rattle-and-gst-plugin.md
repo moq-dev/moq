@@ -16,11 +16,11 @@ Decided 2027-01-01 (maintainer, `/quest-plan` full off-Rust Rattle/snek roadmap)
 ### Steps
 
 1. **Pure-Rattle async `moq-ffi` driver (`Stage 3`):**
-   - Replace the linked Rust `moq-tokio` / `moq-audio` / `moq-video` `staticlib` from [snek-ffi-v2.md](/quest/parked/snek-ffi-v2.md) with an embedded native Rattle worker/event-loop thread (`kixel-ai/snek#929`, `#962`) calling native Rattle `kuic`, `moq_host`, `moq_watch`, `moq_publish`, and `rattle/moq_{audio,video}_{core,io}` (plus `rind-c` TLS).
+   - Replace the linked Rust `moq-tokio` / `moq-audio` / `moq-video` `staticlib` from [snek-ffi-v2.md](/quest/parked/snek-ffi-v2.md) with an embedded native Rattle worker/event-loop thread (`kixel-ai/snek#929`, `#962`) calling native Rattle `kuic`, `moq_host`, `moq_watch`, `moq_publish`, `rattle/moq_audio_{bus,dsp,io}`, and `rattle/moq_video_{math,encode,decode,io}` (plus `rind-c` TLS).
    - Preserve every carried-over `snek-ffi-v2.md` invariant (`asyncio` running-loop preference, `py/moq-ffi/tests/test_fork.py` post-`fork` safety, Android API 26+ AARs/symbols, single-invocation C callbacks, zero-copy reads) and migrate `rs/moq-android-test` onto the `snek ffi` Kotlin/Android test suite, deleting `rs/moq-android-test` and Rust `rs/moq-ffi` driver code.
 2. **Native Rattle GStreamer plugin (`rattle/moq_gst`):**
    - Rewrite `rs/moq-gst`'s pad/caps/timestamp/buffer/state-machine logic in `#![never_panics]` `#![total]` Rattle (`rattle/moq_gst`), exporting `GST_PLUGIN_DEFINE` / element C-ABI symbols directly via `mir2llvm` + `kixel-ai/snek#962` against runtime-loaded/linked `libgstreamer-1.0` (`kixel-ai/rattle#239`–`#241`), passing `rs/moq-gst/smoke.sh` and deleting `rs/moq-gst` and `gstreamer-rs`.
-3. **Verify:** Run `snek prove --check`, `just py check`, `just py pytest`, `just cpp check`, `just c check`, `just go check`, `just kt check`, GStreamer `smoke.sh`, `just test interop --all`, and `just ci`.
+3. **Verify:** Run `snek prove --check`, `just py check`, `just py pytest`, `just cpp check`, `just c check`, `just go check`, `just kt check`, GStreamer `smoke.sh`, `just test interop --changed origin/main`, and `just ci`.
 
 Public API: none (FFI and GStreamer element interfaces preserved). Wire: none.
 
@@ -36,11 +36,12 @@ Public API: none (FFI and GStreamer element interfaces preserved). Wire: none.
 ## Required
 
 - [Migrate moq-ffi off UniFFI to snek ffi v2](/quest/parked/snek-ffi-v2.md) - completes Stage 1–2 migration off UniFFI before retiring the transitional Rust `staticlib` driver in Stage 3
+- [Rewrite moq-watch, moq-publish, moq-transcode, moq-audio, and moq-video cores in native Rattle](/quest/0.24/rattle-media/README.md) - provides the `0.24` native Rattle media cores consumed by pure-Rattle `moq-ffi`
+- [Replace Rust OS/GPU/audio FFI shells in moq-audio and moq-video with native Rattle foreign shims](/quest/parked/rattle-native-exit/native-audio-video-foreign-shims.md) - removes Rust hardware/OS drivers linked into `moq-ffi`
 
 ## Related
 
 - [Retire the hand-written libmoq crate](/quest/parked/c-retire.md) - retires `rs/libmoq` once generated `moq-c` publishes
-- [Replace Rust OS/GPU/audio FFI shells in moq-audio and moq-video with native Rattle foreign shims](/quest/parked/rattle-native-exit/native-audio-video-foreign-shims.md) - removes Rust hardware/OS drivers linked into `moq-ffi`
 
 ## Hosts
 

@@ -17,7 +17,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` full off-Rust Rattle/snek roadmap)
 2. **Native Rattle `moq` CLI binary:**
    - Assemble `rattle/moq_cli_bin` over all canonical Rattle crates (`moq_host`, `moq_reconnect`, `moq_auth`, `moq_mux_*`, `moq_hls_*`, `moq_archive`, `moq_webrtc`, `moq_rtmp`, `moq_rtsp`, `moq_srt`, `moq_watch`, `moq_publish`, `moq_transcode`, `moq_audio_*`, `moq_video_*`, `moq_stats`, `moq_cli_core`) and `[external]` `moq-dev/kuic` + `moq-dev/kodecs`, replacing `clap`, `tokio`, and the remaining Tokio TCP/UDP socket loops in `moq-{rtmp,rtsp,srt}` with native Rattle event loops (`epoll`/`io_uring` on Linux, `kqueue` on macOS, Winsock2/IOCP on Windows).
    - Wire release binary packaging (`moq.sh`, Nix flake via `kixel-ai/snek#956`, GitHub Release tarballs/zips across Linux/macOS/Windows) and delete the Rust `rs/moq-cli` binary shell.
-3. **Verify:** Run `snek prove --check`, `just test interop --all`, `moq-cli` integration & docs tests (`docs_test.rs`, `listen_test.rs`), cross-platform CI (`platform.yml` Linux/macOS/Windows), and `just ci`.
+3. **Verify:** Run `snek prove --check`, `just test interop --changed origin/main`, `moq-cli` integration & docs tests (`docs_test.rs`, `listen_test.rs`), cross-platform CI (`platform.yml` Linux/macOS/Windows), and `just ci`.
 
 Public API: none (CLI interface, flags, and JSON output preserved). Wire: none.
 
@@ -31,10 +31,11 @@ Public API: none (CLI interface, flags, and JSON output preserved). Wire: none.
 - kixel-ai/snek: land 32-bit `armv7` hosted adoption (`quest/m21/adopt-32bit-stdlib-proofs.md`), hosted Linux/macOS networking syscalls (`#955`), Windows hosted runtime + UDP offload shims (`#961`), CLI arg parsing (`#957`), and Nix packaging (`#956`). Check that `#955`, `#956`, `#957`, `#961`, and `adopt-32bit-stdlib-proofs.md` are completed and published in the pinned `snek` release.
 - moq-dev/web-transport: land native Rattle `kuic`, `kuic-sock`, `kio`, and `kuic-crypto` (`moq-dev/web-transport#755`–`#757`). Check that `#755`–`#757` are closed.
 
-## Related
+## Required
 
 - [Rewrite moq-shaper, moq-bench, and moq-cli pure cores in native Rattle](/quest/0.24/rattle-relay-and-client-cores/cli-parsers-and-shaper-core.md) - `0.24` pure Rattle cores for these binaries
 - [Rewrite moq-rtmp, moq-rtsp, and moq-srt bridge state machines in native Rattle](/quest/0.24/rattle-gateways/rtmp-rtsp-srt-bridges.md) - gateway Rattle bridges linked directly into the native `moq` CLI
+- [Extract kuic stack into moq-dev/kuic (renamed from moq-dev/web-transport)](/quest/0.24/extract-kuic-repo/README.md) - establishes the upstream `moq-dev/kuic` transport repository
 
 ## Hosts
 

@@ -31,7 +31,7 @@ Public API: initial releases of `kuic-crypto`, `kuic-tokio`, `kuic-uring`, and `
 
 ## Waiting
 
-- Maintainer (action): rename `moq-dev/web-transport` to `moq-dev/kuic` on GitHub (preserving stars, forks, and URL redirects), update `repo-settings` in `dotfiles` (`moq-dev/web-transport` -> `moq-dev/kuic`), and ensure `moq-dev/kuic`'s crates.io and npm publish credentials have permission to publish the moved/new packages (`kio`, `kio-macros`, `kuic-crypto`, `kongest`, `kuic-sock`, `kuic`, `kuic-tokio`, `kuic-uring`, `web-transport-kuic`, `qmux`, `@moq/clock`, `@moq/qmux`). Verify with `gh repo view moq-dev/kuic --json name,url`.
+- Maintainer (action): rename `moq-dev/web-transport` to `moq-dev/kuic` on GitHub (preserving stars, forks, and URL redirects), update repository settings/rulesets (`moq-dev/web-transport` -> `moq-dev/kuic`), and ensure `moq-dev/kuic`'s crates.io and npm publish credentials have permission to publish the moved/new packages (`kio`, `kio-macros`, `kuic-crypto`, `kongest`, `kuic-sock`, `kuic`, `kuic-tokio`, `kuic-uring`, `web-transport-kuic`, `qmux`, `@moq/clock`, `@moq/qmux`). Verify with `gh repo view moq-dev/kuic --json name,url`.
 
 ## Required
 

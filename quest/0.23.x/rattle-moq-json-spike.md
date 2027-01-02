@@ -33,7 +33,7 @@ Updated 2027-01-01 (maintainer, `/quest-plan` full off-Rust Rattle/snek roadmap)
 ### What to benchmark and audit
 
 1. **Side-by-side Rust benchmark (`rs/moq-json/benches/`):**
-   - Compile `kixel-ai/snek`'s 4 crates via `snek rs emit` in a local spike harness and benchmark them side-by-side against `origin/main` `rs/moq-json` across `codec`, `allocations`, `table`, and `window`.
+   - Compile `kixel-ai/snek`'s 4 crates via `snek rs emit` and benchmark them side-by-side against `origin/main` `rs/moq-json` across `codec`, `allocations`, `table`, and `window`.
    - Measure instruction counts, allocations, and throughput on small-delta updates over large documents as well as full snapshots and window streams, and test whether an updated patcher eliminates the flat-block delta copy regression without blowing up proof complexity.
 2. **Post-pin semantic, error-path, and parity audit:**
    - Quantify the concrete work and proof surface required to close all post-`b4a2b70402` drift (`#14751`, `#14763`, `#13868`, `#13733`, `#13691`, `#13683`, `serde_path_to_error`, and `max_size` vs `max_block`) without introducing any new distinct-keys-per-object limit that silently narrows accepted inputs.

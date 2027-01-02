@@ -11,7 +11,7 @@ Non-goals: moving files out of `moq-dev/moq` yet; adding extra high-level conven
 Because the epic [README](/quest/0.24/extract-kuic-repo/README.md) requires [quic-sansio-driver](/quest/0.23.x/quic-sansio-driver.md), [quic-multipath](/quest/0.23.x/quic-multipath/README.md), and [relay-fast-path](/quest/0.23.x/relay-fast-path/README.md), inspect the landed post-`0.23.x` driver layout first:
 
 1. **Ensure `rs/kuic` itself has zero `kixel-net` or `moq-net` dependencies**:
-   - If [quic-sansio-driver](/quest/0.23.x/quic-sansio-driver.md) landed a `kixel_net::transport::poll::Session` adapter behind a `transport`/`kixel-net` feature inside `rs/kuic`, move that `kixel-net` adapter out of `rs/kuic` into a `moq`-side crate (e.g., `rs/moq-tokio` or a thin runtime-free `moq`-side adapter crate for `moq-net` / `kixel-ai/rust2`), and expose `web-transport-trait` inside `kuic` / `web-transport-kuic` instead.
+   - If [quic-sansio-driver](/quest/0.23.x/quic-sansio-driver.md) landed a `kixel_net::transport::poll::Session` adapter behind a `transport`/`kixel-net` feature inside `rs/kuic`, move that `kixel-net` adapter out of `rs/kuic` into a `moq`-side crate (e.g., `rs/moq-tokio` or a thin runtime-free `moq`-side adapter crate for `moq-net`), and expose `web-transport-trait` inside `kuic` / `web-transport-kuic` instead.
    - Verify `cargo tree -p kuic --all-features` has zero `kixel-net` or `moq-net` dependencies (only `kio`, `kongest`, and `moq-crypto` from the workspace).
 2. **Decouple Tokio QUIC driver (`rs/moq-tokio/src/quic/driver/`) for `kuic-tokio`**:
    - Remove remaining `crate::` ties inside `quic::driver` (`crate::runtime::Spawner`, `crate::runtime::udp_socket`, `crate::panic::isolate`, `crate::quic::Metrics`, `crate::server::RemoteAddr`, `crate::crypto::Sha256`) by moving the small runtime/metrics/socket helpers into the driver boundary and taking crypto primitives from `moq-crypto` (soon `kuic-crypto`).
@@ -22,7 +22,7 @@ Because the epic [README](/quest/0.24/extract-kuic-repo/README.md) requires [qui
 4. **Decouple generic `io_uring` QUIC/WebTransport engine (`rs/moq-uring/src/`) for `kuic-uring`**:
    - Split the `moq_net::transport::poll::*`, `moq_net::transport::{Wire, Probe, ReceiveWindow, Metrics, CloseKind}`, `moq_net::bandwidth::Rate`, and `moq_net::server::DEFAULT_TIMEOUT` glue out of `rs/moq-uring/src/quic/` into a thin MoQ adapter layer.
    - Confirm the generic `io_uring` `Worker`, `Timer`, `udp::Socket`, `quic::{Endpoint, Connection}`, and `quic::web` core compiles with zero `moq-net` or `kixel-net` dependencies (only `kio`, `kuic`, `kuic-sock`, `kongest`, `moq-crypto`, `io-uring`, `web-transport-proto`, and `web-transport-trait`).
-5. **Verify**: run `cargo tree -p kuic --all-features`, `just rs fast kuic`, `just rs fast moq-tokio`, `just rs fast moq-uring`, `just rs fast moq-relay`, `just test interop --all`, and `just ci`.
+5. **Verify**: run `cargo tree -p kuic --all-features`, `just rs fast kuic`, `just rs fast moq-tokio`, `just rs fast moq-uring`, `just rs fast moq-relay`, `just test interop --changed origin/main`, and `just ci`.
 
 Public API: additive/internal prep in `0.24` (preserving `moq-tokio` and `moq-uring`'s MoQ session behavior). Wire: none.
 

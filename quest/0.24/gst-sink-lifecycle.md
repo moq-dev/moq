@@ -10,7 +10,7 @@ Non-goals: modeling GStreamer pad scheduling, media negotiation/encoding, or rea
 
 Imported 2027-01-01 from [moq-dev/moq#15196](https://github.com/moq-dev/moq/issues/15196).
 
-Decided 2027-01-01 (maintainer, `/quest-import` of `#15196`): ✅ plan `[S]` in `quest/0.24/kla-non-core/` so production and `klaw` share one pure Rust state-transition core for `moq-gst`'s sink generation lifecycle (rejected: writing a disconnected model that drifts from `imp.rs`/`session.rs`; skipping `klaw` until the parked Rattle GStreamer rewrite).
+Decided 2027-01-01 (maintainer, `/quest-import` of `#15196`) and promoted 2027-01-02 (maintainer, 24h PR audit `/quest-plan`): ✅ keep `[S]` directly in `quest/0.24/` (retiring the former `kla-non-core/` epic after `transcode-lifecycle.md` moved to `0.24/rattle-media/transcode-core.md`) so production and `klaw` share one pure Rust state-transition core for `moq-gst`'s sink generation lifecycle until `parked/rattle-native-exit/ffi-pure-rattle-and-gst-plugin.md`.
 
 ### Verified locations on `origin/main`
 

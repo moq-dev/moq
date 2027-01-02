@@ -6,7 +6,7 @@ Patch-safe additive work for the `0.22` line (no public API breaks and no
 frozen wire changes; strictly additive, opt-in default-off unpublished `-wip`
 wire foundations such as the Rust `kixel-00-wip` MVP may land here): downstream
 additive features, scale, telemetry, peripherals, remaining hardening, parser
-fuzzing, secondary verification waves (`kla-non-core`, `kuic-cc-sim`,
+fuzzing, secondary verification waves (`kuic-cc-sim`,
 `ts-verify`), video quality, agent guardrails, and
 relay/transport performance (core verification proofs and sim/replay/soak/TSan
 hardening promoted to [0.22.0](/quest/0.22.0/README.md) on 2026-12-12).
