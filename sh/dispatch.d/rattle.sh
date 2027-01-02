@@ -54,7 +54,9 @@ check_rattle() {
 
 # Linux only. Locally each harness is a task of quest.toml's, since a cached pass must not cover one that did not run,
 # and `memo` holds while quest caches no Cargo task here (it refuses .cargo/config.toml's `include`).
-module rattle_miri '^rattle/' full="$rattle_inputs"'|^(snek\.toml|rattle/build\.rs|sh/rattle-rust\.sh)$' \
+# Keep this out of full=, which would run one aggregate task instead of the per-harness tasks.
+rattle_miri_full="$rattle_inputs"'|^(snek\.toml|rattle/build\.rs|sh/rattle-rust\.sh)$'
+module rattle_miri "^rattle/|$rattle_miri_full" \
     tools='snek cargo nix python3' flake=rattle2 compiles=check strict pr=false memo
 
 check_rattle_miri() {
@@ -63,7 +65,8 @@ check_rattle_miri() {
         return
     fi
     local crates=() crate harnesses only=()
-    if ! whole rattle_miri && ! reads_moved_input rattle_miri; then
+    if [[ -z "$all" ]] && ! reads_moved_input rattle_miri && ! edited rattle_miri &&
+        ! grep -qE "$rattle_miri_full" "$selecting"; then
         rattle_crates
         if ((${#crates[@]} == 0)); then
             say "rattle_miri: no crate changed; skipping"

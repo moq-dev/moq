@@ -1380,9 +1380,7 @@ esac
 
     def test_miri_replaces_the_stamp_atomically(self):
         self.stub_ci()
-        for tool in ("readlink", "mktemp"):
-            if not (self.bin / tool).exists():
-                (self.bin / tool).symlink_to(real_tool(tool))
+        (self.bin / "readlink").symlink_to(real_tool("readlink"))
         for path in ("flake.nix", "flake.lock"):
             self.change(path)
         (self.bin / "nix").write_text('#!/bin/sh\necho "$PWD/target/sysroot"\n')
@@ -1456,6 +1454,7 @@ esac
             ("rattle/README.md", None, []),
             ("snek.toml", "", everything),
             ("sh/rattle-rust.sh", "", everything),
+            ("sh/dispatch.d/rattle.sh", "", everything),
             ("rattle/build.rs", "", everything),
             ("flake.nix", "", everything),
             ("rs/moq-net/src/lib.rs", "", everything),

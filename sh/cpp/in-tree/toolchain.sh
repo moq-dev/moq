@@ -30,5 +30,5 @@ fi
 # always link the consumers against this group's moq-ffi.
 for dir in "$build"/test*; do
     [[ -d "$dir" ]] || continue
-    find "$dir" -type f -perm /111 -delete
+    find "$dir" -type f \( -perm -100 -o -perm -010 -o -perm -001 \) -delete
 done
