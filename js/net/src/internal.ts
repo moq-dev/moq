@@ -753,6 +753,12 @@ export interface SkipsSeenState {
 	copies?: WeakMap<object, SkipsSeenState>;
 }
 
+/** The sources that proved a buffered run continuous on the previous read. */
+export interface SkipProofs {
+	revision: number;
+	copies?: { count: number; seen: WeakMap<Subscriber, SkipProofs> };
+}
+
 /** Shared opt-in skip-run cursor passed from `Subscriber` into `ResumeSource.trySkipRun`. */
 export interface SkipRunCursor {
 	routeSeen: number;
@@ -1005,6 +1011,8 @@ export interface ResumeSource {
 	): { kind: "skip"; start: bigint; end: bigint } | { kind: "idle" } | { kind: "done" };
 	/** The skips added since `seen` below `below`, updating `seen`. */
 	skipsSince(seen: SkipsSeenState, below: bigint): Run[];
+	/** Could a previously declared skip in this span have been forgotten? */
+	skipsRemoved(seen: SkipProofs, start: bigint, end: bigint): boolean;
 	/**
 	 * Whether the reader's bounded window has nothing left to deliver: every key of the whole window
 	 * the logical reader (`delivered`) lacks is accounted for, as {@link accounts} judges. A copy
@@ -2009,6 +2017,8 @@ interface Hooks {
 	fedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
 	/** The shared revision source, a plain track's drops or a nested front's route. */
 	skipSource: (subscriber: Subscriber) => object;
+	/** Advance a reader's cursor over the sources used by isSkipped. */
+	skipsRemoved: (subscriber: Subscriber, seen: SkipProofs, start: bigint, end: bigint) => boolean;
 	/**
 	 * The declared skip runs below `below` that changed since `seen`, advancing `seen`.
 	 * Mirrors the Rust `track::Consumer::skips_since`.

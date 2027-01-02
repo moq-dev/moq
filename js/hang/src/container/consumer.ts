@@ -388,8 +388,7 @@ export class Groups {
 
 	ranges(ordered: Moq.Track.Ordered): BufferedRanges {
 		const { head, tail } = this;
-		const removed = head && tail && ordered.skipsRemoved(this.#skips, head.consumer.start, tail.consumer.start);
-		if (removed) {
+		if (head && tail && ordered.skipsRemoved(this.#skips, head.consumer.start, tail.consumer.start)) {
 			for (let group: Group | undefined = head; group; group = group.next) group.through = undefined;
 		}
 		const ranges: BufferedRanges = [];
@@ -407,11 +406,10 @@ export class Groups {
 			const last: Group = group.through ?? group;
 			const at = first.timestamp.asMicros();
 			const done = prev?.consumer.done ? prev : undefined;
-			const stable = done && (ptsContiguous(done.end, at) || done.consumer.start + 1n === group.consumer.start);
-			const contiguous = stable || (done && ordered.isSkipped(done.consumer.start + 1n, group.consumer.start));
-			// A resumed feed has no single drop history. Only link across immutable boundaries there.
-			if (run && contiguous && (stable || removed !== undefined) && (prev?.latest ?? Infinity) <= group.latest)
-				run.through = last;
+			const contiguous =
+				done &&
+				(ptsContiguous(done.end, at) || ordered.isSkipped(done.consumer.start + 1n, group.consumer.start));
+			if (run && contiguous && (prev?.latest ?? Infinity) <= group.latest) run.through = last;
 			else run = group;
 
 			if (start === undefined || (end < at && !contiguous)) {

@@ -88,6 +88,7 @@ import {
 	type Run,
 	removeRun,
 	runGaps,
+	type SkipProofs,
 	type SkipRunCursor,
 	type SkipsSeenState,
 	type SourceStart,
@@ -3543,6 +3544,28 @@ class Reader implements ResumeSource {
 			this.#shell.closed.peek() !== undefined ||
 			((this.route.concluded || this.route.refusal !== undefined) && allCopiesClosed);
 		return terminal ? { kind: "done" } : { kind: "idle" };
+	}
+
+	// Match holeEnd(key, false): any copy or the route itself can prove a skip. A
+	// replacement can remove a proof even when the new copy has the same revision.
+	skipsRemoved(seen: SkipProofs, start: bigint, end: bigint): boolean {
+		let removed = seen.revision !== this.route.skips.forgotten;
+		seen.revision = this.route.skips.forgotten;
+		let copies = seen.copies;
+		if (copies?.count !== this.#copies.length || this.#copies.some(({ sub }) => !copies?.seen.has(sub))) {
+			copies = { count: this.#copies.length, seen: new WeakMap() };
+			seen.copies = copies;
+			removed = true;
+		}
+		for (const { sub } of this.#copies) {
+			let child = copies.seen.get(sub);
+			if (!child) {
+				child = { revision: 0 };
+				copies.seen.set(sub, child);
+			}
+			if (hooks.skipsRemoved(sub, child, start, end)) removed = true;
+		}
+		return removed;
 	}
 
 	skipsSince(seen: SkipsSeenState, below: bigint): Run[] {

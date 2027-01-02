@@ -2,9 +2,10 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Time, Track } from "@moq/net";
+import { Time, type Track } from "@moq/net";
 import * as fc from "fast-check";
 import { hooks } from "../../../net/src/internal.ts";
+import { playback } from "./consumer.test-util.ts";
 import { Consumer, Groups } from "./consumer.ts";
 import { encodeFrame, Format } from "./legacy.ts";
 import type { BufferedRanges } from "./types.ts";
@@ -68,11 +69,11 @@ const trace = fc.record({
 
 type Trace = typeof trace extends fc.Arbitrary<infer T> ? T : never;
 
-async function replay({ batches, budget, kind }: Trace) {
+async function replay({ batches, budget, kind }: Trace, source: "direct" | "routed") {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("scan", { timescale: Time.Timescale.MICRO, maxAge: null });
-	const consumer = new Consumer(track.subscribe({ ranges: [{ order: "ascending" }] }), {
+	const { track, sub, close } = playback(source);
+	const consumer = new Consumer(sub, {
 		format: new Format(kind),
 		delay: { max: Duration.millis(budget) },
 	});
@@ -137,27 +138,30 @@ async function replay({ batches, budget, kind }: Trace) {
 		return log;
 	} finally {
 		consumer.close();
-		track.close();
+		close();
 		warn.mockRestore();
 		installed.close();
 	}
 }
 
-test("indexed playback matches full scans across late arrivals, losses, empty groups and ends", async () => {
-	await fc.assert(
-		fc.asyncProperty(trace, async (events) => {
-			const actual = await replay(events);
-			const reads = spyOn(Groups.prototype, "readable").mockImplementation(all);
-			const ages = spyOn(Groups.prototype, "span").mockImplementation(span);
-			const buffers = spyOn(Groups.prototype, "ranges").mockImplementation(ranges);
-			try {
-				expect(actual).toEqual(await replay(events));
-			} finally {
-				buffers.mockRestore();
-				ages.mockRestore();
-				reads.mockRestore();
-			}
-		}),
-		{ seed: 0x68616e67, numRuns: 32 },
-	);
-});
+test.each(["direct", "routed"] as const)(
+	"indexed playback matches full scans across late arrivals, losses, empty groups and ends (%s)",
+	async (source) => {
+		await fc.assert(
+			fc.asyncProperty(trace, async (events) => {
+				const actual = await replay(events, source);
+				const reads = spyOn(Groups.prototype, "readable").mockImplementation(all);
+				const ages = spyOn(Groups.prototype, "span").mockImplementation(span);
+				const buffers = spyOn(Groups.prototype, "ranges").mockImplementation(ranges);
+				try {
+					expect(actual).toEqual(await replay(events, source));
+				} finally {
+					buffers.mockRestore();
+					ages.mockRestore();
+					reads.mockRestore();
+				}
+			}),
+			{ seed: 0x68616e67, numRuns: 32 },
+		);
+	},
+);

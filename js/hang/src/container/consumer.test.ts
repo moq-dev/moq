@@ -5,9 +5,11 @@ import { Manual } from "@moq/clock/test";
 import { type Group, Errors as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
 import { DropSet } from "../../../net/src/drops.ts";
 import { hooks } from "../../../net/src/internal.ts";
+import { Skips } from "../../../net/src/skips.ts";
 import { AudioConfigSchema } from "../catalog/audio.ts";
 import { decodeInitSegment, type InitSegment } from "../cmaf/decode.ts";
 import { Format as CmafFormat } from "../cmaf/format.ts";
+import { playback } from "./consumer.test-util.ts";
 import { Consumer, type Read } from "./consumer.ts";
 import { Format as CtsFormat } from "./cts.ts";
 import type { Format as ContainerFormat } from "./format.ts";
@@ -2721,90 +2723,107 @@ test("Consumer reports the publisher's edge across an empty head", async () => {
 	}
 });
 
-test("Consumer does constant work per packet behind 500 finished audio groups", async () => {
-	const track = micro("packets");
-	const sub = replay(track);
-	const ordered = sub.ordered();
-	sub.ordered = () => ordered;
-	let probes = 0;
-	const next = ordered.nextItem.bind(ordered);
-	ordered.nextItem = async () => {
-		const item = await next();
-		if (item?.group) {
-			const read = item.group.tryReadFrame.bind(item.group);
-			item.group.tryReadFrame = () => {
-				probes++;
-				return read();
-			};
-		}
-		return item;
-	};
-	const skipped = ordered.isSkipped.bind(ordered);
-	ordered.isSkipped = (from, to) => {
-		probes++;
-		return skipped(from, to);
-	};
-	// Count timestamps as well as transport probes. A span scan does no I/O.
-	const format = new LegacyFormat("audio");
-	const decode = format.decode.bind(format);
-	let stamps = 0;
-	format.decode = (payload) => {
-		const frames = decode(payload);
-		const stamp = frames[0].timestamp;
-		const micros = stamp.asMicros.bind(stamp);
-		stamp.asMicros = () => {
-			stamps++;
-			return micros();
+test.each(["direct", "routed"] as const)(
+	"Consumer does constant work per packet behind 500 finished audio groups (%s)",
+	async (source) => {
+		const { track, sub, close } = playback(source);
+		const ordered = sub.ordered();
+		sub.ordered = () => ordered;
+		let probes = 0;
+		const next = ordered.nextItem.bind(ordered);
+		ordered.nextItem = async () => {
+			const item = await next();
+			if (item?.group) {
+				const read = item.group.tryReadFrame.bind(item.group);
+				item.group.tryReadFrame = () => {
+					probes++;
+					return read();
+				};
+			}
+			return item;
 		};
-		return frames;
-	};
-	const consumer = new Consumer(sub, { format, delay: { max: Duration.secs(10) } });
-	try {
-		for (let i = 0; i < 500; i++) {
-			track
-				.appendGroup({ timestamp: Time.Timestamp.fromMillis(i * 20), payload: encodeLegacy(i * 20_000) })
-				.finish();
+		const skipped = ordered.isSkipped.bind(ordered);
+		ordered.isSkipped = (from, to) => {
+			probes++;
+			return skipped(from, to);
+		};
+		// Count timestamps as well as transport probes. A span scan does no I/O.
+		const format = new LegacyFormat("audio");
+		const decode = format.decode.bind(format);
+		let stamps = 0;
+		format.decode = (payload) => {
+			const frames = decode(payload);
+			const stamp = frames[0].timestamp;
+			const micros = stamp.asMicros.bind(stamp);
+			stamp.asMicros = () => {
+				stamps++;
+				return micros();
+			};
+			return frames;
+		};
+		const consumer = new Consumer(sub, { format, delay: { max: Duration.secs(10) } });
+		try {
+			for (let i = 0; i < 500; i++) {
+				track
+					.appendGroup({ timestamp: Time.Timestamp.fromMillis(i * 20), payload: encodeLegacy(i * 20_000) })
+					.finish();
+			}
+			await flush();
+			expect(consumer.buffered.peek().map(({ start, end }) => [start.asMillis(), end.asMillis()])).toEqual([
+				[0, 9980],
+			]);
+			for (let i = 0; i < 500; i++) expect(frameOf(await consumer.next()).timestamp.asMillis()).toBe(i * 20);
+			// Per group: one frame, one EOF, one join to the previous range, one cursor step.
+			expect(probes).toBeLessThanOrEqual(4 * 500);
+			// One decode and age check, both ends of the appended range, two range
+			// updates on drain, then the read and the emitted timestamp.
+			expect(stamps).toBeLessThanOrEqual(8 * 500);
+		} finally {
+			consumer.close();
+			close();
 		}
-		await flush();
-		expect(consumer.buffered.peek().map(({ start, end }) => [start.asMillis(), end.asMillis()])).toEqual([
-			[0, 9980],
-		]);
-		for (let i = 0; i < 500; i++) expect(frameOf(await consumer.next()).timestamp.asMillis()).toBe(i * 20);
-		// Per group: one frame, one EOF, one join to the previous range, one cursor step.
-		expect(probes).toBeLessThanOrEqual(4 * 500);
-		// One decode and age check, both ends of the appended range, two range
-		// updates on drain, then the read and the emitted timestamp.
-		expect(stamps).toBeLessThanOrEqual(8 * 500);
-	} finally {
-		consumer.close();
-		track.close();
-	}
-});
+	},
+);
 
-test("Consumer splits a buffered range when its skip declaration is forgotten", async () => {
-	const track = micro("retired");
-	const sub = replay(track);
-	const drops = hooks.skipSource(sub);
-	if (!(drops instanceof DropSet)) throw new Error("expected a local drop set");
-	const consumer = new Consumer(sub, { format: new LegacyFormat("audio"), delay: { max: null } });
-	const append = (ms: number) => {
-		track.appendGroup({ timestamp: Time.Timestamp.fromMillis(ms), payload: encodeLegacy(ms * 1000) }).finish();
-	};
-	try {
-		append(0);
-		append(20);
-		await flush();
-		expect(consumer.buffered.peek()).toEqual([{ start: Duration.ZERO, end: Duration.millis(20) }]);
-		// The cache retired the proof between these groups. Neither frame had a known duration.
-		drops.set(1n, 20_000n);
-		append(40);
-		await flush();
-		expect(consumer.buffered.peek()).toEqual([
-			{ start: Duration.ZERO, end: Duration.ZERO },
-			{ start: Duration.millis(20), end: Duration.millis(40) },
-		]);
-	} finally {
-		consumer.close();
-		track.close();
-	}
-});
+test.each(["direct", "routed", "retained"] as const)(
+	"Consumer splits a buffered range when its skip declaration is forgotten (%s)",
+	async (source) => {
+		const { track, sub, close } = playback(source === "retained" ? "routed" : source);
+		const local = replay(track);
+		const drops = hooks.skipSource(local);
+		local.close();
+		if (!(drops instanceof DropSet)) throw new Error("expected a local drop set");
+		const consumer = new Consumer(sub, { format: new LegacyFormat("audio"), delay: { max: null } });
+		const append = (ms: number) => {
+			track.appendGroup({ timestamp: Time.Timestamp.fromMillis(ms), payload: encodeLegacy(ms * 1000) }).finish();
+		};
+		try {
+			append(0);
+			append(20);
+			await flush();
+			expect(consumer.buffered.peek()).toEqual([{ start: Duration.ZERO, end: Duration.millis(20) }]);
+			// The cache retired the proof between these groups. Neither frame had a known duration.
+			drops.set(1n, 20_000n);
+			if (source === "retained") {
+				const route = hooks.skipSource(sub);
+				if (!("skips" in route && route.skips instanceof Skips)) throw new Error("expected a logical track");
+				route.skips.learn([{ start: 1n, end: 20_000n }]);
+				append(30);
+				await flush();
+				expect(consumer.buffered.peek()).toEqual([{ start: Duration.ZERO, end: Duration.millis(30) }]);
+				// Only the route still knows this skip. Expire its retained runs.
+				await clock.advance(Duration.secs(38));
+				route.skips.since(0, true, 0n, 20_000n);
+			}
+			append(40);
+			await flush();
+			expect(consumer.buffered.peek()).toEqual([
+				{ start: Duration.ZERO, end: Duration.ZERO },
+				{ start: Duration.millis(20), end: Duration.millis(40) },
+			]);
+		} finally {
+			consumer.close();
+			close();
+		}
+	},
+);
