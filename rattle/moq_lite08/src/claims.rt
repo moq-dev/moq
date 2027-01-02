@@ -204,6 +204,8 @@ fn wire_claim(claim: &Claim) -> announce::Claim {
     announce::Claim {
         epoch: claim.item.epoch,
         cost: claim.cost.min(MAX_COST),
+        hops: claim.hops,
+        min_rtt: announce::baseline(claim.min_rtt),
         above: claim.item.above,
         unavailable: claim.unavailable,
         draining: claim.draining,
@@ -215,6 +217,8 @@ fn claim(wire: announce::Claim) -> Claim {
     Claim {
         item: Attr { epoch: wire.epoch, above: wire.above },
         cost: wire.cost,
+        hops: wire.hops,
+        min_rtt: wire.min_rtt,
         priority: (wire.priority as i16 - 128) as i8,
         draining: wire.draining,
         unavailable: wire.unavailable,

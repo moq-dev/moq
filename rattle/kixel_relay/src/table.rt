@@ -24,6 +24,30 @@ pub struct Routes {
     ghost sent_once: { specs.AllSent me sent },
 }
 
+/// At a standing floor only observations may change, possibly back to their old values after coalescing.
+fn valid_batch(heard: &Heard, changes: &[(Broadcast, Change)], floor: Rev) -> bool {
+    if floor == 0 || floor < heard.floor || !well_built(changes) {
+        return false;
+    }
+    if floor != heard.floor {
+        return true;
+    }
+    if changes.is_empty() {
+        return false;
+    }
+    for change in changes {
+        let Some(was) = heard.items.get(&change.0) else { return false };
+        let Change::Live(claim) = &change.1 else { return false };
+        let mut allowed = was.clone();
+        allowed.hops = claim.hops;
+        allowed.min_rtt = claim.min_rtt;
+        if allowed != *claim {
+            return false;
+        }
+    }
+    true
+}
+
 impl Routes {
     pub fn new(me: NodeName) -> Routes {
         Routes { me, heard: BTreeMap::new(), best: BTreeMap::new(), sent: BTreeMap::new() }
@@ -135,8 +159,7 @@ impl Routes {
     {
         let Some(offers) = self.heard.get_mut(&origin) else { return Err(Error::Unrouted) };
         let Some(heard) = offers.get_mut(&from) else { return Err(Error::Unrouted) };
-        // Each message moves the sender's copy to a newer revision, once per claim.
-        if floor <= heard.floor || !well_built(changes) {
+        if !valid_batch(heard, changes, floor) {
             return Err(Error::Malformed);
         }
         let items = &mut heard.items;
@@ -193,6 +216,7 @@ impl Routes {
     pub fn send(&mut self, peer: Key, origin: NodeName, offer: Option<Offer>) -> Option<Option<Offer>>
         requires { specs.If (specs.Sent self.old.me) offer }
         ensures { self.new.me ≡ self.old.me }
+        ensures keeps_best { self.new.best ≡ self.old.best }
     {
         let Some(told) = self.sent.get_mut(&peer) else {
             if offer.is_some() {

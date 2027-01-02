@@ -475,3 +475,31 @@ fn the_best_publisher_is_the_latest() {
 		close(net);
 	}
 }
+
+/// Read back the edge's actual claims. Even a directly connected legacy publisher could be a relay.
+#[test]
+fn a_path_is_known_only_across_reporting_versions() {
+	for &version in net::VERSIONS {
+		let mut net = Net::new(4);
+		let first = net.link(0, 1, version, false);
+		let trunk = net.link(1, 2, 8, false);
+		let edge = net.link(3, 2, KIXEL, false);
+		net.paths.insert(edge, Vec::new());
+		net.baseline(1, first, Some(7));
+		net.baseline(2, trunk, Some(30));
+		net.nodes[0].publish("room", "cam", "video");
+		net.run();
+		let reports = matches!(version, 8 | KIXEL);
+		let expected = if reports { (Some(2), Some(37)) } else { (None, None) };
+		assert_eq!(net.paths[&edge], [expected], "version {version}");
+		if reports {
+			for (ms, sum) in [(Some(0), Some(30)), (None, None), (Some(90), Some(120))] {
+				net.paths.get_mut(&edge).unwrap().clear();
+				net.baseline(1, first, ms);
+				net.run();
+				assert_eq!(net.paths[&edge], [(Some(2), sum)], "version {version}");
+			}
+		}
+		close(net);
+	}
+}

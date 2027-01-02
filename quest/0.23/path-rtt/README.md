@@ -22,8 +22,8 @@ Decided 2026-12-31 (maintainer, `/quest-plan` of [#15136](https://github.com/moq
 
 Execution sequence (steps 1–3 target `0.23` ahead of `kixel-00-wip` and `moq-lite-08-wip` wire freeze; step 4 is strictly internal Stats UI moved to `0.23.x` on 2027-01-01):
 1. [Expose min_rtt across transports and link-scoped PROBE](https://github.com/moq-dev/moq/pull/15209)
-2. [Propagate non-ranking min_rtt and hops through ROUTE and CLAIM](/quest/0.23/path-rtt/route-min-rtt-and-hops.md) (`[M]`)
-3. [Expose full-path min_rtt, hops, and bloat attribution in moq-net, @moq/net, and @moq/watch](/quest/0.23/path-rtt/expose-path-rtt-and-hops.md) (`[M]`, requires `route-min-rtt-and-hops.md` and [origin-scope/model.md](/quest/0.23/origin-scope/model.md))
+2. [Propagate non-ranking min_rtt and hops through ROUTE and CLAIM](https://github.com/moq-dev/moq/pull/15241)
+3. [Expose full-path min_rtt, hops, and bloat attribution in moq-net, @moq/net, and @moq/watch](/quest/0.23/path-rtt/expose-path-rtt-and-hops.md) (`[M]`, requires [origin-scope/model.md](/quest/0.23/origin-scope/model.md))
 4. [Surface path RTT, hops, bloat attribution, and transport badge in watch and publish Stats UI](/quest/0.23.x/ui-path-rtt-stats.md) (`[S]`, `0.23.x`, requires `expose-path-rtt-and-hops.md`, closes [#15136](https://github.com/moq-dev/moq/issues/15136))
 
 ## Related

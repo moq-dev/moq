@@ -76,6 +76,8 @@ test("a watch hears claims come, change hands, and go", async () => {
 			epoch: 3n,
 			// The link's own cost adds to it, and its priority caps it.
 			cost: 5n,
+			hops: 1,
+			minRtt: undefined,
 			priority: 5,
 			draining: false,
 			unavailable: false,

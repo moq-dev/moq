@@ -12,6 +12,7 @@ mod health;
 mod mesh;
 mod near;
 mod own;
+mod path;
 mod script;
 mod world;
 
@@ -70,6 +71,11 @@ pub fn exclusion_faults(bytes: &[u8]) -> u64 {
     exclusions::run(bytes)
 }
 
+/// The same physical links, across a routing domain or adopted one by one.
+pub fn path_checks() -> u64 {
+    path::checks()
+}
+
 /// Only a program has a verdict, and so MIR.
 #[partial]
 fn main() -> u8 {
@@ -79,6 +85,7 @@ fn main() -> u8 {
         | mesh_faults(&bytes)
         | own_faults(&bytes)
         | health_faults(&bytes)
+        | path_checks()
         | exclusion_checks()
         | exclusion_faults(&bytes)
         == 0

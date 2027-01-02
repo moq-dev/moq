@@ -70,7 +70,7 @@ fn at(millis: u64) -> Instant {
 
 fn join(node: &mut RouteNode, grants: Grants, id: u64) -> Option<PeerId> {
     let port =
-        Port { cost: id, priority: 0, upstream: false, local: true, view_local: false, reach: true, role: Role::Scoped(Vec::new()) };
+        Port { min_rtt: None, cost: id, priority: 0, upstream: false, local: true, view_local: false, reach: true, role: Role::Scoped(Vec::new()) };
     let peer = node.connect(port, grants).ok()?;
     let mut claim = claim(0);
     claim.chain.push(NodeId::new(id.wrapping_add(100))?);

@@ -153,8 +153,17 @@ test("PROBE and GOAWAY", () => {
 });
 
 test("Route Stream messages", () => {
-	const info = { epoch: 5n, cost: 7n, above: 1, unavailable: false, draining: true, priority: -1 };
-	const claim = [5, 7, 1, 0b010, 127, 0];
+	const info = {
+		epoch: 5n,
+		cost: 7n,
+		hops: 32,
+		minRtt: Duration.ZERO,
+		above: 1,
+		unavailable: false,
+		draining: true,
+		priority: -1,
+	};
+	const claim = [5, 7, 1, 0b010, 127, 0, 33, 1];
 	const golden: [Route, number, Uint8Array][] = [
 		[{ type: "start", path: "a/b", identity: "i", minted: false, info }, 0, bytes(3, "a/b", 1, "i", 0, claim)],
 		[{ type: "end", id: 4, lost: true }, 1, bytes(4, 1)],
@@ -179,7 +188,7 @@ test("Route Stream messages", () => {
 		expect(decodeRoute(BigInt(type), new Decoder(encoded))).toEqual(route);
 	}
 	// A relay's claims say which relays they came through, which an edge has no use for.
-	expect(decodeRoute(2n, body(4, 5, 7, 1, 0b010, 127, 2, 3, 9))).toEqual({ type: "update", id: 4, info });
+	expect(decodeRoute(2n, body(4, 5, 7, 1, 0b010, 127, 2, 3, 9, 33, 1))).toEqual({ type: "update", id: 4, info });
 
 	const nonsense: [number, ...number[]][] = [
 		[0x0b],
@@ -187,10 +196,11 @@ test("Route Stream messages", () => {
 		[1, 4, 2],
 		[5, 9, 0],
 		[5, 0, 9, 0, 0],
-		[2, 0, 0, 0, 0, 0b1000, 128, 0],
-		[0, 1, 47, 1, 105, 0, 0, 0, 0, 0, 128, 0],
-		[0, 1, 97, 1, 105, 0, 0, 0, 2, 0, 128, 0],
-		[2, 0, 0, 0, 0, 0, 128, 1, 0],
+		[2, 0, 0, 0, 0, 0b1000, 128, 0, 0, 0],
+		[0, 1, 47, 1, 105, 0, 0, 0, 0, 0, 128, 0, 0, 0],
+		[0, 1, 97, 1, 105, 0, 0, 0, 2, 0, 128, 0, 0, 0],
+		[2, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0],
+		[2, 0, 0, 0, 0, 0, 128, 0, 34, 1],
 		// Whatever only routing nodes tell each other.
 		[3, 1, 8],
 		[7, 0, 0, 128, 0],

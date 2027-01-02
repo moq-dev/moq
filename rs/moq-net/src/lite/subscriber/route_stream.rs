@@ -298,6 +298,7 @@ impl RouteStream {
 		let mut streams = vec![routed.stream()];
 		if !shared {
 			let port = relay::Port {
+				min_rtt: None,
 				// The peer prices the link on what it receives; nothing here charges it.
 				cost: 1,
 				priority: 0,

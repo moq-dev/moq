@@ -21,7 +21,7 @@
 
 open import Data.Bool.Base using (Bool; true; false; _∨_; _∧_; not; if_then_else_)
 open import Data.List.Base using (List; []; _∷_; map; any; zip; null; length)
-open import Data.Nat.Base using (ℕ; suc; _+_; _≡ᵇ_; _<ᵇ_; _≤ᵇ_)
+open import Data.Nat.Base using (ℕ; zero; suc; _+_; _≡ᵇ_; _<ᵇ_; _≤ᵇ_)
 open import Data.Product.Base using (_×_; _,_; proj₁; proj₂)
 open import Relation.Binary.PropositionalEquality using (_≡_; refl; cong)
 
@@ -157,3 +157,18 @@ policy = record
   }
 
 open Rule policy public
+
+-- A received Path includes the sender but excludes the receiver. The first
+-- entry of a marked path is the sender's or a previous node's alias.
+physical : Bool → ℕ → ℕ
+physical false n = n
+physical true  zero = zero
+physical true  (suc n) = n
+
+physical-marked : ∀ n → physical true (suc n) ≡ physical false n
+physical-marked n = refl
+
+-- The convergence proof's choice is unchanged by any two remeasurements.
+route-independent : ∀ a b x y x′ y′ →
+  proj₁ (observed _≟ᵣ_ _⊕_ (a , x) (b , y)) ≡ proj₁ (observed _≟ᵣ_ _⊕_ (a , x′) (b , y′))
+route-independent = independent _≟ᵣ_ _⊕_

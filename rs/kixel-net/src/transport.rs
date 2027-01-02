@@ -50,6 +50,8 @@ pub trait WireSource: Send + Sync + 'static {
 
 #[derive(Default)]
 struct WireCounters {
+	/// Allocated only when a link watches the baseline.
+	baseline: std::sync::OnceLock<Box<Baseline>>,
 	bytes: Option<ByteCounters>,
 	/// Dropped with the last clone of the counters, so a source must not hold its connection
 	/// open past the connection's own end. Locked across each refresh: a source's setters are
@@ -62,6 +64,14 @@ struct WireCounters {
 	lost_bytes: std::sync::atomic::AtomicU64,
 	cwnd_blocked_us: std::sync::atomic::AtomicU64,
 	pacing_blocked_us: std::sync::atomic::AtomicU64,
+}
+
+/// The transport driver is the only writer. Skip the channel lock on an unchanged
+/// millisecond reading. Zero means unreported, one means an explicit loss of signal.
+#[derive(Default)]
+struct Baseline {
+	last: std::sync::atomic::AtomicU64,
+	samples: kio::Producer<Option<Option<u64>>>,
 }
 
 #[derive(Debug, Default)]
@@ -128,6 +138,29 @@ impl Wire {
 				.unwrap_or_else(std::sync::PoisonError::into_inner)
 				.refresh(self);
 		}
+	}
+
+	/// Whether a link is waiting for the connection's baseline. A transport that needs
+	/// a socket query to sample RTT can skip it when there is no listener.
+	pub fn watches_min_rtt(&self) -> bool {
+		self.0.baseline.get().is_some_and(|baseline| baseline.samples.wanted())
+	}
+
+	/// Publish the transport's windowed minimum to links waiting on this connection.
+	/// Call from the driver alongside the wire counters, even when no PROBE runs.
+	pub fn set_min_rtt(&self, sample: Option<Duration>) {
+		use std::sync::atomic::Ordering::Relaxed;
+		let Some(baseline) = self.0.baseline.get() else { return };
+		let ms = sample.map(|rtt| rtt.as_millis().min(u128::from(crate::route::MAX_COST)) as u64);
+		let value = ms.map_or(1, |ms| ms + 2);
+		if baseline.last.load(Relaxed) != value {
+			baseline.last.store(value, Relaxed);
+			*baseline.samples.write_any() = Some(ms);
+		}
+	}
+
+	pub(crate) fn watch_min_rtt(&self) -> kio::Watch<Option<Option<u64>>> {
+		self.0.baseline.get_or_init(Default::default).samples.consume().into()
 	}
 
 	/// The bytes sent so far, including transport framing and retransmissions.

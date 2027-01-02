@@ -102,6 +102,8 @@ fn claim(at: &str) -> Route {
 
 fn attrs() -> Claim {
 	Claim {
+		min_rtt: None,
+		hops: None,
 		item: Attr::new(0),
 		cost: 0,
 		priority: 0,
@@ -118,6 +120,7 @@ fn offer(hops: &[u64]) -> Route {
 		session: at as u64,
 	};
 	Route::Offer(Offer {
+		min_rtt: None,
 		path: hops.iter().enumerate().map(hop).collect(),
 		draining: false,
 		priority: 0,
@@ -450,6 +453,7 @@ fn a_refused_way_is_told_to_relays_that_take_it() {
 		// Node 4's claim, through node 3 alone.
 		let router = router.unwrap();
 		let port = crate::route::relay::Port {
+			min_rtt: None,
 			cost: 1,
 			priority: 0,
 			upstream: false,
@@ -463,6 +467,7 @@ fn a_refused_way_is_told_to_relays_that_take_it() {
 		let (far, near) = (NodeName::new(node(4)), NodeName::new(node(3)));
 		let hops = [Hop { node: far, session: 0 }, Hop { node: near, session: 1 }];
 		let offer = Offer {
+			min_rtt: None,
 			path: hops.into_iter().collect(),
 			draining: false,
 			priority: 0,
@@ -1088,4 +1093,170 @@ fn debug_hides_credentials() {
 		.with_path(format!("/{}", "a".repeat(MAX_PATH - 1)))
 		.with_implementation("a".repeat(1024));
 	config.setup(&memory::pair(Default::default()).0).to_vec().unwrap();
+}
+
+#[test]
+fn path_baseline_requires_both_thresholds_and_five_seconds() {
+	let at = |ms| Instant::ZERO.saturating_add(Duration::from_millis(ms));
+	let mut baseline = plane::Baseline::new(Some(20), at(0));
+	for ms in 21..=24 {
+		assert!(!baseline.changed(Some(ms), at(5000)));
+	}
+	assert!(baseline.changed(Some(25), at(5000)));
+	assert!(!baseline.changed(Some(100), at(9999)));
+	assert!(baseline.changed(Some(100), at(10000)));
+	assert!(!baseline.changed(Some(81), at(15000)));
+	assert!(baseline.changed(Some(80), at(15000)));
+	assert!(baseline.changed(None, at(20000)));
+	assert!(baseline.changed(Some(0), at(25000)));
+}
+
+/// A scoped viewer sees the trunk change on the original Claim ID, with no update for noise.
+#[test]
+fn the_route_stream_restates_only_a_changed_baseline() {
+	use crate::route::relay::{Port, Role};
+	let mut router = None;
+	let (mut viewer, mut read) = Victim::edge(|config| {
+		router = Some(config.services[&Service::Moq].node.clone());
+		config
+	});
+	send(
+		&mut read,
+		&Route::Request {
+			remove: Vec::new(),
+			add: vec![(Path::empty(), true)],
+		},
+	);
+	viewer.poll().unwrap();
+	let origin = NodeName::new(node(3));
+	let router = router.unwrap();
+	let port = Port {
+		min_rtt: Some(30),
+		cost: 1,
+		priority: 0,
+		upstream: false,
+		local: false,
+		view_local: false,
+		reach: true,
+		role: Role::Routing(origin),
+	};
+	let mut baseline = plane::Baseline::new(port.min_rtt, viewer.now);
+	let trunk = router.connect(crate::route::session_tag(), port).unwrap();
+	let claim = Claim {
+		hops: Some(1),
+		min_rtt: Some(7),
+		..attrs()
+	};
+	for msg in [
+		Msg::Edited,
+		Msg::Route {
+			origin,
+			offer: Offer::own(origin, origin, false),
+		},
+		Msg::Claims {
+			origin,
+			changes: vec![((path("cam"), "i".parse().unwrap()), Change::Live(claim))],
+			floor: 1,
+		},
+	] {
+		trunk.recv(msg).unwrap();
+	}
+	trunk.flush();
+	viewer.poll().unwrap();
+	for ms in [31, 32, 33, 34, 35, 90] {
+		viewer.now = viewer.now.saturating_add(Duration::from_secs(5));
+		if baseline.changed(Some(ms), viewer.now) {
+			trunk.set_min_rtt(Some(ms));
+		}
+		viewer.poll().unwrap();
+	}
+	let heard: Vec<_> = read_route(&viewer.peer)
+		.into_iter()
+		.filter_map(|msg| match msg {
+			Route::Start { claim, .. } => Some((None, claim.hops, claim.min_rtt)),
+			Route::Update { id, claim } => Some((Some(id), claim.hops, claim.min_rtt)),
+			Route::End { .. } => panic!("lost claim"),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(heard, [(None, Some(2), Some(37)), (Some(0), Some(2), Some(97))]);
+}
+
+#[test]
+fn an_idle_link_wakes_for_transport_samples_and_keeps_the_last_deferred_change() {
+	use crate::route::relay::{Edit, Port, Role};
+	use std::sync::atomic::{AtomicBool, Ordering};
+	struct Flag(AtomicBool);
+	impl std::task::Wake for Flag {
+		fn wake(self: Arc<Self>) {
+			self.0.store(true, Ordering::SeqCst);
+		}
+	}
+
+	let mut router = None;
+	let (mut publisher, mut route) = Victim::edge(|config| {
+		router = Some(config.services[&Service::Moq].node.clone());
+		config
+	});
+	let port = Port {
+		min_rtt: None,
+		cost: 1,
+		priority: 0,
+		upstream: false,
+		local: false,
+		view_local: false,
+		reach: true,
+		role: Role::Scoped(Vec::new()),
+	};
+	let viewer = router.unwrap().connect(crate::route::session_tag(), port).unwrap();
+	viewer
+		.recv(Msg::Ask(Edit {
+			remove: Vec::new(),
+			add: vec![Path::empty()],
+		}))
+		.unwrap();
+	viewer.flush();
+	let mut live = claim("cam");
+	let Route::Start { claim, .. } = &mut live else {
+		unreachable!()
+	};
+	claim.min_rtt = Some(7);
+	claim.hops = Some(1);
+	send(&mut route, &live);
+	publisher.poll().unwrap();
+	let seen = || {
+		std::iter::from_fn(|| viewer.try_wire())
+			.filter_map(|msg| match msg {
+				Msg::Announce { changes } => Some(changes),
+				_ => None,
+			})
+			.flatten()
+			.map(|(_, change)| {
+				let Change::Live(claim) = change else {
+					panic!("lost claim")
+				};
+				(claim.hops, claim.min_rtt)
+			})
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(seen(), [(Some(2), None)]);
+	let wire = publisher.link.session().wire().unwrap();
+	let awake = Arc::new(Flag(AtomicBool::new(false)));
+	let waiter = kio::Waiter::new(awake.clone().into());
+	let start = publisher.now;
+	let at = |ms| start.saturating_add(Duration::from_millis(ms));
+	publisher.driver.poll(start, &waiter).unwrap();
+	let mut sample = |time, ms| {
+		awake.0.store(false, Ordering::SeqCst);
+		wire.set_min_rtt(Some(Duration::from_millis(ms)));
+		assert!(awake.0.load(Ordering::SeqCst), "no wake for {ms} ms");
+		publisher.driver.poll(at(time), &waiter).unwrap()
+	};
+	sample(50, 30);
+	assert_eq!(seen(), [(Some(2), Some(37))]);
+	sample(1000, 60);
+	assert_eq!(sample(2000, 90), Some(at(5050)));
+	assert!(seen().is_empty());
+	publisher.driver.poll(at(5050), &waiter).unwrap();
+	assert_eq!(seen(), [(Some(2), Some(97))]);
 }

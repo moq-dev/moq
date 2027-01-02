@@ -1,0 +1,50 @@
+//! Cross the same links one by one and as a claim plus a route.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kixel_route::{Here, Offer, Port, Role};
+
+use super::script::{claim, name};
+
+fn check(marked: bool) -> Option<bool> {
+    let here = Here { closed: &BTreeMap::new(), dead: &BTreeMap::new(), draining: &BTreeSet::new() };
+    let mut link = Port {
+        min_rtt: Some(7),
+        cost: 1,
+        priority: 0,
+        upstream: marked,
+        local: true,
+        view_local: false,
+        reach: true,
+        role: Role::Endpoint,
+    };
+    let ingest = name(1)?;
+    let origin = if marked { ingest.as_marked() } else { ingest };
+    let first = claim(0).adopted(ingest.relay, true, &link)?;
+    let mut separate = first.clone();
+    let mut route = Offer::own(ingest, origin, false)?;
+    if first.hops != Some(1) || first.min_rtt != Some(7) || route.hops() != 0 || route.min_rtt != Some(0) {
+        return Some(false);
+    }
+    link.upstream = false;
+    for index in 1u8..4 {
+        let next = name(index as u64 + 1)?;
+        link.min_rtt = Some(10);
+        separate = separate.adopted(next.relay, true, &link)?;
+        let received = here.arrive(&link, false, &route)?;
+        let joined = first.over(&received);
+        if joined.hops != separate.hops || joined.min_rtt != separate.min_rtt
+            || joined.hops != Some(index + 1) || joined.min_rtt != Some(7 + 10 * index as u64)
+        {
+            return Some(false);
+        }
+        route = received.onward(next, 1, name(9)?, false)?;
+    }
+    link.min_rtt = None;
+    let unknown = first.over(&here.arrive(&link, false, &route)?);
+    Some(unknown.min_rtt.is_none() && unknown.hops == Some(5))
+}
+
+pub fn checks() -> u64 {
+    if check(false) == Some(true) && check(true) == Some(true) { 0 } else { 1 }
+}

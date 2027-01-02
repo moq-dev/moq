@@ -246,27 +246,52 @@ export class Link {
 		const target = encodeProbe({ bitrate });
 		const peer = await this.#ready.promise;
 		if (peer.probe === "none") throw new LinkError(CloseCode.NotSupported, "the server measures nothing");
+		// The current probe may hold the only stream credit available to its replacement.
 		this.#probing?.close();
 		const stream = await this.#open(() => this.#transport.createBidirectionalStream(CONTROL));
+		// A competing open may have finished while this one was waiting.
+		this.#probing?.close();
 		const writer = stream.writable.getWriter();
 		const reader = new Reader(stream.readable);
 		const report = new Signal<Probe | undefined>(undefined);
 		// It fails only with the stream, which ends the reports as well.
 		const write = (bytes: Uint8Array) => void writer.write(bytes).catch(() => {});
 		write(concat([typed(StreamType.Probe), target]));
-		const read = async () => {
-			for (let body = await reader.message(); body; body = await reader.message()) report.set(decodeProbe(body));
+		// The browser edge learns this link's baseline from the probe it already runs.
+		let last: Duration | undefined;
+		const finish = () => {
+			if (this.#probing !== probing) return;
+			this.#probing = undefined;
+			if (last) for (const service of this.#attached.values()) service.claims.setMinRtt(undefined);
 		};
-		this.#spawn(read().catch(unlessReset));
+		const read = async () => {
+			try {
+				for (let body = await reader.message(); body; body = await reader.message()) {
+					if (this.#probing !== probing) return;
+					const sample = decodeProbe(body);
+					const next = sample.minRtt;
+					// Local observations never fan out to routes. An unchanged report may never repeat.
+					if (last?.asMillis() !== next?.asMillis()) {
+						last = next;
+						for (const service of this.#attached.values()) service.claims.setMinRtt(next);
+					}
+					report.set(sample);
+				}
+			} finally {
+				finish();
+			}
+		};
 		const probing = {
 			report,
 			target: (bitrate: number) => write(encodeProbe({ bitrate })),
 			close: () => {
+				finish();
 				writer.close().catch(() => {});
 				reader.cancel(transportReason(ResetCode.Cancelled));
 			},
 		};
 		this.#probing = probing;
+		this.#spawn(read().catch(unlessReset));
 		return probing;
 	}
 

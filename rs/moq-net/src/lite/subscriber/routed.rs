@@ -68,6 +68,8 @@ enum Refile<'a> {
 
 /// One live route the peer sent, by its Route ID.
 struct LiveRoute {
+	/// Lite 07 requires every revision to advance, even for an identical update.
+	floor: route::Rev,
 	/// The node it leads to.
 	origin: NodeName,
 	/// The Announce IDs of that node's claims.
@@ -355,6 +357,7 @@ impl Routed {
 			None => relay::Role::Scoped(Vec::new()),
 		};
 		let port = relay::Port {
+			min_rtt: None,
 			// A zero-cost link never reaches here: SETUP refuses it on lite-07.
 			cost: link_cost.max(1),
 			priority: subscriber.origin.priority().value(),
@@ -782,6 +785,7 @@ impl Routed {
 					self.named.insert(origin, id);
 					let route = LiveRoute {
 						origin,
+						floor: 0,
 						claims: BTreeSet::new(),
 						_slot: slot,
 					};
@@ -1097,6 +1101,10 @@ impl Routed {
 	/// route with Route ID `id` leads to, complete as of its `revision`.
 	fn floor(&mut self, id: u64, revision: route::Rev) -> Result<(), Error> {
 		let route = self.routes.get_mut(&id).ok_or(Error::ProtocolViolation)?;
+		if revision <= route.floor {
+			return Err(Error::ProtocolViolation);
+		}
+		route.floor = revision;
 		let origin = route.origin;
 		let mut changes = Vec::new();
 		for pending in self.pending.take() {

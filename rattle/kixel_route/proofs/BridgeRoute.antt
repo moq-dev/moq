@@ -14,7 +14,7 @@ from Rattle.kixel_route.crate.proofs.Bridge use
 from Rattle.kixel_route.crate.proofs.Rule use offers-then, step-is-extend
 from Rattle.kixel_route.specs.Rule use
     Floors, Link, Walk, below_floor, crossed, crosses, drained, drains_on, extend, held, id_cmp, hop_cmp, knows, last,
-    lower, node_cmp, own, pair_cmp, route_order, seed, shut_after, starts
+    lower, node_cmp, own, pair_cmp, route_order, rtt, seed, shut_after, starts
 from Rattle.kixel_route.crate.proofs.Algebra use cross, first_of, last_cmp, routes_cmp
 from Rattle.kixel_route.types use offer-Best as Best, offer-Hop as Hop, offer-NodeName as NodeName, offer-Offer as Offer
 from Rattle.std.specs.Collections.BTree use Ascends, BTreeMap, Each, has
@@ -353,6 +353,7 @@ mod _ {relay mark : ℕ → ℕ} (naming : Naming relay mark) where
   -- announces a claim, which our router asks of it elsewhere.
   pub record Crossing : Type 0 where
     pub cost : ℕ
+    pub min_rtt : Option ℕ
     pub priority : ℤ
     pub drains : Bool
     pub nodes : BTreeMap NodeName (Unit {0})
@@ -366,6 +367,7 @@ mod _ {relay mark : ℕ → ℕ} (naming : Naming relay mark) where
   abbrev pub ours : Crossing → Link
   ours it = record {
     cost = it.cost;
+    min_rtt = it.min_rtt;
     priority = it.priority;
     drains = it.drains;
     known = knows it.nodes it.dead it.floors;
@@ -446,13 +448,13 @@ mod _ {relay mark : ℕ → ℕ} (naming : Naming relay mark) where
   last-end first (next ∷ rest) = last-end next rest
 
   -- Our step refuses, or gives a route, as Agda's does.
-  step-on : (it : Crossing) (me : NodeName) (first : Hop) (rest : List Hop) (draining : Bool) (priority : ℤ) (cost : ℕ) (marked : Bool)
+  step-on : (it : Crossing) (me : NodeName) (first : Hop) (rest : List Hop) (draining : Bool) (priority : ℤ) (cost : ℕ) (marked : Bool) (baseline : Option ℕ)
       → Built (first ∷ rest) → me.marked ≡ false → Sound it (first ∷ rest)
       → Agda.extend relay mark (agdas it) (code me, code (end first.node rest))
-          (Agda.valid (valid_of (record { path = first ∷ rest; draining = draining; priority = priority; cost = cost; marked = marked })))
+          (Agda.valid (valid_of (record { path = first ∷ rest; draining = draining; priority = priority; cost = cost; min_rtt = baseline; marked = marked })))
         ≡ weight_of (cross it.claimed (ours it) me
-            (record { path = first ∷ rest; draining = draining; priority = priority; cost = cost; marked = marked }))
-  step-on it me first rest draining priority cost marked built plain sound =
+            (record { path = first ∷ rest; draining = draining; priority = priority; cost = cost; min_rtt = baseline; marked = marked }))
+  step-on it me first rest draining priority cost marked baseline built plain sound =
       let path = first ∷ rest in
       let hop : Hop = record { node = me; session = it.session } in
       let loop = crosses me.relay.id path in
@@ -464,13 +466,14 @@ mod _ {relay mark : ℕ → ℕ} (naming : Naming relay mark) where
         draining = (draining || it.drains) || drains_on (drained it.nodes) path;
         priority = lower priority it.priority;
         cost = cost + it.cost;
+        min_rtt = rtt baseline it.min_rtt;
         marked = marked || it.marked_here;
       } in
       let same : next ≡ valid_of taken = λ i. Agda.route tt (drains-same it first rest draining sound i) (worse-of priority it.priority i)
           ((let sum : it.cost + cost ≡ cost + it.cost = omega in sum) i) (marked || it.marked_here)
           (sym (edges-end first.node rest [] hop) i) (sym (sessions-end rest [] hop) i) in
       let refused : Bool = Agda.refuses relay mark (agdas it) (code me, code (end first.node rest))
-          (valid_of (record { path = path; draining = draining; priority = priority; cost = cost; marked = marked })) in
+          (valid_of (record { path = path; draining = draining; priority = priority; cost = cost; min_rtt = baseline; marked = marked })) in
       let refuses : loop || refused ≡ (loop || ((marked && it.marked_there)
               || ((leb 32 (length path) || shut_after it.dead it.floors None path) || not (ltb (cost + it.cost) (2 ^ 64)))))
             || not (it.claimed || ltb 1 (length path)) =
@@ -500,7 +503,7 @@ mod _ {relay mark : ℕ → ℕ} (naming : Naming relay mark) where
           subst (λ (you : NodeName). Agda.extend relay mark (agdas it) (code me, code you)
                 (Agda.valid (valid_of (record offer { path = first ∷ rest })))
               ≡ weight_of (cross it.claimed (ours it) me (record offer { path = first ∷ rest }))) holds
-            (step-on it me first rest offer.draining offer.priority offer.cost offer.marked built plain sound)
+            (step-on it me first rest offer.draining offer.priority offer.cost offer.marked offer.min_rtt built plain sound)
 
   -- ---- What nodes can hold
 
@@ -557,7 +560,7 @@ mod _ {relay mark : ℕ → ℕ} (naming : Naming relay mark) where
             path = cond marked [ (record { node = me; session = 0 }) ] [];
             draining = false;
             priority = pos 127;
-            cost = 0;
+            cost = 0; min_rtt = Some 0;
             marked = marked;
           }))))
       by false _ = refl
@@ -578,7 +581,7 @@ mod _ {relay mark : ℕ → ℕ} (naming : Naming relay mark) where
               path = cond marked [ (record { node = origin; session = 0 }) ] [];
               draining = false;
               priority = pos 127;
-              cost = 0;
+              cost = 0; min_rtt = Some 0;
               marked = marked;
             })))) None)
       by false _ true true _ = refl

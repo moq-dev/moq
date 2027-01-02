@@ -23,6 +23,7 @@ fn node() -> (Node, Deadlines) {
 /// A link to a neighbour in `role`.
 fn port(role: Role) -> Port {
 	Port {
+		min_rtt: None,
 		cost: 1,
 		priority: 0,
 		upstream: false,
@@ -59,6 +60,8 @@ fn live(epoch: u64) -> Change {
 
 fn claim(edit: impl FnOnce(&mut Claim)) -> Change {
 	let mut claim = Claim {
+		min_rtt: None,
+		hops: None,
 		item: Attr::new(0),
 		cost: 0,
 		priority: i8::MAX,
@@ -86,6 +89,7 @@ fn relay(node: &Node, tag: u64, via: u64) -> Stream {
 /// Neighbour `via`'s route to `far`.
 fn route(far: NodeName, via: u64, cost: u64) -> Msg {
 	let offer = Offer {
+		min_rtt: None,
 		path: [
 			Hop { node: far, session: 0 },
 			Hop {

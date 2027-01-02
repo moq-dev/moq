@@ -2426,6 +2426,7 @@ async fn a_blocked_tier_refuses_a_request_naming_no_node() {
 	// A routing neighbour's snapshot gives the router node 20's epoch 2 of `src` already
 	// unavailable, so no way to it ever serves the origin.
 	let port = relay::Port {
+		min_rtt: None,
 		cost: 1,
 		priority: 0,
 		upstream: false,
@@ -2437,6 +2438,7 @@ async fn a_blocked_tier_refuses_a_request_naming_no_node() {
 	let routing = origin.route_node().connect(crate::route::session_tag(), port).unwrap();
 	routing.recv(relay::Msg::Edited).unwrap();
 	let offer = relay::Offer {
+		min_rtt: None,
 		path: [
 			relay::Hop {
 				node: name(20),
@@ -2459,6 +2461,8 @@ async fn a_blocked_tier_refuses_a_request_naming_no_node() {
 	};
 	routing.recv(route).unwrap();
 	let newer = relay::Claim {
+		min_rtt: None,
+		hops: None,
 		item: crate::route::node::Attr::new(2),
 		cost: 0,
 		priority: i8::MAX,
@@ -2552,6 +2556,7 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	let room = (crate::Path::from_static("src"), identity.clone());
 	let name = |relay| crate::route::NodeName::new(crate::NodeId::new(relay).unwrap());
 	let routing = |peer: u64| relay::Port {
+		min_rtt: None,
 		cost: 1,
 		priority: 0,
 		upstream: false,
@@ -2564,6 +2569,7 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	let claims = |stream: &crate::route::node::Stream, claimant: u64, peer: u64, cost: u64| {
 		stream.recv(relay::Msg::Edited).unwrap();
 		let offer = relay::Offer {
+			min_rtt: None,
 			path: [
 				relay::Hop {
 					node: name(claimant),
@@ -2586,6 +2592,8 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 		};
 		stream.recv(route).unwrap();
 		let claim = relay::Claim {
+			min_rtt: None,
+			hops: None,
 			item: crate::route::node::Attr::new(0),
 			cost: 0,
 			priority: i8::MAX,

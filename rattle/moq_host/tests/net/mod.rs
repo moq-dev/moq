@@ -8,8 +8,8 @@ pub mod raw;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use moq_host::{
-	Cast, Caught, End, Finish, Freed, Got, Governor, List, Listed, Msg, Need, Order, Origin, Out, Prev, Read, Request,
-	Served, Session, Since, Stir, Told, Totals, Track, TrackKind, TracksAnswer, Wake, Want, Wrote,
+	Cast, Caught, Change, End, Finish, Freed, Got, Governor, List, Listed, Msg, Need, Order, Origin, Out, Prev, Read,
+	Request, Served, Session, Since, Stir, Told, Totals, Track, TrackKind, TracksAnswer, Wake, Want, Wrote,
 };
 use rattle_test_support::Inflater;
 
@@ -1325,6 +1325,8 @@ pub struct Net {
 	pub lists_reach: bool,
 	/// The kinds of all that these links say of routes, if they are asked for.
 	pub told: BTreeMap<u64, Vec<&'static str>>,
+	/// Measurements in live claims sent over a tapped edge link.
+	pub paths: BTreeMap<u64, Vec<(Option<u8>, Option<u64>)>>,
 	/// All that was sent, once anybody asks for that.
 	pub sent: Option<Vec<Out>>,
 	/// What is on its way: to which node, over which session.
@@ -1348,10 +1350,17 @@ impl Net {
 			tapped: BTreeMap::new(),
 			lists_reach: true,
 			told: BTreeMap::new(),
+			paths: BTreeMap::new(),
 			sent: None,
 			coming: Vec::new(),
 			next: 0,
 		}
+	}
+
+	pub fn baseline(&mut self, at: usize, conn: u64, ms: Option<u64>) {
+		let node = &mut self.nodes[at];
+		let link = node.links.get_mut(&conn).unwrap();
+		link.session.set_min_rtt(&mut node.origin, ms);
 	}
 
 	/// The first one dials.
@@ -1496,6 +1505,13 @@ impl Net {
 				}
 				if let Some(told) = self.told.get_mut(&conn) {
 					told.push(what);
+				}
+				if let (Some(paths), Msg::Announce { changes }) = (self.paths.get_mut(&conn), &msg) {
+					for (_, change) in changes {
+						if let Change::Live(claim) = change {
+							paths.push((claim.hops, claim.min_rtt));
+						}
+					}
 				}
 				self.nodes[peer].route(conn, msg);
 			}

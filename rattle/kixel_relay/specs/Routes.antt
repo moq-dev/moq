@@ -77,7 +77,7 @@ arrives known peers (via, heard) =
     cond heard.ended None
       (elim (lookup (nat_cmp via) (entries peers)) [
         | None ↦ None
-        | Some peer ↦ arrive known peer.port.cost peer.port.priority peer.port.upstream (demoted peer) heard.offer
+        | Some peer ↦ arrive known peer.port.cost peer.port.priority peer.port.upstream (demoted peer) peer.port.min_rtt heard.offer
       ])
 
 abbrev pub with_via : ℕ → Option Offer → List Best → List Best
@@ -153,6 +153,7 @@ offered leaving offer = record {
   draining = leaving || offer.draining;
   priority = offer.priority;
   cost = offer.cost;
+  min_rtt = offer.min_rtt;
   marked = offer.marked;
 }
 

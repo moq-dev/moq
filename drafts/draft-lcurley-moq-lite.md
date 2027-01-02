@@ -646,11 +646,20 @@ Claim {
   Above (i),              ; <= the path's segment count
   Flags (8),              ; 0x1 = Unavailable, 0x2 = Draining
   Priority (8),           ; higher = preferred (128 = neutral, 255 = publisher's own claim)
+  Hops (opt(i)),          ; 0 = unknown, otherwise physical links + 1 (at most 33)
+  Min RTT (opt(i)),       ; 0 = unknown, otherwise ms + 1
 }
 ~~~
 `Identity` + `Minted` uniquely identify the stream (a minted and non-minted Identity with identical text are distinct).
 `Cost` is what it costs the sender to reach the claim, to be compared only among the sessions of one receiver.
 A claim whose `Above` is `n` is shown `n` segments below the prefix it stands for.
+
+`Hops` and `Min RTT` describe the sender's path to the publisher. Neither enters claim selection.
+A publisher starts both at zero (wire value 1). A receiver adds one physical link to `Hops` and the link's minimum RTT over the last 60 seconds in milliseconds to `Min RTT`, saturating the sum at 2^62-1.
+A received `Hops` above 32 is a `PROTOCOL_VIOLATION`. A receiver discards a claim that would exceed 32 hops on extension.
+An unknown count or sum stays unknown. A missing link measurement makes the sum unknown.
+A claim from moq-lite-01 through moq-lite-07 or moq-transport has both fields unknown, even with an empty relay chain.
+Changes to the baseline or hop count can be sent in `ANNOUNCE_UPDATE`. Live smoothed RTT is never sent in a claim.
 
 ### ANNOUNCE_END {#announce-end}
 ~~~
@@ -1049,6 +1058,7 @@ This document has no IANA actions.
 ## moq-lite-08 (in progress)
 {:numbered="false"}
 
+- Appended `Hops` and `Min RTT` to announcement claims.
 - Appended `Min RTT` to `PROBE`.
 - Removed relay routing: `ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, `ANNOUNCE_FLOOR`, the `Node ID` and `Cost` parameters, `Node` on requests, and `Marked` and `Chain` on claims.
 - Removed `Path Base`, `Path Keep`, and `More` from announcements: a path is always whole, and an edit is one message of at most 1,024 prefixes.

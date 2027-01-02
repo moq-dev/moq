@@ -301,6 +301,7 @@ fn route_id(relay: u64) -> crate::route::NodeName {
 /// A link to a neighbour in `role`.
 fn route_port(role: crate::route::relay::Role) -> crate::route::relay::Port {
 	crate::route::relay::Port {
+		min_rtt: None,
 		cost: 1,
 		priority: 0,
 		upstream: false,
@@ -319,6 +320,8 @@ fn route_leaf() -> crate::route::relay::Port {
 /// A claim at `epoch`, `cost` from its publisher.
 fn route_claim(epoch: u64, cost: u64) -> crate::route::node::Claim {
 	crate::route::relay::Claim {
+		min_rtt: None,
+		hops: None,
 		item: crate::route::node::Attr::new(epoch),
 		cost,
 		priority: i8::MAX,

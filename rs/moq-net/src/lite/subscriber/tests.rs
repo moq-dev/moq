@@ -8928,6 +8928,8 @@ fn announce_ok(version: Version, active: u64) -> impl Fn(&mut crate::coding::Enc
 /// A lite-07 claim `above` segments broader than the path it is shown at.
 fn claim(above: u64) -> crate::route::node::Claim {
 	crate::route::relay::Claim {
+		min_rtt: None,
+		hops: None,
 		item: crate::route::node::Attr::new(0).with_above(above),
 		cost: 0,
 		priority: i8::MAX,
@@ -9452,6 +9454,7 @@ async fn an_announce_0_22_refuses_is_declined_alone() {
 async fn a_route_from_a_peer_without_a_node_counts_its_close() {
 	let node = crate::route::NodeName::new(crate::NodeId::new(7).unwrap());
 	let offer = crate::route::relay::Offer {
+		min_rtt: None,
 		path: vec![crate::route::relay::Hop { node, session: 0 }].into(),
 		draining: false,
 		priority: i8::MAX,
@@ -9570,6 +9573,7 @@ async fn a_peer_that_declared_no_node_sends_no_routes() {
 	};
 	let hop = Hop { node, session: 0 };
 	let offer = Offer {
+		min_rtt: None,
 		path: [hop].into(),
 		draining: false,
 		priority: i8::MAX,

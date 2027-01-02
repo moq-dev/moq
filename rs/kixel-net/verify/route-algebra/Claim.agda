@@ -34,7 +34,7 @@ module Claim where
 open import Data.Bool.Base using (Bool; true; false; _∨_; _∧_; not; if_then_else_)
 open import Data.List.Base using (List; []; length)
 open import Data.Maybe.Base using (Maybe; nothing; just)
-open import Data.Nat.Base using (ℕ; _+_; _≤ᵇ_; z≤n)
+open import Data.Nat.Base using (ℕ; suc; _+_; _≤ᵇ_; z≤n)
 import Data.Nat.Properties as ℕ
 open import Data.Product.Base using (_×_; _,_; proj₁)
 open import Data.Sum.Base using (inj₁)
@@ -169,3 +169,40 @@ policy = record
   }
 
 open Rule policy public
+
+-- The physical path may be longer than the relay chain. A free local filing
+-- adds no link. For an adoption the only new outcome is refusal.
+full : Maybe ℕ → Bool
+full nothing = false
+full (just n) = max-chain ≤ᵇ n
+
+limited : ℕ → Bool → Weight → Weight
+limited 0 _ w = w
+limited (suc _) true _ = invalid
+limited (suc _) false w = w
+
+adopt : Maybe ℕ → Step → Edge → Weight → Weight
+adopt hops f e w = limited (S.cost f) (full hops) (extend f e w)
+
+adopt-increasing : ∀ hops f e w → w ≤ᵣ adopt hops f e w
+adopt-increasing hops f e w with S.cost f | full hops
+... | 0     | _     = extend-increasing f e w
+... | suc _ | true  = below-invalid
+... | suc _ | false = extend-increasing f e w
+
+-- A claim accounts for its path to the publisher and the route to the
+-- announcer exactly once. Absence of either baseline is absorbing.
+over-path : Measurements → ℕ → Maybe ℕ → Measurements
+over-path (h , r) n s = more h , sum r s
+  where
+  more : Maybe ℕ → Maybe ℕ
+  more nothing = nothing
+  more (just count) = just (count + n)
+
+  sum : Maybe ℕ → Maybe ℕ → Maybe ℕ
+  sum (just a) (just b) = just (if a + b ≤ᵇ 4611686018427387903 then a + b else 4611686018427387903)
+  sum _ _ = nothing
+
+claim-independent : ∀ a b x y x′ y′ →
+  proj₁ (observed _≟ᵣ_ _⊕_ (a , x) (b , y)) ≡ proj₁ (observed _≟ᵣ_ _⊕_ (a , x′) (b , y′))
+claim-independent = independent _≟ᵣ_ _⊕_

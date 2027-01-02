@@ -85,7 +85,7 @@ impl Mesh {
 
     fn open(&mut self, at: u8, other: u8, cost: u64, reach: bool) -> Option<PeerId> {
         let role = Role::Routing(name(other as u64 + 1)?);
-        let port = Port { cost, priority: 0, upstream: false, local: false, view_local: false, reach, role };
+        let port = Port { min_rtt: None, cost, priority: 0, upstream: false, local: false, view_local: false, reach, role };
         let relay = self.relays.get_mut(at as usize)?;
         relay.node.connect(port, Grants { publish: relay.whole, subscribe: relay.whole }).ok()
     }

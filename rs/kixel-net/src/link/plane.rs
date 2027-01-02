@@ -4,6 +4,7 @@ use std::{
 	collections::BTreeSet,
 	sync::Arc,
 	task::{Poll, ready},
+	time::Duration,
 };
 
 use super::{
@@ -20,10 +21,10 @@ use super::{
 use crate::{
 	Path, Prefixes,
 	auth::Grant,
-	clock::{Deadline, Deadlines},
+	clock::{Deadline, Deadlines, Instant},
 	goaway::GoingAway,
 	route::{self, NodeName, node, relay},
-	transport::poll::Session,
+	transport::{Metrics as _, poll::Session},
 	wire::{self, Header, Route},
 };
 
@@ -37,6 +38,7 @@ pub(super) struct Context<'a, S: Session> {
 	pub going_away: &'a GoingAway,
 	/// The transport says the peer went quiet.
 	pub stale: bool,
+	pub min_rtt: Option<u64>,
 }
 
 /// What each end may do, as last read from the link's state.
@@ -88,7 +90,55 @@ enum Phase {
 	Off,
 }
 
+/// A baseline can restate every route on this connection. Coalesce qualifying
+/// changes onto the driver's existing wakeup, with no periodic measurement timer.
+pub(super) struct Baseline {
+	pub sent: Option<u64>,
+	at: Option<Instant>,
+	pub deferred: Option<Instant>,
+}
+
+impl Baseline {
+	pub(super) fn new(sent: Option<u64>, at: Instant) -> Self {
+		Self {
+			sent,
+			at: sent.map(|_| at),
+			deferred: None,
+		}
+	}
+
+	pub(super) fn due(&self) -> Option<Instant> {
+		self.at.map(|at| at.saturating_add(Duration::from_secs(5)))
+	}
+
+	pub(super) fn changed(&mut self, next: Option<u64>, now: Instant) -> bool {
+		self.deferred = None;
+		if self.sent == next {
+			return false;
+		}
+		if let (Some(sent), Some(next)) = (self.sent, next) {
+			let delta = sent.abs_diff(next);
+			if delta < 5 || delta < sent.div_ceil(5) {
+				return false;
+			}
+		}
+		if let Some(due) = self.due().filter(|due| now < *due) {
+			self.deferred = Some(due);
+			return false;
+		}
+		self.at = Some(now);
+		self.sent = next;
+		true
+	}
+}
+
+pub(super) fn baseline(session: &impl Session) -> Option<u64> {
+	let ms = session.metrics().min_rtt()?.as_millis();
+	Some(ms.min(u128::from(route::MAX_COST)) as u64)
+}
+
 struct Running {
+	min_rtt: Option<u64>,
 	stream: Arc<node::Stream>,
 	/// The same, in the paths the peer uses.
 	rooted: Rooted,
@@ -303,7 +353,9 @@ impl<S: Session> Plane<S> {
 			Some(_) => service.signals_reach() && link.peer.is_some_and(|peer| peer.reach.contains(&service)),
 			None => true,
 		};
+		let min_rtt = link.min_rtt;
 		let port = relay::Port {
+			min_rtt,
 			cost: link.peer.map_or(1, |peer| peer.cost),
 			priority,
 			// What an end that never forwards learns here goes nowhere else.
@@ -322,6 +374,7 @@ impl<S: Session> Plane<S> {
 		let routing = peer.is_some();
 		let allowed = service.claims(&link.rights.issued).clone();
 		Ok(Phase::Running(Box::new(Running {
+			min_rtt,
 			rooted: Rooted::new(stream.clone(), attach)?,
 			stream,
 			routing,
@@ -384,6 +437,11 @@ impl Running {
 		if !self.leaving && link.going_away.poll_sent(waiter).is_ready() {
 			self.leaving = true;
 			self.stream.leave();
+		}
+		let min_rtt = link.min_rtt;
+		if self.min_rtt != min_rtt {
+			self.min_rtt = min_rtt;
+			self.stream.set_min_rtt(min_rtt);
 		}
 		if self.stale != link.stale {
 			self.stale = link.stale;

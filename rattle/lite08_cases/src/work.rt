@@ -105,6 +105,8 @@ impl Hub {
             ext,
         };
         let claim = Claim {
+            min_rtt: Some(0),
+            hops: Some(0),
             item: Attr { epoch: 0, above: 0 },
             cost: 0,
             priority: 0,

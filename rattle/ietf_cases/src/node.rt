@@ -356,6 +356,7 @@ impl Node {
         let Some(scope) = self.hub.routes.derive(None, rules) else { return false };
         self.hub.routes.set_scope(scope, prefixes);
         let port = Link_ {
+            min_rtt: None,
             cost: 1,
             priority: 0,
             upstream: false,

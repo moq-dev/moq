@@ -67,7 +67,15 @@ pub struct Namespaces {
 
 /// What a session claims for its peer, who says nothing but that it has it.
 fn claim() -> Change {
-    Change::Live(Claim {
+    Change::Live(legacy())
+}
+
+fn legacy() -> Claim
+    ensures { (result.hops ≡ None) × (result.min_rtt ≡ None) }
+{
+    Claim {
+        min_rtt: None,
+        hops: None,
         item: Attr { epoch: 0, above: 0 },
         cost: 0,
         priority: 0,
@@ -75,7 +83,7 @@ fn claim() -> Change {
         unavailable: false,
         chain: Vec::new(),
         marked: false,
-    })
+    }
 }
 
 impl Watch {

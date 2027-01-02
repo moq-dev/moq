@@ -8,7 +8,7 @@ from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, and_then, 
 from Rattle.core.types use cmp-Reverse as Reverse
 from Rattle.kixel_net.types use node-NodeId as NodeId
 from Rattle.kixel_route.specs.Rule use
-    Floors, Link, adopted, claim_order, exported, extend, knows, node_cmp, over, rank_cmp, route_order
+    Floors, Link, across, adopted, claim_order, exported, extend, knows, node_cmp, over, rank_cmp, route_order
 from Rattle.kixel_route.types use
     claim-Attr as Attr, claim-Claim as Claim, offer-Hop as Hop, offer-NodeName as NodeName, offer-Offer as Offer
 from RattleGenerated.Prelude use None, Option, Some
@@ -35,12 +35,13 @@ short_of penalty = pos 127 -ℤ pos penalty
 
 abbrev pub route : (draining : Bool) → (penalty cost : ℕ) → (marked : Bool) → List Hop → Offer
 route draining penalty cost marked path =
-    record { path = path; draining = draining; priority = short_of penalty; cost = cost; marked = marked }
+    record { path = path; draining = draining; priority = short_of penalty; cost = cost; min_rtt = Some 0; marked = marked }
 
 abbrev pub link : (cost penalty : ℕ) → (drains : Bool) → (draining : List (NodeName × Unit {0})) → Floors
     → (marked_here marked_there : Bool) → (session : ℕ) → Link
 link cost penalty drains draining floors marked_here marked_there session = record {
   cost = cost;
+  min_rtt = Some 0;
   priority = short_of penalty;
   drains = drains;
   known = knows draining [] floors;
@@ -92,8 +93,10 @@ choose from (Some one) from' (Some other) =
 
 abbrev pub claim : (epoch above : ℕ) → (draining : Bool) → (penalty cost : ℕ) → (marked : Bool) → List NodeId → Claim
 claim epoch above draining penalty cost marked chain = record {
+  hops = None;
   item = record { epoch = epoch; above = above };
   cost = cost;
+  min_rtt = None;
   priority = short_of penalty;
   draining = draining;
   unavailable = false;
@@ -144,11 +147,17 @@ abbrev pub takes_in : (epoch above : ℕ) → (me : NodeId) → (key : ℕ) → 
 takes_in _ _ _ _ _ None = None
 takes_in epoch above me key drains (Some it) = within_top epoch above (owned me key drains it)
 
+abbrev pub priced : (epoch above : ℕ) → (me : NodeId) → (cost penalty : ℕ) → (marks drains : Bool) → (key : ℕ)
+    → Option Claim → Option Taken
+priced _ _ _ _ _ _ _ _ None = None
+priced epoch above me cost penalty marks drains key (Some given) =
+    takes_in epoch above me key drains (adopted given me true cost (short_of penalty) marks)
+
 abbrev pub adopt : (epoch above : ℕ) → (me : NodeId) → (cost penalty : ℕ) → (marks drains : Bool) → (key : ℕ)
     → Option Claim → Option Taken
 adopt _ _ _ _ _ _ _ _ None = None
 adopt epoch above me cost penalty marks drains key (Some given) =
-    takes_in epoch above me key drains (adopted given me true cost (short_of penalty) marks)
+    takes_in epoch above me key drains (across cost None (adopted given me true cost (short_of penalty) marks))
 
 -- The claim of an announcer in the same routing domain, over the route to it.
 abbrev pub follow : (epoch above : ℕ) → Offer → (origin : NodeName) → Claim → Option Taken

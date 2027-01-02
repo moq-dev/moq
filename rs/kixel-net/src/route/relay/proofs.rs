@@ -442,6 +442,7 @@ impl Neighbour {
 			session: 0,
 		};
 		let trivial = |path: Vec<Hop>, marked| Offer {
+			min_rtt: None,
 			path: path.into(),
 			draining: false,
 			priority: i8::MAX,
@@ -582,6 +583,7 @@ fn long_path<const N: usize>() -> Vec<Hop> {
 
 fn any_offer(path: Vec<Hop>) -> Offer {
 	Offer {
+		min_rtt: kani::any(),
 		path: path.into(),
 		draining: kani::any(),
 		priority: kani::any(),
@@ -592,6 +594,7 @@ fn any_offer(path: Vec<Hop>) -> Offer {
 
 fn any_port() -> Port {
 	Port {
+		min_rtt: kani::any(),
 		cost: kani::any(),
 		priority: kani::any(),
 		upstream: kani::any(),
@@ -1109,7 +1112,7 @@ impl Taken {
 				giver,
 				..
 			} => ClaimStep {
-				up: true,
+				up: port.cost == 0 || self.from().claim.hops.is_none_or(|hops| hops < 32),
 				cost: port.cost.into(),
 				penalty: penalty(port.priority),
 				drains: *draining,
@@ -1162,6 +1165,8 @@ fn any_claim(chain: Vec<Id>) -> Claim<Run> {
 	};
 	kani::assume(item.above <= 4);
 	let claim = Claim {
+		min_rtt: kani::any(),
+		hops: kani::any(),
 		item,
 		cost: kani::any(),
 		priority: kani::any(),
@@ -1171,6 +1176,7 @@ fn any_claim(chain: Vec<Id>) -> Claim<Run> {
 		marked: kani::any(),
 	};
 	kani::assume(claim.cost <= MAX_COST);
+	kani::assume(claim.hops.is_none_or(|n| n <= 32));
 	claim
 }
 
@@ -1179,6 +1185,8 @@ fn published() -> Holding {
 	Holding {
 		holder: NodeName::new(Id::new(PUBLISHER).unwrap()),
 		claim: Claim {
+			min_rtt: Some(0),
+			hops: Some(0),
 			item: Run {
 				epoch: kani::any(),
 				above: 0,
@@ -1341,7 +1349,8 @@ fn adoptions_at_the_chain_limit<const C: usize>() {
 	let (claim, port) = (long_claim::<C>(), any_port());
 	let me = Id::new(3).unwrap();
 	let adopted = claim.adopted(me, true, &port);
-	assert!(adopted.is_some() == (C + 1 < CLAIM_CHAIN));
+	let physical = port.cost == 0 || claim.hops.is_none_or(|n| n < 32);
+	assert!(adopted.is_some() == (C + 1 < CLAIM_CHAIN && physical));
 	if let Some(out) = adopted {
 		assert!(out.chain.len() == C + 1 && out.chain[C] == me && out.chain[C - 1] == claim.chain[C - 1]);
 		assert_claim_adopted(&out, &claim, port.cost);
@@ -1490,6 +1499,28 @@ fn a_claim_step_never_improves_a_claim() {
 	}
 	let port = any_port();
 	let adopted = claim.adopted(me, forwards, &port);
+	let fits = port.cost == 0 || claim.hops.is_none_or(|n| n < 32);
+	assert_eq!(adopted.is_some(), takes(&claim.chain, me, forwards) && fits);
+	kani::cover!(claim.hops == Some(32) && port.cost > 0 && takes(&claim.chain, me, forwards));
+	kani::cover!(claim.hops == Some(31) && port.cost > 0 && adopted.is_some());
+	if let Some(out) = &adopted {
+		assert_eq!(out.hops, claim.hops.map(|n| n + u8::from(port.cost != 0)));
+		let expected = match (claim.min_rtt, port.min_rtt) {
+			(rtt, _) if port.cost == 0 => rtt,
+			(Some(a), Some(b)) => Some((u128::from(a) + u128::from(b)).min(u128::from(MAX_COST)) as u64),
+			_ => None,
+		};
+		assert_eq!(out.min_rtt, expected);
+		assert_eq!(
+			out.rank(),
+			Claim {
+				hops: None,
+				min_rtt: None,
+				..out.clone()
+			}
+			.rank()
+		);
+	}
 	kani::cover!(
 		adopted
 			.as_ref()

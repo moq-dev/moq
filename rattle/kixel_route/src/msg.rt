@@ -113,7 +113,7 @@ pub enum Msg {
         origin: NodeName,
         /// Claim updates in this batch.
         changes: Vec<(Broadcast, Change)>,
-        /// Revision floor certified by this batch.
+        /// Revision floor certified by this batch. Only path observations can change at the same floor.
         floor: Rev,
     },
     /// Whether the sender has a way to `origin`'s claim of `broadcast` for the receiver, which holds it from the sender. That

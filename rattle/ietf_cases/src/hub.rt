@@ -196,6 +196,8 @@ fn split(number: u64) -> (usize, u64) {
 
 pub fn claim(cost: u64) -> Claim {
     Claim {
+        min_rtt: Some(0),
+        hops: Some(0),
         item: Attr { epoch: 0, above: 0 },
         cost,
         priority: 0,

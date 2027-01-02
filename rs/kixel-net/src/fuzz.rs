@@ -434,6 +434,8 @@ fn cast(path: Path) -> Broadcast {
 
 fn attrs(cost: u64) -> Claim {
 	Claim {
+		min_rtt: None,
+		hops: None,
 		item: Attr::new(0),
 		cost,
 		priority: 0,
@@ -772,6 +774,8 @@ fn message(input: &mut Input<'_>) -> Route {
 	let name = |input: &mut Input<'_>| NodeName::new(node_id(u64::from(input.below(4)) + 1));
 	let id = |input: &mut Input<'_>| u64::from(input.below(6));
 	let mut claim = attrs(input.u8().into());
+	claim.hops = input.below(34).checked_sub(1);
+	claim.min_rtt = input.flag().then(|| u64::from(input.u8()));
 	match input.below(14) {
 		0 | 1 => Route::Start {
 			path: input.path(),
@@ -809,6 +813,7 @@ fn message(input: &mut Input<'_>) -> Route {
 				})
 				.collect();
 			Route::Offer(Offer {
+				min_rtt: (hops > 0).then(|| u64::from(input.u8())),
 				path,
 				draining: input.flag(),
 				priority: 0,

@@ -45,6 +45,7 @@ fn identity() -> crate::Identity {
 fn route_stream(node: &crate::route::Node) -> crate::route::node::Stream {
 	use crate::route::relay;
 	let port = relay::Port {
+		min_rtt: None,
 		cost: 1,
 		priority: 0,
 		upstream: false,
@@ -10975,6 +10976,7 @@ async fn own_claims_preserves_explicit_end_when_minted_publisher_has_backup() {
 		.connect(
 			1,
 			Port {
+				min_rtt: None,
 				cost: 1,
 				priority: 0,
 				upstream: false,

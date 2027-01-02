@@ -308,6 +308,7 @@ impl Node {
             // Free, so a claim costs what the links it crossed do.
             let port = Port {
                 cost: 0,
+                min_rtt: Some(0),
                 priority: i8::MAX,
                 upstream: marked,
                 local: !remote,
@@ -966,6 +967,14 @@ impl Node {
     pub fn leave(&mut self, key: Key) {
         self.date();
         self.router.leave(key);
+        self.note(Some(key));
+        self.flush();
+    }
+
+    /// Restate routes and claims that include this link's minimum RTT.
+    pub fn set_min_rtt(&mut self, key: Key, min_rtt: Option<u64>) {
+        self.date();
+        self.router.set_min_rtt(key, min_rtt);
         self.note(Some(key));
         self.flush();
     }

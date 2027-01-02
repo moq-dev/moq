@@ -49,7 +49,9 @@ fn flag(is_set: bool, flag: u8) -> u8 {
     if is_set { flag } else { 0 }
 }
 
-fn read_claim(r: &mut Decoder<'_>, epoch: u64) -> Result<Claim, DecodeError> {
+fn read_claim(r: &mut Decoder<'_>, epoch: u64) -> Result<Claim, DecodeError>
+    ensures { (it : _) → result ≡ Ok it → (it.hops ≡ None) × (it.min_rtt ≡ None) }
+{
     let cost = r.varint()?.min(MAX_COST);
     let above = r.varint()?;
     let flags = r.u8()?;
@@ -69,6 +71,8 @@ fn read_claim(r: &mut Decoder<'_>, epoch: u64) -> Result<Claim, DecodeError> {
         }
     }
     Ok(Claim {
+        min_rtt: None,
+        hops: None,
         item: Attr { epoch, above },
         cost,
         priority,
@@ -96,7 +100,9 @@ fn put_claim(w: &mut Encoder, claim: &Claim) -> Result<(), EncodeError> {
     Ok(())
 }
 
-fn read_offer(r: &mut Decoder<'_>) -> Result<Offer, DecodeError> {
+fn read_offer(r: &mut Decoder<'_>) -> Result<Offer, DecodeError>
+    ensures { (it : _) → result ≡ Ok it → it.min_rtt ≡ None }
+{
     let count = r.varint()?;
     if count == 0 {
         return Err(DecodeError::InvalidValue);
@@ -119,7 +125,7 @@ fn read_offer(r: &mut Decoder<'_>) -> Result<Offer, DecodeError> {
     }
     let priority = wire::priority(r.u8()?);
     let cost = r.varint()?;
-    Ok(Offer { path, draining: has(flags, DRAINING), priority, cost, marked: has(flags, ROUTE_MARKED) })
+    Ok(Offer { min_rtt: None, path, draining: has(flags, DRAINING), priority, cost, marked: has(flags, ROUTE_MARKED) })
 }
 
 fn put_offer(w: &mut Encoder, offer: &Offer) -> Result<(), EncodeError> {

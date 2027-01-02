@@ -63,6 +63,8 @@ pub fn name(at: u64) -> Option<NodeName> {
 
 pub fn claim(cost: u64) -> Claim {
     Claim {
+        min_rtt: Some(0),
+        hops: Some(0),
         item: Attr { epoch: 0, above: 0 },
         cost,
         priority: i8::MAX,

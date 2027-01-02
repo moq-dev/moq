@@ -35,11 +35,12 @@ fn px(text: &str) -> Prefixes {
 }
 
 fn routing_port(peer: NodeName) -> Port {
-    Port { cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Routing(peer) }
+    Port { min_rtt: None, cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Routing(peer) }
 }
 
 fn scoped_port() -> Port {
     Port {
+        min_rtt: None,
         cost: 1,
         priority: 0,
         upstream: false,

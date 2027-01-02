@@ -130,3 +130,22 @@ module _ {A B : Set} (OA : Ordered A) (OB : Ordered B) where
   ... | yes eq = inj₂ (eq , k eq)
   ... | no  ne = inj₁ (a≤a' , ne)
 
+-- Measurements accompany a weight. They cannot be part of Ordered's injective
+-- key, since two observations of the same route must still tie.
+Measurements : Set
+Measurements = Maybe ℕ × Maybe ℕ
+
+-- Lift a choice to observations, keeping the selected observation intact.
+-- In a tie keep the first, even when the second reports a shorter RTT.
+observed : ∀ {A : Set} → Decidable (_≡_ {A = A}) → (A → A → A) →
+           A × Measurements → A × Measurements → A × Measurements
+observed eq pick a b with eq (pick (proj₁ a) (proj₁ b)) (proj₁ a)
+... | yes _ = a
+... | no  _ = b
+
+independent : ∀ {A : Set} (eq : Decidable (_≡_ {A = A})) (pick : A → A → A)
+              (a b : A) (x y x′ y′ : Measurements) →
+              proj₁ (observed eq pick (a , x) (b , y)) ≡ proj₁ (observed eq pick (a , x′) (b , y′))
+independent eq pick a b x y x′ y′ with eq (pick a b) a
+... | yes _ = refl
+... | no  _ = refl

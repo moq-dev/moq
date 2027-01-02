@@ -40,6 +40,7 @@ pub fn nanos(at: Instant) -> u64 {
 
 pub fn offer(path: Vec<Hop>, draining: bool, priority: i8, cost: u64, marked: bool) -> Offer {
 	Offer {
+		min_rtt: None,
 		path: path.into(),
 		draining,
 		priority,
@@ -354,6 +355,12 @@ impl Hub {
 	pub fn leave(&mut self, key: u64) {
 		if let Some(stream) = self.streams.get(&key) {
 			stream.leave();
+		}
+	}
+
+	pub fn set_min_rtt(&mut self, key: u64, min_rtt: Option<u64>) {
+		if let Some(stream) = self.streams.get(&key) {
+			stream.set_min_rtt(min_rtt);
 		}
 	}
 

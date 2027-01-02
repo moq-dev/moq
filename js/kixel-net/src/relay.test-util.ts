@@ -170,5 +170,5 @@ export async function linked(options: LinkOptions = {}, sent: Uint8Array | false
 	const link = await over(client, options);
 	await server.ready;
 	if (sent) await relay.uni(sent, true);
-	return { link, relay };
+	return { link, relay, client };
 }

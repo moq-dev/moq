@@ -1225,6 +1225,7 @@ fn withdrawn_claims_give_back_their_room() {
 fn withdrawn_routed_claims_give_back_their_room() {
 	let origin = Hop::new(1).unwrap().produce();
 	let port = crate::route::relay::Port {
+		min_rtt: None,
 		cost: 1,
 		priority: 0,
 		upstream: false,
@@ -1827,6 +1828,8 @@ fn a_claim_told_before_the_origin_holds_it_is_judged_once_it_does() {
 	let reader = origin.consume().scope_exact("", &[path("room/a/b")]).unwrap();
 	let (mut answer, mut writer, mut peer) = running(reader);
 	let claim = crate::route::node::Claim {
+		min_rtt: None,
+		hops: None,
 		item: crate::route::node::Attr::new(0).with_above(1),
 		cost: 0,
 		priority: 0,
@@ -1930,4 +1933,52 @@ fn a_running_answer_tells_what_a_fresh_one_does() {
 		Ok(())
 	};
 	runner.run(&cases, check).unwrap();
+}
+
+#[test]
+fn lite07_skips_route_and_scoped_claim_changes_it_cannot_encode() {
+	use crate::route::{
+		NodeName,
+		node::{Attr, Change},
+		relay::Offer,
+	};
+	let origin = Hop::new(1).unwrap().produce();
+	let (mut answer, mut writer, mut peer) = running(origin.consume());
+	let remote = NodeName::new(crate::NodeId::new(2).unwrap());
+	let mut offer = Offer::own(remote, remote, false).unwrap();
+	let key = (path("cam"), Identity::random());
+	let mut claim = Claim {
+		item: Attr::new(1),
+		cost: 1,
+		priority: 0,
+		draining: false,
+		unavailable: false,
+		chain: Vec::new(),
+		marked: false,
+		hops: Some(1),
+		min_rtt: Some(7),
+	};
+	for (floor, expected) in [(1, 4), (1, 0), (2, 4)] {
+		answer.route(&mut writer, remote, Some(offer.clone())).unwrap();
+		answer
+			.claims(
+				&mut writer,
+				remote,
+				vec![(key.clone(), Change::Live(claim.clone()))],
+				floor,
+			)
+			.unwrap();
+		answer
+			.announce(&mut writer, super::MAIN, key.clone(), Change::Live(claim.clone()))
+			.unwrap();
+		flush(&mut writer);
+		assert_eq!(peer.take().len(), expected);
+		offer.min_rtt = None;
+		claim.hops = None;
+		claim.min_rtt = None;
+		if expected == 0 {
+			offer.draining = true;
+			claim.draining = true;
+		}
+	}
 }

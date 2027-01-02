@@ -11,6 +11,30 @@ open import Relation.Binary.PropositionalEquality using (_≡_; refl)
 
 open import Claim
 
+_ : limited 1 (full nothing) trivial ≡ trivial
+_ = refl
+
+_ : limited 1 (full (just 31)) trivial ≡ trivial
+_ = refl
+
+_ : limited 1 (full (just 32)) trivial ≡ invalid
+_ = refl
+
+_ : limited 0 (full (just 32)) trivial ≡ trivial
+_ = refl
+
+_ : over-path ((just 1) , (just 7)) 1 (just 30) ≡ ((just 2) , (just 37))
+_ = refl
+
+_ : over-path ((just 0) , (just 0)) 1 nothing ≡ ((just 1) , nothing)
+_ = refl
+
+_ : over-path (nothing , nothing) 1 (just 9) ≡ (nothing , nothing)
+_ = refl
+
+_ : over-path ((just 3) , (just 4611686018427387903)) 1 (just 1) ≡ ((just 4) , (just 4611686018427387903))
+_ = refl
+
 _ : extend (step true 3 128 false false false true 0 nothing (0 , just 2) 5 3) (5 , 2) (valid (route (0 , just 2) false 0 0 false ((2 , 1) ∷ []) ((2 , 0) , 0)))
   ≡ valid (route (0 , just 2) false 128 3 false ((5 , 2) ∷ (2 , 1) ∷ []) ((5 , 0) , 3))
 _ = refl

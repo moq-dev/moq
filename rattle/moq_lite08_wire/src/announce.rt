@@ -15,6 +15,9 @@ pub const MAX_COST: u64 = 0x3fff_ffff_ffff_ffff;
 pub struct Claim {
     pub epoch: u64,
     pub cost: u64,
+    /// Physical links to the publisher and their summed minimum RTT in milliseconds.
+    pub hops: Option<u8>,
+    pub min_rtt: Option<u64>,
     /// How many segments above the path the claim itself is.
     pub above: u64,
     /// Nobody serves it now, but someone may again.
@@ -32,12 +35,49 @@ fn capped(cost: u64) -> u64
     if cost > MAX_COST { MAX_COST } else { cost }
 }
 
+pub fn baseline(ms: Option<u64>) -> Option<u64>
+    ensures small { specs.IsRtt result }
+    ensures same { specs.IsRtt ms → result ≡ ms }
+{
+    match ms {
+        Some(n) => Some(capped(n)),
+        None => None,
+    }
+}
+
+fn wide(hops: Option<u8>) -> Option<u64>
+    ensures { result ≡ hops }
+{
+    match hops {
+        Some(n) => Some(n as u64),
+        None => None,
+    }
+}
+
+fn valid(hops: Option<u64>) -> bool
+    ensures { result ≡ true ↔ specs.IsHops hops }
+{
+    match hops {
+        Some(n) => n <= 32,
+        None => true,
+    }
+}
+
+fn narrow(hops: Option<u64>) -> Option<Option<u8>>
+    ensures { specs.IsHops hops → result ≡ Some hops }
+{
+    match hops {
+        Some(n) => if n <= 32 { Some(Some(n as u8)) } else { None },
+        None => Some(None),
+    }
+}
+
 impl Claim {
     fn write(&self, w: &mut Encoder) -> Result<(), EncodeError>
         ensures wrote { coding.Encoded w result (specs.claim w.old.form self.now) }
         ensures carries { result ≡ Ok tt → specs.IsClaim w.old.form self.now }
     {
-        if self.cost > MAX_COST {
+        if self.cost > MAX_COST || !valid(wide(self.hops)) || baseline(self.min_rtt) != self.min_rtt {
             return Err(EncodeError::BoundsExceeded);
         }
         w.varint(self.epoch)?;
@@ -45,10 +85,12 @@ impl Claim {
         w.varint(self.above)?;
         write_flags(w, self.unavailable, self.draining);
         w.u8(self.priority);
-        Ok(())
+        w.varint_opt(wide(self.hops))?;
+        w.varint_opt(self.min_rtt)
     }
 
     fn read(r: &mut Decoder<'_>) -> Result<Claim, DecodeError>
+        ensures bounded { (it : _) → result ≡ Ok it → specs.IsRtt it.min_rtt }
         ensures kept { coding.Kept r }
         ensures inverse {
             (it : _) → r.old.buf.now ≡ specs.claim r.old.form it → specs.IsClaim r.old.form it
@@ -60,7 +102,9 @@ impl Claim {
         let above = r.varint()?;
         let (unavailable, draining) = read_flags(r)?;
         let priority = r.u8()?;
-        Ok(Claim { epoch, cost, above, unavailable, draining, priority })
+        let hops = narrow(r.varint_opt()?).ok_or(DecodeError::InvalidValue)?;
+        let min_rtt = baseline(r.varint_opt()?);
+        Ok(Claim { epoch, cost, above, unavailable, draining, priority, hops, min_rtt })
     }
 }
 

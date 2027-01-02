@@ -107,6 +107,8 @@ fn pair(a: Node, b: Node) -> (Node, Node) {
 /// A claim as its publisher makes it.
 fn own(item: Attr) -> Claim<Attr> {
 	Claim {
+		min_rtt: None,
+		hops: None,
 		item,
 		cost: 0,
 		priority: i8::MAX,
@@ -316,6 +318,7 @@ impl RelaySim {
 			_ => Role::Routing(self.id(y)),
 		};
 		Port {
+			min_rtt: None,
 			cost,
 			priority,
 			upstream,

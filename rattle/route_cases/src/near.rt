@@ -213,6 +213,7 @@ impl Near {
         }
         let reach = far.is_none() || arg / 10 % 3 != 0;
         let port = Port {
+            min_rtt: None,
             cost: (arg / 5 % 2) as u64 + 1,
             priority: 0,
             upstream: false,
@@ -265,7 +266,7 @@ impl Near {
             None => 0,
         };
         side.offers.insert(to, (path.clone(), revision));
-        let offer = Offer { path, draining: more / 72 % 4 == 3, priority: 0, cost, marked: false };
+        let offer = Offer { min_rtt: None, path, draining: more / 72 % 4 == 3, priority: 0, cost, marked: false };
         self.say(peer, Msg::Route { origin: name(to)?, offer: Some(offer) });
         self.copy(peer, to)
     }

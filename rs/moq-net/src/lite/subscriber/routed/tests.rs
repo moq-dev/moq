@@ -40,6 +40,7 @@ fn route(node: NodeName) -> Wire {
 		.collect();
 	Wire::Route {
 		offer: Offer {
+			min_rtt: None,
 			path: path.into(),
 			draining: false,
 			priority: i8::MAX,
@@ -60,6 +61,8 @@ fn draining(node: NodeName) -> Wire {
 
 fn claim(above: u64) -> Claim<Attr> {
 	Claim {
+		min_rtt: None,
+		hops: None,
 		item: Attr::new(0).with_above(above),
 		cost: 0,
 		priority: i8::MAX,
@@ -719,6 +722,21 @@ async fn a_routing_neighbours_claims_wait_for_their_floor() {
 	assert!(shown.available);
 }
 
+/// Published Lite 07 never permits the same floor again, even for an identical claim.
+#[kio::test]
+async fn lite07_rejects_a_repeated_floor() {
+	let (subscriber, _consumer) = forwarding();
+	let mut routed = routing(&subscriber);
+	routed.receive(route(PEER)).unwrap();
+	routed.receive(start("live/a")).unwrap();
+	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
+	routed.receive(Wire::Change { id: 0, claim: claim(0) }).unwrap();
+	assert!(matches!(
+		routed.receive(Wire::Floor { id: 0, revision: 1 }),
+		Err(Error::ProtocolViolation)
+	));
+}
+
 /// A routing neighbour that withholds the floor holds one change per claim here,
 /// however often it updates the claim, and none for a claim it starts and ends.
 #[kio::test]
@@ -1146,6 +1164,7 @@ async fn an_unpublishable_claim_is_refused_alone() {
 /// A second routing neighbour of `subscriber`'s node, asking for the whole tree.
 fn neighbour(subscriber: &Subscriber) -> node::Stream {
 	let port = relay::Port {
+		min_rtt: None,
 		cost: 1,
 		priority: 0,
 		upstream: false,

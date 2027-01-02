@@ -1,6 +1,7 @@
 //! Routes that neighbours offer, and those offered to them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use kixel_net::Path;
 use kixel_route::offer::{floor_of, pairs};
@@ -113,6 +114,9 @@ impl Router {
     /// `from` no longer offers `origin`: its copy of the claims goes with the route.
     pub(crate) fn unhear(&mut self, origin: NodeName, from: Key) {
         let Some(heard) = self.routes.unhear(origin, from) else { return };
+        if let Some(known) = self.known.get_mut(&origin) {
+            known.different.remove(&from);
+        }
         if let Some(peer) = self.peers.get_mut(&from) {
             peer.offers.remove(&origin);
         }
@@ -339,9 +343,11 @@ impl Router {
         // Every claim shown through the route carries its mark, whatever the rank.
         let mut moved = flipped;
         let mut remarked = false;
+        let mut metrics_changed = false;
         if let (Some(was), Some(pick)) = (&was, &pick) {
             moved = was.offer.rank() != pick.offer.rank();
             remarked = was.offer.marked != pick.offer.marked;
+            metrics_changed = was.via != pick.via || was.offer.min_rtt != pick.offer.min_rtt || was.offer.hops() != pick.offer.hops();
         }
         match &pick {
             Some(best) => {
@@ -368,12 +374,34 @@ impl Router {
                 }
             }
         }
-        if !all_dirty && moved {
+        if !all_dirty && (moved || metrics_changed) {
             if let Some(ranked) = self.ranked.remove(&origin) {
                 self.rerank_shown(origin, ranked);
             }
         }
         self.stale.insert(origin);
+        if let Some(best) = self.routes.best().get(&origin) {
+            if current != Some(best.via) {
+                let via = best.via;
+                let mut touched = BTreeSet::new();
+                if let Some(known) = self.known.get(&origin) {
+                    if let Some(names) = known.different.get(&via) {
+                        touched = names.clone();
+                    }
+                    // A lagging neighbour may not even have the claim yet.
+                    if let Some(offers) = self.routes.heard().get(&origin) {
+                        if let Some(heard) = offers.get(&via) {
+                            for (_, names) in known.by_revision.range((Bound::Excluded(&heard.floor), Bound::Unbounded)) {
+                                for name in names {
+                                    touched.insert(name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                self.refresh_measurements(origin, via, touched);
+            }
+        }
     }
 
     /// The rank of the route to `origin` moved: each of `ranked`, its broadcasts that the rank reached, that it still reaches
@@ -486,7 +514,9 @@ impl Router {
         }
     }
 
-    pub(crate) fn advertise_to(&mut self, origin: NodeName, peer: Key) {
+    pub(crate) fn advertise_to(&mut self, origin: NodeName, peer: Key)
+        ensures { self.new.routes.best ≡ self.old.routes.best }
+    {
         let offer = self.offer_for(origin, peer);
         // Unchanged, unless a closed session ended what it was sent, which it is owed.
         let fresh = match self.routes.sent_of(peer, origin) {
@@ -538,7 +568,9 @@ impl Router {
     }
 
     /// Unindex a live route sent to `peer`.
-    pub(crate) fn unsend(&mut self, peer: Key, origin: NodeName, offer: Option<Offer>) {
+    pub(crate) fn unsend(&mut self, peer: Key, origin: NodeName, offer: Option<Offer>)
+        ensures { self.new.routes ≡ self.old.routes }
+    {
         let Some(offer) = offer else { return };
         for hop in offer.path {
             let mut is_empty = false;

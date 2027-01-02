@@ -133,6 +133,7 @@ impl RouteMesh {
 		};
 		for j in 0..shape.downstream {
 			let port = Port {
+				min_rtt: None,
 				cost: 1,
 				priority: 0,
 				upstream: false,
@@ -193,6 +194,7 @@ impl RouteMesh {
 			},
 		];
 		Offer {
+			min_rtt: None,
 			path: path.into(),
 			draining: false,
 			priority: i8::MAX,
@@ -204,6 +206,7 @@ impl RouteMesh {
 	/// Upstream neighbour `i` connects and offers every route with its claims.
 	pub fn open(&mut self, i: usize) -> RouteTally {
 		let port = Port {
+			min_rtt: None,
 			cost: 1 + i as u64,
 			priority: 0,
 			upstream: false,

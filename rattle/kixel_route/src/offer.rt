@@ -65,9 +65,27 @@ pub struct Offer {
     pub cost: Metric,
     /// A marked link is on its path, so it is never sent over another.
     pub marked: bool,
+    /// Sum of link minimum RTTs in milliseconds, unknown if any link did not report.
+    pub min_rtt: Option<u64>,
 }
 
 impl Offer {
+    /// Physical links in a received route. The receiver is implicit and a marked alias adds no link.
+    pub fn hops(&self) -> u8
+        ensures { result ≡ specs.hops self.now }
+    {
+        if self.cost == 0 {
+            return 0;
+        }
+        let mut count = self.path.len();
+        if let Some(first) = self.path.first() {
+            if first.node.marked {
+                count = count.saturating_sub(1);
+            }
+        }
+        if count > 255 { 255 } else { count as u8 }
+    }
+
     /// Preference rank of this route offer (lower compares better).
     pub fn rank(&self) -> Rank
         ensures { result ≡ (self.now.draining, record { field-0 = self.now.priority }, self.now.cost) }
@@ -89,7 +107,7 @@ impl Offer {
             path.push(Hop { node: origin, session: 0 });
         }
         path.push(Hop { node: me, session: 0 });
-        Some(Offer { path, draining: false, priority: i8::MAX, cost: 0, marked: origin.marked })
+        Some(Offer { path, draining: false, priority: i8::MAX, cost: 0, marked: origin.marked, min_rtt: Some(0) })
     }
 
     /// This route, as node `me` holds it over its session `session`, sent on to routing neighbour `to` over a link
@@ -105,7 +123,7 @@ impl Offer {
             path.push(*hop);
         }
         path.push(Hop { node: me, session });
-        Some(Offer { path, draining: self.draining, priority: self.priority, cost: self.cost, marked: self.marked })
+        Some(Offer { path, draining: self.draining, priority: self.priority, cost: self.cost, marked: self.marked, min_rtt: self.min_rtt })
     }
 
     /// Whether the rule could have built this route to `origin`, as `sender` offers it to relay `me`: the sender
@@ -180,6 +198,8 @@ pub struct Port {
     pub reach: bool,
     /// Neighbour role on this link.
     pub role: Role,
+    /// Minimum RTT of this link in milliseconds.
+    pub min_rtt: Option<u64>,
 }
 
 impl Port {
@@ -261,7 +281,7 @@ impl Here<'_> {
         ensures {
             result ≡
                 specs.arrive (specs.knows self.now.draining.now self.now.dead.now self.now.closed.now) port.now.cost
-                    port.now.priority port.now.upstream draining offer.now
+                    port.now.priority port.now.upstream draining port.now.min_rtt offer.now
         }
     {
         if offer.path.len() >= MAX_HOPS || self.is_closed(&offer.path) {
@@ -275,6 +295,7 @@ impl Here<'_> {
             priority: if offer.priority <= port.priority { offer.priority } else { port.priority },
             cost,
             marked: offer.marked || port.upstream,
+            min_rtt: crate::claim::rtt(offer.min_rtt, port.min_rtt),
         })
     }
 }

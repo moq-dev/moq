@@ -158,6 +158,14 @@ fn decode_reach(body: &mut Decoder<'_>) -> Result<Reach, DecodeError> {
 	})
 }
 
+fn encode_rtt(body: &mut Encoder, min_rtt: Option<u64>) {
+	body.varint(min_rtt.map_or(0, |ms| ms.min(route::MAX_COST) + 1));
+}
+
+fn decode_rtt(body: &mut Decoder<'_>) -> Result<Option<u64>, DecodeError> {
+	Ok(body.varint()?.checked_sub(1).map(|ms| ms.min(route::MAX_COST)))
+}
+
 fn encode_offer(body: &mut Encoder, offer: &Offer) -> Result<(), EncodeError> {
 	if offer.path.is_empty() || offer.path.len() > route::MAX_HOPS {
 		return Err(EncodeError);
@@ -177,6 +185,7 @@ fn encode_offer(body: &mut Encoder, offer: &Offer) -> Result<(), EncodeError> {
 	body.u8(flags);
 	body.u8(priority_to_wire(offer.priority));
 	body.varint(offer.cost);
+	encode_rtt(body, offer.min_rtt);
 	Ok(())
 }
 
@@ -199,17 +208,22 @@ fn decode_offer(body: &mut Decoder<'_>) -> Result<Offer, DecodeError> {
 	if flags & !(ROUTE_MARKED | DRAINING) != 0 {
 		return Err(DecodeError::Invalid("an unknown route flag"));
 	}
-	Ok(Offer {
+	let offer = Offer {
 		path,
 		draining: flags & DRAINING != 0,
 		priority: priority_from_wire(body.u8()?),
 		cost: body.varint()?,
 		marked: flags & ROUTE_MARKED != 0,
-	})
+		min_rtt: decode_rtt(body)?,
+	};
+	if count == 1 && (offer.cost != 0 || offer.min_rtt.is_some_and(|ms| ms != 0)) {
+		return Err(DecodeError::Invalid("a nonzero cost or RTT on a self-route"));
+	}
+	Ok(offer)
 }
 
 fn encode_claim(body: &mut Encoder, claim: &Claim) -> Result<(), EncodeError> {
-	if claim.chain.len() >= route::MAX_HOPS {
+	if claim.chain.len() >= route::MAX_HOPS || claim.hops.is_some_and(|n| usize::from(n) > route::MAX_HOPS) {
 		return Err(EncodeError);
 	}
 	body.varint(claim.item.epoch);
@@ -231,6 +245,8 @@ fn encode_claim(body: &mut Encoder, claim: &Claim) -> Result<(), EncodeError> {
 	for relay in &claim.chain {
 		body.varint(relay.get());
 	}
+	body.varint(claim.hops.map_or(0, |n| u64::from(n) + 1));
+	encode_rtt(body, claim.min_rtt);
 	Ok(())
 }
 
@@ -259,6 +275,12 @@ fn decode_claim(body: &mut Decoder<'_>) -> Result<Claim, DecodeError> {
 		unavailable: flags & UNAVAILABLE != 0,
 		chain: (0..count).map(|_| decode_id(body)).collect::<Result<_, _>>()?,
 		marked: flags & CLAIM_MARKED != 0,
+		hops: match body.varint()?.checked_sub(1) {
+			None => None,
+			Some(n) if n <= route::MAX_HOPS as u64 => Some(n as u8),
+			Some(_) => return Err(DecodeError::Invalid("a claim of more than 32 hops")),
+		},
+		min_rtt: decode_rtt(body)?,
 	})
 }
 

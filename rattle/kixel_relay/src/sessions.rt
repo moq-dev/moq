@@ -313,6 +313,23 @@ impl Router {
         self.rerank(peer);
     }
 
+    /// Refresh a live link without charging the link again or changing any rank.
+    pub fn set_min_rtt(&mut self, peer: Key, min_rtt: Option<u64>) {
+        let Some(state) = self.peers.get_mut(&peer) else { return };
+        if state.port.min_rtt == min_rtt || state.port.cost == 0 {
+            return;
+        }
+        state.port.min_rtt = min_rtt;
+        for broadcast in state.broadcasts() {
+            let Some(given) = state.given(&broadcast) else { continue };
+            let Some(givers) = self.givers.get_mut(&broadcast) else { continue };
+            if let Some(claim) = givers.get_mut(&peer) {
+                claim.min_rtt = kixel_route::claim::rtt(given.min_rtt, min_rtt);
+            }
+        }
+        self.rerank(peer);
+    }
+
     /// This node is leaving its session with `peer`: every route and claim `peer` gave ranks as draining here, and every
     /// route this node offers over that session is offered as draining, so readers at both ends move to a successor's
     /// routes as they land. A successor session ranks as usual.
