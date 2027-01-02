@@ -2590,3 +2590,111 @@ test("finishing a Legacy Producer returns a track that takes no frame", () => {
 	// @ts-expect-error a finished track takes no frame
 	expect(() => finished.encode(new Uint8Array([1]), Duration.micros(33_000), true)).toThrow();
 });
+
+// Why a reader goes without groups: a live join on 20 ms groups with a 50 ms max delay, 900 ms behind
+// the newest and waiting on the first frame of the group before it. Each loses a run its own way.
+const losses = {
+	// Held whole, and dropped here to catch up.
+	shed: (track: Track.Producer) => {
+		for (let ms = 500; ms < 800; ms += 20) {
+			const timestamp = Time.Timestamp.fromMillis(ms);
+			const payload = encodeLegacyFrame(ms * 1000, new Uint8Array([1]));
+			track.appendGroup({ payload, timestamp }).finishAt(BigInt((ms + 20) * 1000));
+		}
+	},
+	expired: (track: Track.Producer) => hooks.dropTrackGroups(track, 100_000n, 200_000n, { reason: "old" }),
+	missing: (track: Track.Producer) => hooks.dropTrackGroups(track, 300_000n, 400_000n, { reason: "drop" }),
+};
+for (const causes of [["shed"], ["expired"], ["missing"], ["expired", "missing", "shed"]] as const) {
+	test(`Consumer reports ${causes.join("+")} groups in one warning`, async () => {
+		const track = micro("test");
+		const max = Duration.millis(50);
+		const consumer = new Consumer(track.subscribe({ ranges: [{ start: { live: { min: null, max } } }] }), {
+			format: new LegacyFormat("audio"),
+			delay: { max },
+		});
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			writeGroupWithLegacyFrames(track, 0n, [0]);
+			expect(await nextFrame(consumer)).toMatchObject({ group: 0n });
+			const resumes = consumer.next();
+			for (const cause of ["expired", "missing", "shed"] as const) {
+				if ((causes as readonly string[]).includes(cause)) losses[cause](track);
+			}
+			const head = hooks.createEmpty(track, 860_000n);
+			writeGroupWithLegacyFrames(track, 900_000n, [900_000]);
+			await flush();
+			expect(warn).not.toHaveBeenCalled();
+			// Only what upstream expired reads as evicted while the reader waits.
+			expect(consumer.evicted.peek()).toBe((causes as readonly string[]).includes("expired"));
+
+			for (const ms of [860, 870, 880]) {
+				head.writeFrame({
+					payload: encodeLegacyFrame(ms * 1000, new Uint8Array([2])),
+					timestamp: Time.Timestamp.fromMillis(ms),
+				});
+			}
+			head.finish();
+			expect(await resumes).toMatchObject({ kind: "gap", duration: Duration.millis(860) });
+			for (const ms of [860, 870, 880]) {
+				expect(frameOf(await consumer.next()).timestamp.asMillis()).toBe(ms);
+			}
+			expect(consumer.evicted.peek()).toBe(false);
+			expect(warn.mock.calls).toEqual([
+				[`skipping ${causes.join("+")} groups: track=test 1 -> 860000 behind=900ms`],
+			]);
+		} finally {
+			consumer.close();
+			track.finish();
+			track.close();
+			warn.mockRestore();
+		}
+	});
+}
+
+// The transport reports a group cut in its cache as a gap itself, so this one fails once handed over.
+for (const [code, cause] of [
+	[StreamCode.Evicted, "expired"],
+	[StreamCode.Cancel, "missing"],
+] as const) {
+	test(`Consumer reports a late group upstream reset with ${code} as ${cause}, not shed`, async () => {
+		const track = micro("test");
+		const max = Duration.millis(50);
+		const ordered = track.subscribe({ ranges: [{ start: { live: { min: null, max } } }] }).ordered();
+		const consumer = new Consumer(track.subscribe(), {
+			format: new LegacyFormat("audio"),
+			delay: { max },
+			ordered,
+		});
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			writeGroupWithLegacyFrames(track, 0n, [0]);
+			expect(await nextFrame(consumer)).toMatchObject({ group: 0n });
+			const resumes = consumer.next();
+			const cut = hooks.createEmpty(track, 100_000n);
+			// Two frames, so one is still unread when the group is judged by its first.
+			for (const ms of [100, 110]) {
+				cut.writeFrame({
+					payload: encodeLegacyFrame(ms * 1000, new Uint8Array([1])),
+					timestamp: Time.Timestamp.fromMillis(ms),
+				});
+			}
+			writeGroupWithLegacyFrames(track, 200_000n, [200_000]);
+			writeGroupWithLegacyFrames(track, 300_000n, [300_000]);
+			const take = ordered.tryNextItem.bind(ordered);
+			spyOn(ordered, "tryNextItem").mockImplementation(() => {
+				const item = take();
+				if (item?.group?.start === 300_000n) hooks.abortGroup(cut, new NetError.Stream(code));
+				return item;
+			});
+			await flush();
+			expect(await resumes).toMatchObject({ kind: "gap" });
+			expect(warn.mock.calls).toEqual([[`skipping ${cause} groups: track=test 1 -> 200000 behind=300ms`]]);
+		} finally {
+			consumer.close();
+			track.finish();
+			track.close();
+			warn.mockRestore();
+		}
+	});
+}
