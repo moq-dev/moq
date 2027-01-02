@@ -1099,12 +1099,11 @@ impl Parts {
         }
     }
 
-    /// Cancels an in-flight upstream fetch, clearing its local tracking state and enqueuing `Errand::Unsubscribe`.
+    /// Cancels an in-flight upstream fetch, clearing its local fetch tracking and enqueuing `Errand::Unsubscribe`.
+    /// Leaves `ties` and `paths` intact until `Parts::untie` or `Note::Lost` runs after `session.cancel` releases any held slices.
     fn cancel_fetch(&mut self, fetch: u64) -> bool {
         let Some((conn, sub, _)) = self.fetching.remove(&fetch) else { return false };
         self.cut.retain(|it| it.0 != fetch);
-        self.ties.remove(&(conn, sub));
-        self.paths.remove(&(conn, sub));
         self.errands.push_back((conn, Errand::Unsubscribe { sub }));
         true
     }

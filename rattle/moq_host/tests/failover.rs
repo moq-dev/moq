@@ -1201,3 +1201,47 @@ fn fetch_only_track_releases_route_watch_on_completion_cancel_and_close() {
 		close(it.net);
 	}
 }
+
+/// Cancelling a non-ranged (`moq-lite-08`) upstream fetch must leave `(conn, sub)` in `parts.ties`
+/// until `Errand::Unsubscribe` or `Session::untie` actually releases the session's slab ownership,
+/// so `Track::is_idle()` stays `false` if `Track::left` drops the queued unsubscribe before `untie`.
+#[test]
+fn cancelled_non_ranged_fetch_stays_non_idle_until_session_unties() {
+	let mut net = Net::new(3);
+	let up = net.link(1, 0, 8, true);
+	let down = net.link(2, 1, 7, false);
+	net.nodes[0].origin.publish("room", "cam").expect("a broadcast");
+	let audio = net.nodes[0].create("room", "cam", "audio", false);
+	for key in [0u64, 10, 20] {
+		net.nodes[0].write(audio, key, &[&frame(key, 0)]);
+	}
+	net.run();
+
+	// Stall the upstream moq-lite-08 link so the relay's fetch opens on node 1's upstream session
+	// (inserting `(up, sub)` into `parts.ties` with no live TrackBridge) without completing.
+	net.stalled.insert(up);
+	net.deaf.insert(2);
+	net.inject(1, down, 100, &lite07_bounded_audio_subscribe(10, 20));
+	net.run();
+	let audio_at_1 = net.nodes[1].origin.number("room", "cam", "audio").unwrap();
+	assert_eq!(net.nodes[1].requests(audio_at_1), 1);
+	assert!(!net.nodes[1].is_idle(audio_at_1));
+
+	// Cancel the downstream fetch (`Call::Reset` -> `Parts::cancel_fetch`) without dispatching
+	// `Errand::Unsubscribe` to `up`, then drop queued errands via `Track::left` before `Session::untie`.
+	net.nodes[1].reset_pending(down, 100, audio_at_1);
+	assert_eq!(net.nodes[1].requests(audio_at_1), 0);
+	net.nodes[1].track_left(audio_at_1, up);
+	assert!(
+		!net.nodes[1].is_idle(audio_at_1),
+		"track must remain non-idle while session still holds the cancelled non-ranged fetch tie"
+	);
+
+	// Once the upstream session leaves and unties the track, `ties` clears and the track becomes idle.
+	net.nodes[1].leave(up);
+	assert!(
+		net.nodes[1].is_idle(audio_at_1),
+		"track must become idle after session.untie releases the tie"
+	);
+	close(net);
+}
