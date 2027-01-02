@@ -1155,8 +1155,9 @@ outcomes deterministically in Rust CI, without retries or implicit `--stitch`.
 browser interop. It runs weekly on `main`, and on demand. The `ts` and `coverage`
 jobs enter the Nix devShell once and dispatch their independent cases through
 `just test ts-parallel validation` and `just test ts-parallel coverage`.
-`TS_PARALLELISM` bounds the number of cases in flight, and each case gets its own
-`HARNESS_RUNS` root while the shared port allocator prevents socket collisions.
+`TS_PARALLELISM` optionally overrides the derived worker budget, which is capped
+at eight, and each case gets its own `HARNESS_RUNS` root while the shared port
+allocator prevents socket collisions.
 The runner waits for every case and prints every failure. To run one local case
 while debugging, set `TS_PARALLEL_CASES`, such as
 `TS_PARALLEL_CASES=release-timing TS_PARALLELISM=1 just test ts-parallel validation`.

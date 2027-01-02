@@ -50,7 +50,6 @@ jobs:
         run: nix develop .#rs --command just test ts-parallel validation
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          TS_PARALLELISM: "8"
 
       - name: Upload failure artifacts
         if: ${{ failure() || cancelled() }}
@@ -90,7 +89,6 @@ jobs:
         run: nix develop .#rs --command just test ts-parallel coverage
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          TS_PARALLELISM: "8"
 
       - name: Upload failure artifacts
         if: ${{ failure() || cancelled() }}

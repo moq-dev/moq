@@ -137,13 +137,13 @@ run_case() {
 }
 
 # Keep enough independent work in flight to use the runner without letting every
-# FFmpeg and Rust process multiply the full CPU count. The CI runner's worker
-# budget is the default, with an explicit override for local profiling.
+# FFmpeg and Rust process multiply the full CPU count. The runner's worker
+# budget is the default, capped at eight, with an explicit override for profiling.
 if [[ -n "${TS_PARALLELISM:-}" ]]; then
     jobs=$TS_PARALLELISM
 else
-    # Keep the default within the shared-host budget. CI sets this explicitly
-    # to the measured eight-slot setting, while local runs honor QUEST_WORKERS.
+    # Keep the default within the shared-host budget. CI and local runs derive
+    # the host worker budget, while this runner remains capped at eight slots.
     source "$REPO/sh/workers.sh"
     jobs=$(moq_workers)
     ((jobs > 8)) && jobs=8
