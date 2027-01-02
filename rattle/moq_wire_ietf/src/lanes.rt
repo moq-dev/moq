@@ -2,6 +2,7 @@
 
 use fetch_coalesce::handler::Answer as Got;
 use group_cache::group::{Cut, Group, Prev, State};
+use kio::clock::Instant;
 use live_track::id::{self, Id};
 use moq_wire_ietf_data::{Broken, fetch, props, subgroup};
 use moq_wire_ietf_session::{Flow, Session, Transport};
@@ -76,6 +77,8 @@ pub(crate) struct Lane {
     of: Option<u64>,
     current: Option<Current>,
     is_waiting: bool,
+    /// When the peer last got on with it. `None` while this side has yet to read what is here.
+    read: Option<Instant>,
     has_fin: bool,
     /// The group or the track ended, so nothing is left to say.
     is_over: bool,
@@ -99,6 +102,7 @@ impl Lane {
             of: None,
             current: None,
             is_waiting: false,
+            read: None,
             has_fin: false,
             is_over: false,
         }
@@ -110,7 +114,20 @@ impl Lane {
 
     /// Whether it was put off, and has to be tried again.
     pub(crate) fn wake(&mut self) -> bool {
+        if self.is_waiting {
+            self.read = None;
+        }
         std::mem::take(&mut self.is_waiting)
+    }
+
+    /// Since when its peer owes the rest. `None` if what it waits for isn't that.
+    pub(crate) fn since(&self) -> Option<Instant> {
+        if self.is_waiting { None } else { self.read }
+    }
+
+    /// Whether what is here waits for this side alone.
+    pub(crate) fn is_unread(&self) -> bool {
+        self.read.is_none()
     }
 
     pub(crate) fn release(self, slab: &mut StreamSlab) {
@@ -167,9 +184,11 @@ impl Pull {
         };
         lane.is_waiting = !self.is_ready(&lane, engine);
         if lane.is_waiting {
+            lane.read = None;
             self.lanes.insert(stream, lane);
             return Flow::Later;
         }
+        let before = bytes.len();
         let next = if lane.carry.is_empty() {
             self.read(&mut lane, bytes, engine)
         } else {
@@ -184,6 +203,9 @@ impl Pull {
             *bytes = &bytes[bytes.len() - left..];
             next
         };
+        if bytes.len() < before || lane.read.is_none() {
+            lane.read = Some(engine.now());
+        }
         match next {
             Ok(Next::Wait) => {
                 lane.is_waiting = true;
@@ -191,6 +213,9 @@ impl Pull {
                 Flow::Later
             }
             Ok(Next::More) => {
+                if !bytes.is_empty() {
+                    lane.read = Some(engine.now());
+                }
                 lane.carry.extend_from_slice(*bytes);
                 *bytes = &[];
                 if lane.has_fin {
@@ -748,6 +773,9 @@ impl Pull {
     fn leave<E: Engine, T: Transport>(&mut self, id: u64, engine: &mut E, session: &mut Session, out: &mut T) {
         let Some(sub) = self.subs.get_mut(&id) else { return };
         sub.open = sub.open.saturating_sub(1);
+        if sub.open == 0 {
+            sub.restart(engine.now());
+        }
         if sub.head == Head::Over {
             if let Some(join) = sub.join.take() {
                 self.joins.remove(&join);

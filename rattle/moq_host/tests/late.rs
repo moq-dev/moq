@@ -423,3 +423,125 @@ fn competing_waiters(expire: bool) {
 	assert!(sent(&net, b"waiting"), "{:?}", net.unheard);
 	close(net);
 }
+
+/// The requests of this kind that node 1 made and node 0 has yet to hear, each with the stream for the answer.
+fn asked(net: &Net, kind: u8) -> Vec<(u64, Vec<u8>)> {
+	let mut all = std::collections::BTreeMap::<u64, Vec<u8>>::new();
+	for (_, out) in &net.unheard {
+		if let Out::Write { stream, bytes } = out
+			&& stream % 4 == 0
+		{
+			all.entry(stream ^ 1).or_default().extend(bytes);
+		}
+	}
+	all.into_iter().filter(|(_, bytes)| bytes[0] == kind).collect()
+}
+
+const SECOND: u64 = 1_000_000_000;
+
+/// The second stream that a client opens both ways, as its peer names it. The first one asks for the broadcasts.
+const REQUEST: u64 = 5;
+
+/// PUBLISH_DONE overtakes the last groups. Each may take as long as it goes on, but none may stall for 5 seconds.
+#[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
+fn groups_that_still_come_outlive_publish_done() {
+	for stalls in [false, true] {
+		for (version, done) in [(moqt(18), &[11, 0, 3, 2, 2, 0][..]), (moqt(23), &[11, 3, 2, 2, 0])] {
+			let mut net = Net::new(2);
+			let conn = net.link(1, 0, version, false);
+			let track = net.nodes[0].publish("room", "cam", "video");
+			net.run();
+			let reader = net.nodes[1].subscribe("room", "video");
+			net.run();
+			// It said that it is done, so nothing makes it reset what is still on its way.
+			net.deaf.insert(0);
+			for key in [0, 10] {
+				net.nodes[0].append(track, key, 0, b"first", None);
+			}
+			net.run();
+			assert_eq!(net.nodes[1].deadline(conn), None);
+			net.inject(1, conn, REQUEST, done);
+			net.run();
+			assert_eq!(net.nodes[1].deadline(conn), Some(net.nodes[1].now + 5 * SECOND));
+			let begun = net.nodes[1].now;
+			for index in 1..4 {
+				net.wait(3 * SECOND);
+				for key in [0, 10] {
+					if key == 0 || !stalls {
+						net.nodes[0].append(track, key, index, b"more", None);
+					}
+				}
+				net.run();
+				let stalled = stalls.then_some(begun + 5 * SECOND).filter(|_| index == 1);
+				if index == 1 || !stalls {
+					let due = stalled.unwrap_or(net.nodes[1].now + 5 * SECOND);
+					assert_eq!(net.nodes[1].deadline(conn), Some(due), "{version:x}");
+				} else {
+					assert_eq!(net.nodes[1].deadline(conn), None, "{version:x}");
+				}
+			}
+			if !stalls {
+				net.nodes[0].end(track, 0);
+				net.run();
+				net.nodes[0].end(track, 10);
+				net.run();
+				for _ in 0..2 {
+					let Got::Group { key, .. } = net.nodes[1].poll(reader) else { panic!("{version:x}") };
+					let (frames, is_whole) = net.nodes[1].frames(reader, key);
+					assert_eq!((frames.len(), is_whole), (4, true), "{version:x}, {key}");
+				}
+				assert_eq!(net.nodes[1].deadline(conn), None);
+			}
+			close(net);
+		}
+	}
+}
+
+/// This side holds back the header of one more group than may be open at once. The peer isn't late with that once all others
+/// landed, however long these took.
+#[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
+fn a_header_held_back_here_is_not_late() {
+	let mut net = Net::new(2);
+	let conn = net.link(1, 0, 8, false);
+	net.nodes[0].publish("room", "cam", "video");
+	net.run();
+	net.deaf.insert(0);
+	net.nodes[1].subscribe_from("room", "video", Since::Position { group: 1, frame: 0 }, End::BeforeKey(34));
+	net.run();
+	// What is live is past all that this one wants, which takes a request of its own.
+	let live = asked(&net, 2)[0].0;
+	net.inject(1, conn, live, &[0, 11, 128, 0, 131, 232, 0, 0, 0, 51, 0, 0, 51]);
+	net.run();
+	let all = asked(&net, 2);
+	let Some((stream, ask)) = all.iter().find(|it| it.0 != live) else { panic!("{all:?}") };
+	let (stream, id) = (*stream, ask[2]);
+	let count = all.len();
+	net.inject(1, conn, stream, &[0, 11, 128, 0, 131, 232, 0, 0, 0, 2, 35, 0, 34]);
+	net.inject_end(1, conn, stream);
+	net.run();
+	let lane = |key: u8| 98 + 4 * key as u64;
+	for key in 1..=33u8 {
+		let prev = if key == 1 { vec![1] } else { vec![2, key - 1] };
+		let body = [vec![id, key], prev, vec![0, 0]].concat();
+		net.inject(1, conn, lane(key), &[vec![0, body.len() as u8], body, vec![3]].concat());
+		net.run();
+	}
+	assert!(!net.nodes[1].retained(conn, lane(33) ^ 1).0.is_empty(), "the last one waits here");
+	// Each goes on in time, and lands in time after that.
+	for rest in [b"*", b"\0"] {
+		net.wait(4 * SECOND);
+		for key in 1..=32 {
+			net.inject(1, conn, lane(key), rest);
+		}
+	}
+	net.run();
+	assert_eq!(asked(&net, 2).len(), count);
+	assert!(net.nodes[1].retained(conn, lane(33) ^ 1).0.is_empty());
+	assert_eq!(net.nodes[1].deadline(conn), Some(net.nodes[1].now + 5 * SECOND));
+	// From then on it is as late as any.
+	net.wait(5 * SECOND);
+	assert_eq!(asked(&net, 2).len(), count + 1);
+	close(net);
+}

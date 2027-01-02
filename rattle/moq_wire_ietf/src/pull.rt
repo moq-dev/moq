@@ -5,9 +5,11 @@
 //! parts: its tail waits in the transport until all of the head is here.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use fetch_coalesce::handler::Answer as Got;
 use fetch_coalesce::span::{End, Span, Start as From};
+use kio::clock::Instant;
 use kixel_net::Path;
 use live_datagrams::Datagram as Kept;
 use live_track::ring::TrackEnd;
@@ -48,11 +50,16 @@ pub(crate) enum Head {
     Over,
 }
 
+/// How long the peer may leave alone what it still owes of a subscription that it ended. Nobody can tell if a stream was lost.
+const GRACE: Duration = Duration::from_secs(5);
+
 /// How the peer ended a subscription.
 #[derive(Clone, Copy, Drop, Debug)]
 pub(crate) struct Done {
     has_ended: bool,
     streams: u64,
+    /// Since when it may owe a stream that never came: the end, or when the last open one was over.
+    since: Instant,
 }
 
 /// A subscription, for whoever wants the groups of a track, or its datagrams, or both. They share it, since a session has but one
@@ -117,6 +124,13 @@ impl Sub {
             later: 0,
             ending: None,
             done: None,
+        }
+    }
+
+    /// No stream is open any more, so whatever is missing has its own time from now on.
+    pub(crate) fn restart(&mut self, now: Instant) {
+        if let Some(done) = &mut self.done {
+            done.since = now;
         }
     }
 
@@ -927,7 +941,7 @@ impl Pull {
     ) {
         let Some(sub) = self.subs.get_mut(&id) else { return };
         let has_ended = status == done::TRACK_ENDED;
-        sub.done = Some(Done { has_ended, streams });
+        sub.done = Some(Done { has_ended, streams, since: engine.now() });
         // Any datagram may be lost, so nobody waits for one.
         if let Some(datagrams) = sub.datagrams.take() {
             engine.datagrams_over(datagrams, has_ended && sub.facts.is_some());
@@ -946,7 +960,7 @@ impl Pull {
         out: &mut T,
     ) {
         let Some(sub) = self.subs.get_mut(&id) else { return };
-        let Some(Done { has_ended, streams }) = sub.done else { return };
+        let Some(Done { has_ended, streams, since: _ }) = sub.done else { return };
         // It ended before it said that it had begun, so nobody knows what there was. That takes another request.
         if let (Some(source), None) = (sub.source, &sub.facts) {
             self.forget(id, engine, session, out);
@@ -980,16 +994,46 @@ impl Pull {
         }
     }
 
-    /// The subscriptions that the peer ended and that still wait for a stream, which may have been lost before anybody could tell
-    /// whose it was. Whoever waited a few seconds for one [gives up](Pull::give_up).
-    pub fn waiting(&self) -> Vec<u64> {
-        let mut waiting = Vec::new();
-        for (id, sub) in self.subs.iter() {
-            if sub.done.is_some() {
-                waiting.push(*id);
+    /// When to give up a subscription that the peer ended. The open stream that it left alone for the longest decides, so a busy
+    /// one can't hide another. There is no such time while all that is open waits for this side.
+    fn due_at(&self, id: u64, sub: &Sub) -> Option<Instant> {
+        let from = sub.done?.since;
+        let mut first: Option<Instant> = None;
+        let mut is_unread = false;
+        for lane in self.lanes.values() {
+            if lane.of() == Some(id) {
+                is_unread = is_unread || lane.is_unread();
+                if let Some(at) = lane.since() {
+                    first = Some(first.map_or(at, |first| first.min(at)));
+                }
             }
         }
-        waiting
+        if first.is_none() && is_unread {
+            return None;
+        }
+        Some(first.unwrap_or(from).max(from).saturating_add(GRACE))
+    }
+
+    /// When the first subscription is [`overdue`](Pull::overdue), if nothing comes before.
+    pub fn deadline(&self) -> Option<Instant> {
+        let mut first: Option<Instant> = None;
+        for (id, sub) in self.subs.iter() {
+            if let Some(at) = self.due_at(*id, sub) {
+                first = Some(first.map_or(at, |first| first.min(at)));
+            }
+        }
+        first
+    }
+
+    /// The subscriptions to [give up](Pull::give_up): the peer ended them, and what it owes of them may have been lost.
+    pub fn overdue(&self, now: Instant) -> Vec<u64> {
+        let mut overdue = Vec::new();
+        for (id, sub) in self.subs.iter() {
+            if self.due_at(*id, sub).is_some_and(|at| at <= now) {
+                overdue.push(*id);
+            }
+        }
+        overdue
     }
 
     pub fn give_up<E: Engine, T: Transport>(&mut self, id: u64, engine: &mut E, session: &mut Session, out: &mut T) {

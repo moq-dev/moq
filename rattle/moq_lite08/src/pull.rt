@@ -181,13 +181,12 @@ impl Tracked {
         self.accounted.gaps(&(self.start_floor..end)).next().is_none()
     }
 
-    /// Start a fresh wait on control end or when local credit returns. Pause::Opens
-    /// holds back new headers, but cannot excuse a stall on an already open group.
+    /// Start a fresh wait on control end or when local credit returns. `Pause::All` stops every read, so nothing is late then.
     pub(crate) fn check_grace(&mut self, now: Instant) {
         if !self.is_bounded() || self.mode.is_info() || !(self.control_ended || self.ending.is_some()) {
             return;
         }
-        if self.pause == Pause::All || self.pause == Pause::Opens && !self.lanes.values().any(|at| at.is_some()) {
+        if self.pause == Pause::All {
             self.grace_from = None;
         } else if self.grace_from.is_none() {
             self.grace_from = Some(now);
@@ -201,7 +200,7 @@ impl Tracked {
         }
     }
 
-    /// Once the last open group lands, give any missing groups their own grace period.
+    /// Once the last group lands, give any missing ones their own grace period.
     pub(crate) fn landed(&mut self, stream: u64) {
         self.paused.remove(&stream);
         if self.lanes.remove(&stream).is_some() && self.lanes.is_empty() {
@@ -209,16 +208,20 @@ impl Tracked {
         }
     }
 
-    /// Activity on another stream cannot hide a stalled group.
+    /// The open group that was read least recently decides, so a busy one cannot hide a stalled sibling. If all that came are
+    /// headers that this side has yet to read, the peer isn't late.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         let from = self.grace_from?;
+        if self.lanes.is_empty() {
+            return Some(from.saturating_add(FIN_GRACE));
+        }
         let mut first: Option<Instant> = None;
         for &read in self.lanes.values() {
             if let Some(at) = read {
                 first = Some(first.map_or(at, |prev| prev.min(at)));
             }
         }
-        Some(first.unwrap_or(from).max(from).saturating_add(FIN_GRACE))
+        Some(first?.max(from).saturating_add(FIN_GRACE))
     }
 
     /// Whether this subscription has completely finished and can be retired.

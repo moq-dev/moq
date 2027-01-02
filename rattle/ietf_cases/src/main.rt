@@ -49,19 +49,20 @@ fn window(draft: u64) -> bool {
     session.accepted(1, true);
     let mut batch = codec::request(0, 0, draft);
     for i in 1..=MAX_REQUEST_UPDATES + 1 {
-        batch.extend_from_slice(&codec::request(8, i * 2, draft));
+        batch.extend_from_slice(&codec::request(8, i.saturating_mul(2), draft));
     }
     let mut rest = batch.as_slice();
     for i in 0..=MAX_REQUEST_UPDATES {
         let before = rest.len();
+        let id = i.saturating_mul(2);
         let flow = session.recv(1, &mut rest, true, 1, &mut out);
-        let expected = codec::request(if i == 0 { 0 } else { 8 }, i * 2, draft);
+        let expected = codec::request(if i == 0 { 0 } else { 8 }, id, draft);
         if flow != Flow::Pending || before.saturating_sub(rest.len()) != expected.len() || session.pending() != 1 {
             return false;
         }
         match session.event() {
             Some(Event::Asked { id: 0, .. }) if i == 0 => {}
-            Some(Event::Updated { id: 0, update, .. }) if update == i * 2 => {}
+            Some(Event::Updated { id: 0, update, .. }) if update == id => {}
             _ => return false,
         }
     }

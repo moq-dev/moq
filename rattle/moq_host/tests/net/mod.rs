@@ -781,6 +781,11 @@ impl Node {
 		}
 	}
 
+	/// When a session gives up what its peer still owes.
+	pub fn deadline(&self, conn: u64) -> Option<u64> {
+		self.links[&conn].session.deadline()
+	}
+
 	pub fn retained(&self, conn: u64, stream: u64) -> &(Vec<u8>, bool) {
 		&self.links[&conn].came[&stream]
 	}
