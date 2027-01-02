@@ -397,30 +397,56 @@ fn eight_announce_resumes_on_write_credit() {
 #[test]
 #[cfg_attr(miri, ignore = "fills the 64 KiB request window")]
 fn ietf_updates_stop_at_the_window_and_resume_on_write_credit() {
-	let leading_ones_varint = |v: u64| -> Vec<u8> {
-		if v < 0x80 {
-			vec![v as u8]
-		} else if v < 0x4000 {
-			vec![(0x80 + v / 0x100) as u8, (v % 0x100) as u8]
-		} else {
-			vec![
-				(0xc0 + v / 0x1_0000) as u8,
-				((v / 0x100) % 0x100) as u8,
-				(v % 0x100) as u8,
-			]
-		}
-	};
+	updates_under_backpressure(RequestKind::Live);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "fills the 64 KiB request window")]
+fn fetch_updates_wait_for_request_credit() {
+	updates_under_backpressure(RequestKind::Fetch);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "fills the 64 KiB request window")]
+fn datagram_updates_wait_for_request_credit() {
+	updates_under_backpressure(RequestKind::Datagrams);
+}
+
+enum RequestKind {
+	Live,
+	Fetch,
+	Datagrams,
+}
+
+fn updates_under_backpressure(kind: RequestKind) {
 	const WINDOW: usize = 1 << 16;
 	let mut net = Net::new(2);
 	let conn = net.link(0, 1, moqt(23), false);
-	let track = net.nodes[1].publish("room", "cam", "video");
+	let track = if !matches!(kind, RequestKind::Datagrams) {
+		net.nodes[1].publish("room", "cam", "video")
+	} else {
+		net.nodes[1].origin.publish("room", "cam").unwrap();
+		net.nodes[1].create_cast("room", "cam", "video", 0)
+	};
 	net.run();
 	net.deaf.insert(0);
-	net.nodes[1].clogs = Some(vec![4]); // SUBSCRIBE_OK
-	net.inject(1, conn, 100, SUBSCRIBE);
+	let mut ask = SUBSCRIBE.to_vec();
+	if matches!(kind, RequestKind::Fetch) {
+		// FETCH waits for the first frame of an open group.
+		net.nodes[1].with(track, |track, _, now| {
+			assert!(track.open(1, moq_host::Prev::First, now))
+		});
+		ask[0] = 0x16;
+	}
+	net.inject(1, conn, 100, &ask);
 	net.run();
-	let mut buffered: usize = net.nodes[1].clogged.iter().map(|it| it.2).sum();
-	assert!(buffered > 0);
+	if matches!(kind, RequestKind::Datagrams) {
+		net.nodes[1].refuse_all();
+		net.run();
+		assert!(net.nodes[1].casts[&track].demand().is_some());
+	}
+	net.nodes[1].clogs = Some(vec![7]); // REQUEST_OK
+	let mut buffered = 0;
 	let mut queued = 0;
 	// Even one-byte answers would fill the window in this many turns.
 	for i in 0..WINDOW {
@@ -438,7 +464,7 @@ fn ietf_updates_stop_at_the_window_and_resume_on_write_credit() {
 			buffered += len;
 		}
 		if writes.is_empty() {
-			assert!(buffered >= WINDOW);
+			assert!(buffered >= WINDOW, "stopped at {buffered} bytes after {i} updates");
 			queued += 1;
 			if queued == 16 {
 				break;
@@ -446,7 +472,10 @@ fn ietf_updates_stop_at_the_window_and_resume_on_write_credit() {
 		}
 	}
 	assert_eq!(queued, 16);
-	assert!(matches!(net.nodes[1].unclog().as_slice(), [moq_host::Freed::Reader { number, .. }] if *number == track));
+	let freed = net.nodes[1].unclog();
+	if matches!(kind, RequestKind::Live) {
+		assert!(matches!(freed.as_slice(), [moq_host::Freed::Reader { number, .. }] if *number == track));
+	}
 	net.unheard.clear();
 	net.run();
 	let replies = net
@@ -455,6 +484,80 @@ fn ietf_updates_stop_at_the_window_and_resume_on_write_credit() {
 		.filter(|(_, out)| matches!(out, Out::Write { stream: 101, .. }))
 		.count();
 	assert_eq!(replies, queued);
+	for node in &mut net.nodes {
+		assert!(node.close());
+	}
+}
+
+fn leading_ones_varint(v: u64) -> Vec<u8> {
+	if v < 0x80 {
+		vec![v as u8]
+	} else if v < 0x4000 {
+		vec![(0x80 + v / 0x100) as u8, (v % 0x100) as u8]
+	} else {
+		vec![
+			(0xc0 + v / 0x1_0000) as u8,
+			((v / 0x100) % 0x100) as u8,
+			(v % 0x100) as u8,
+		]
+	}
+}
+
+/// Fill the host backlog before lending the origin, then offer one more request with its FIN.
+#[test]
+#[cfg_attr(miri, ignore = "fills a 4096-entry backlog")]
+fn eight_full_note_queue_retains_the_last_request_and_fin() {
+	check_note_limit(8);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "fills a 4096-entry backlog")]
+fn ietf_full_note_queue_retains_the_last_request_and_fin() {
+	check_note_limit(moqt(23));
+}
+
+fn check_note_limit(version: u64) {
+	let mut net = Net::new(2);
+	let conn = net.link(0, 1, version, false);
+	net.run();
+	net.deaf.insert(0);
+	let request = |n| {
+		let mut body = if version == 8 {
+			leb(n)
+		} else {
+			leading_ones_varint(10 + 2 * n) // Leave room for the namespace request from setup.
+		};
+		let kind = if version == 8 {
+			body.extend_from_slice(b"\x04room\x03cam\x00\x05video\x00\x01\x00\x04\x00\x00");
+			2
+		} else {
+			body.extend_from_slice(&SUBSCRIBE[3..]);
+			3
+		};
+		[&[kind, body.len() as u8][..], &body].concat()
+	};
+	const LIMIT: u64 = 4096;
+	for n in 0..LIMIT {
+		net.inject(1, conn, 100 + 4 * n, &request(n));
+	}
+	let last = 100 + 4 * LIMIT;
+	assert!(net.nodes[1].retained(conn, last - 3).0.is_empty());
+	net.inject(1, conn, last, &request(LIMIT));
+	net.inject_end(1, conn, last);
+	assert_eq!(
+		net.nodes[1].retained(conn, last + 1),
+		&(request(LIMIT), true),
+		"version {version}"
+	);
+	net.run();
+	assert_eq!(net.nodes[1].retained(conn, last + 1), &(Vec::new(), true));
+	// No publisher. The host refuses the retained request exactly once.
+	let replies = net
+		.unheard
+		.iter()
+		.filter(|(_, out)| matches!(out, Out::Reset { stream, .. } | Out::Write { stream, .. } if *stream == last + 1))
+		.count();
+	assert_eq!(replies, 1, "version {version}");
 	for node in &mut net.nodes {
 		assert!(node.close());
 	}

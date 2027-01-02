@@ -291,7 +291,6 @@ impl Eight {
                 if let Some((any, _)) = self.split() {
                     on!(any, it => it.acked(stream));
                 }
-                self.freed();
             }
         }
     }
@@ -300,7 +299,6 @@ impl Eight {
         if let Some((any, _)) = self.split() {
             on!(any, it => it.set_uni_limit(limit));
         }
-        self.freed();
     }
 
     fn tell(&mut self, request: u64, tiding: Tiding) {
@@ -316,13 +314,19 @@ impl Eight {
     }
 
     pub(crate) fn tidings(&mut self, request: u64) -> Vec<Tiding> {
-        self.tidings.remove(&request).unwrap_or(Vec::new())
+        let tidings = self.tidings.remove(&request).unwrap_or(Vec::new());
+        if tidings.iter().any(|it| matches!(it, Tiding::Preempted(_))) {
+            self.preempted = None;
+        }
+        tidings
     }
 
-    /// There may be credit for whoever waits for that.
-    pub(crate) fn freed(&mut self) {
-        self.preempted = None;
+    /// A timeout, a peer action or a limit change can let another request through.
+    fn wake_waiters(&mut self) {
         let Some((any, _)) = self.split() else { return };
+        if !on!(any, it => it.streams.take_freed()) {
+            return;
+        }
         for owner in on!(any, it => it.streams.waiting()) {
             if let Some(request) = self.requests.get(&owner) {
                 self.due.insert(*request);
@@ -331,7 +335,8 @@ impl Eight {
     }
 
     /// How many requests have to be looked at, but for one that has to give up a group.
-    pub(crate) fn dues(&self) -> usize {
+    pub(crate) fn dues(&mut self) -> usize {
+        self.wake_waiters();
         self.due.len()
     }
 
@@ -427,8 +432,7 @@ impl Eight {
         }
         self.tidings.remove(&stream);
         self.due.remove(&stream);
-        // It gave back what it had.
-        self.freed();
+        self.preempted = None;
     }
 
     /// Refuses a request that nobody serves yet.
@@ -964,4 +968,28 @@ impl Engine for Node<'_> {
 
     /// Nobody here measures anything, which is a fine answer.
     fn probe(&mut self, _stream: u64, _probe: Probe) {}
+}
+
+/// Exercise write-credit routing on both kinds of bidirectional stream in the MIR program.
+pub(crate) fn credit() -> bool {
+    use crate::origin::Origin;
+    use crate::session::{Freed, Session as Host};
+    use moq_wire_lite::stream::MAX_UNSENT;
+
+    let Some(mut origin) = Origin::new(1, 0) else { return false };
+    let Some(mut host) = Host::new(&mut origin, 1, vec![8], false, false, 1, 1) else { return false };
+    host.accept(1);
+    host.accept(5);
+    let Some(eight) = host.wire.eight() else { return false };
+    eight.port.out.write(1, vec![0; MAX_UNSENT]);
+    eight.port.out.write(5, vec![0; MAX_UNSENT]);
+    eight.ids.insert(5, 0);
+    eight.requests.insert(0, 5);
+    host.requests.insert(5, (2, Some(3)));
+    let free = host.wrote(1, MAX_UNSENT);
+    let taken = host.wrote(5, MAX_UNSENT);
+    host.requests.remove(&5);
+    host.leave(&mut origin);
+    host.end();
+    free == Some(Freed::Announce) && taken == Some(Freed::Reader { number: 2, reader: 3 })
 }

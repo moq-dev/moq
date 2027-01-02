@@ -160,6 +160,8 @@ pub struct Streams {
     data: BTreeMap<u64, Slot>,
     /// Subscriptions waiting for unidirectional data stream credit, keyed by `(Subscribe ID, is_live)` -> `rank`.
     waiting: BTreeMap<(u64, bool), Rank>,
+    /// Credit or priority became available since the host last checked the waiters.
+    freed: bool,
 }
 
 impl Streams {
@@ -174,12 +176,20 @@ impl Streams {
             controls: BTreeSet::new(),
             data: BTreeMap::new(),
             waiting: BTreeMap::new(),
+            freed: false,
         }
     }
 
     /// Updates the peer's concurrent outgoing unidirectional stream credit limit (`None` = unlimited).
     pub fn set_uni_limit(&mut self, limit: Option<usize>) {
         self.uni_limit = limit;
+        self.freed = true;
+    }
+
+    /// Whether any credit waiter may have become eligible. Check even without a transport
+    /// event, since a timeout can release a stream or remove a higher-priority waiter.
+    pub fn take_freed(&mut self) -> bool {
+        std::mem::replace(&mut self.freed, false)
     }
 
     pub fn uni_limit(&self) -> Option<usize> {
@@ -295,13 +305,13 @@ impl Streams {
         is_live: bool,
         out: &mut T,
     ) -> Option<Half> {
-        self.waiting.remove(&(owner, is_live));
         if let Some(budget) = self.data_budget() {
             if !self.can_open_now(is_live, budget) || self.has_higher_waiter(owner, rank, is_live, budget) {
                 self.waiting.insert((owner, is_live), rank);
                 return None;
             }
         }
+        self.clear_wait_tier(owner, is_live);
         let half = self.open(Open::Data(rank), out);
         self.data.insert(half.stream(), Slot { rank, is_live, is_finished: false, owner });
         Some(half)
@@ -323,19 +333,22 @@ impl Streams {
 
     /// Releases a unidirectional control or data stream once acknowledged, reset, or stopped.
     pub fn release(&mut self, stream: u64) {
-        self.controls.remove(&stream);
-        self.data.remove(&stream);
+        if self.controls.remove(&stream) || self.data.remove(&stream).is_some() {
+            self.freed = true;
+        }
     }
 
     /// Removes pending credit wait for one tier (`is_live`) of subscription `owner`.
     pub(crate) fn clear_wait_tier(&mut self, owner: u64, is_live: bool) {
-        self.waiting.remove(&(owner, is_live));
+        if self.waiting.remove(&(owner, is_live)).is_some() {
+            self.freed = true;
+        }
     }
 
     /// Removes any pending credit waits (live and historical) recorded for subscription `owner`.
     pub(crate) fn clear_wait(&mut self, owner: u64) {
-        self.waiting.remove(&(owner, false));
-        self.waiting.remove(&(owner, true));
+        self.clear_wait_tier(owner, false);
+        self.clear_wait_tier(owner, true);
     }
 
     /// If a blocked waiting subscription strictly outranks an active (unfinished) open data stream that it is allowed to

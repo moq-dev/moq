@@ -781,6 +781,10 @@ impl Node {
 		}
 	}
 
+	pub fn retained(&self, conn: u64, stream: u64) -> &(Vec<u8>, bool) {
+		&self.links[&conn].came[&stream]
+	}
+
 	fn offer_again(&mut self, conn: u64) -> bool {
 		let mut is_busy = false;
 		while let Some(link) = self.links.get_mut(&conn).filter(|link| !link.is_over) {

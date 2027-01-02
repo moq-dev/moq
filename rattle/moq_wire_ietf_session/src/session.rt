@@ -139,13 +139,15 @@ struct Request {
     is_answered: bool,
     /// How many updates have no answer yet.
     updates: u64,
+    /// Empty REQUEST_OKs waiting for write credit, still charged against `updates`.
+    deferred: u64,
     /// We gave it up, and wait for the peer to do the same.
     is_withdrawn: bool,
 }
 
 impl Request {
     fn new(id: u64, kind: Kind, is_ours: bool) -> Request {
-        Request { id, kind, is_ours, is_answered: false, updates: 0, is_withdrawn: false }
+        Request { id, kind, is_ours, is_answered: false, updates: 0, deferred: 0, is_withdrawn: false }
     }
 
     /// Whether the peer is the one that publishes. It answers our updates, and says when that is over.
@@ -247,6 +249,11 @@ impl Session {
     /// What happened, in order. Take each after every call.
     pub fn event(&mut self) -> Option<Event> {
         self.events.pop_front()
+    }
+
+    /// Peer events waiting for the host to process them.
+    pub fn pending(&self) -> usize {
+        self.events.len()
     }
 
     /// Whether the request is still open.
@@ -716,6 +723,32 @@ impl Session {
     /// Whether an update reply has room on the request stream.
     pub fn may_update<T: Transport>(&self, id: u64, out: &T) -> bool {
         self.requests.get(&id).is_some_and(|stream| !out.is_full(*stream))
+    }
+
+    /// FETCH and datagram-only updates have identical, empty replies. Keep their count
+    /// on the request itself until writable, even if there is no live track reader.
+    pub fn acknowledge<T: Transport>(&mut self, id: u64, out: &mut T) {
+        if self.may_update(id, out) {
+            self.updated(id, Ok(None), out);
+            return;
+        }
+        let Some(stream) = self.requests.get(&id) else { return };
+        if let Some(Stream { role: Role::Request(request), .. }) = self.streams.get_mut(stream) {
+            request.deferred = request.deferred.saturating_add(1);
+        }
+    }
+
+    /// A request stream has write credit again.
+    pub fn writable<T: Transport>(&mut self, stream: u64, out: &mut T) {
+        for _ in 0..MAX_REQUEST_UPDATES {
+            let Some(Stream { role: Role::Request(request), .. }) = self.streams.get_mut(&stream) else { return };
+            if request.deferred == 0 || out.is_full(stream) {
+                return;
+            }
+            let id = request.id;
+            request.deferred = request.deferred.saturating_sub(1);
+            self.updated(id, Ok(None), out);
+        }
     }
 
     /// Says what came of an update. If it failed so did the request, whose streams have to go then.

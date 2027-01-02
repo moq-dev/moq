@@ -711,6 +711,15 @@ pub struct Serve {
     work: Work,
 }
 
+/// After the live reader passes a bounded end, keep draining held groups even if grace elapsed
+/// while waiting for stream credit. Only a running grace needs a timer.
+#[derive(Clone, Copy, Drop)]
+enum Stop {
+    Ahead,
+    Waiting(Instant),
+    Elapsed,
+}
+
 struct Work {
     half: Option<Half>,
     id: u64,
@@ -769,8 +778,7 @@ struct Work {
     upgrade_live: Option<u64>,
     /// Set by `attach_live` until we verify whether the newly attached live line starts above `boundary` and needs a gap pull.
     live_gap_pending: bool,
-    /// When the first group at or past bounded `resolved_end` arrived while earlier keys remained unproven.
-    stop_passed_at: Option<Instant>,
+    stop: Stop,
     /// Lowest key `<= resolved_end` above which every key up to `resolved_end` is proven empty by a group's `Prev`.
     stop_proven_floor: Option<u64>,
     ghost few: { length sending ≤ types.serve-MAX_SENDING },
@@ -842,7 +850,7 @@ impl Serve {
             track_ended: None,
             upgrade_live: None,
             live_gap_pending: false,
-            stop_passed_at: None,
+            stop: Stop::Ahead,
             stop_proven_floor: None,
         };
         Serve { permit, work }
@@ -995,10 +1003,7 @@ impl Serve {
     /// waits for one that comes late.
     pub fn deadline(&self, source: Option<Source<'_>>) -> Option<Instant> {
         let work = &self.work;
-        let mut first = match work.stop_passed_at {
-            Some(at) if !work.live_done => Some(at.saturating_add(work.stop_grace())),
-            _ => None,
-        };
+        let mut first = work.stop_deadline();
         let Some(src) = source else { return first };
         let mut keys = Vec::new();
         for sending in work.sending.iter() {
@@ -1097,7 +1102,7 @@ impl Serve {
             track_ended: _,
             upgrade_live: _,
             live_gap_pending: _,
-            stop_passed_at: _,
+            stop: _,
             stop_proven_floor: _,
         } = work;
         if let Some(streams) = streams {
@@ -1150,7 +1155,7 @@ impl Work {
         self.tail_proven.clear();
         self.tail_unproven = None;
         self.live_gap_pending = false;
-        self.stop_passed_at = None;
+        self.stop = Stop::Ahead;
         self.stop_proven_floor = None;
         if let Some(ready) = self.pending_live.take() {
             ready.release(coalescer, slab);
@@ -1191,6 +1196,13 @@ impl Work {
         match self.resolved_end {
             Some(stop) => self.max_delay_for(stop.saturating_sub(1)).unwrap_or(STOP_GRACE),
             None => STOP_GRACE,
+        }
+    }
+
+    fn stop_deadline(&self) -> Option<Instant> {
+        match self.stop {
+            Stop::Waiting(at) if !self.live_done => Some(at.saturating_add(self.stop_grace())),
+            _ => None,
         }
     }
 
@@ -1278,7 +1290,7 @@ impl Work {
             self.live_done = true;
             return;
         }
-        if self.stop_passed_at.is_some() {
+        if !matches!(self.stop, Stop::Ahead) {
             let proven_floor = self.stop_proven_floor.unwrap_or(stop);
             if self.ledger.is_done(boundary, proven_floor) || self.settled.is_done(boundary, proven_floor) {
                 self.live_done = true;
@@ -1401,8 +1413,8 @@ impl Work {
                 None => cap,
             });
         }
-        if self.stop_passed_at.is_none() {
-            self.stop_passed_at = Some(now);
+        if matches!(self.stop, Stop::Ahead) {
+            self.stop = Stop::Waiting(now);
         }
         self.recheck_live_done();
     }
@@ -1483,6 +1495,9 @@ impl Work {
         streams: &mut Streams,
         out: &mut T,
     ) -> Served {
+        if self.stop_deadline().is_some_and(|at| stock.desk.now >= at) {
+            self.stop = Stop::Elapsed;
+        }
         if self.expire(stock, streams, out) {
             return Served::Again;
         }
@@ -2367,10 +2382,9 @@ impl Work {
                 }
                 // If a group past `stop` arrived earlier and left unproven lower keys, wait until the grace period elapses
                 // (or `LiveTrack`'s ring moves past `stop`) before settling remaining gaps as `Retryable`.
-                if let Some(passed_at) = self.stop_passed_at {
-                    let grace = self.stop_grace();
+                if !matches!(self.stop, Stop::Ahead) {
                     let past_ring = live_low.is_some_and(|low| low >= stop);
-                    if past_ring || stock.desk.now.saturating_duration_since(passed_at) >= grace {
+                    if past_ring || matches!(self.stop, Stop::Elapsed) {
                         let proven_floor = self.stop_proven_floor.unwrap_or(stop);
                         if boundary < proven_floor {
                             self.add_tail_unproven(boundary, proven_floor);

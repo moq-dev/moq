@@ -201,11 +201,17 @@ impl Ietf {
         self.link.as_ref()?.session.request_of(stream)
     }
 
+    /// Request events wait in the wire session until turn() can borrow the routes.
+    /// Count those alongside the notes delivered directly by the data streams.
+    fn is_backlogged(&self) -> bool {
+        self.notes.len().saturating_add(self.link.as_ref().map_or(0, |link| link.session.pending())) >= MAX_NOTES
+    }
+
     /// How many of these bytes it took. Those that are left have to come again, with all that follows them, once
     /// [`resumed`](Ietf::resumed) says so or the track of the stream is there.
     pub(crate) fn recv(&mut self, stream: u64, bytes: &[u8], is_end: bool, lend: Lend<'_>) -> usize {
         self.start();
-        if self.notes.len() >= MAX_NOTES {
+        if self.is_backlogged() {
             self.note_paused.insert(stream);
             return 0;
         }
@@ -264,7 +270,7 @@ impl Ietf {
 
     /// A stream to offer again, with whatever is left of it.
     pub(crate) fn resumed(&mut self) -> Option<u64> {
-        if self.notes.len() < MAX_NOTES {
+        if !self.is_backlogged() {
             if let Some(stream) = self.note_paused.pop_first() {
                 return Some(stream);
             }
@@ -396,7 +402,7 @@ impl Ietf {
         };
         let Some(carrier) = carrier else { return false };
         'updates: for _ in 0..alone.as_ref().map_or(0, |alone| alone.updates) {
-            link.session.updated(id, Ok(None), port);
+            link.session.acknowledge(id, port);
         }
         self.casts.insert(id, (carrier, alone.is_some()));
         true
@@ -461,7 +467,7 @@ impl Ietf {
             return;
         }
         if let Some((link, port)) = self.split() {
-            link.session.updated(id, Ok(None), port);
+            link.session.acknowledge(id, port);
         }
     }
 

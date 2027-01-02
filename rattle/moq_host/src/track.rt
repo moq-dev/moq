@@ -2774,7 +2774,6 @@ impl Parts {
                 it.said = Some(path);
             }
         }
-        let is_freed = !tidings.is_empty();
         let Some((any, port)) = eight.split() else { return Served::Gone };
         'tidings: for tiding in tidings {
             on!(any, session => {
@@ -2804,9 +2803,6 @@ impl Parts {
             desk: &mut desk,
         };
         let served = on!(any, session => it.serve.next(routes, &mut stock, &mut session.streams, port));
-        if is_freed {
-            eight.freed();
-        }
         match served {
             Served08::Again => Served::Again,
             Served08::Pending => {

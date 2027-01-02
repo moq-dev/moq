@@ -437,6 +437,12 @@ impl Session {
         if !was_full || self.wire.is_full(stream) {
             return None;
         }
+        if let Some((link, port)) = self.wire.ietf().and_then(|ietf| ietf.split()) {
+            link.session.writable(stream, port);
+            if port.is_full(stream) {
+                return None;
+            }
+        }
         if let Some((number, reader)) = self.listings.get(&stream).copied() {
             return Some(Freed::Lister { number, reader: reader? });
         }

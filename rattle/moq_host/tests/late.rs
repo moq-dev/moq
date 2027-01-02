@@ -320,3 +320,92 @@ fn an_unread_group_that_is_gone_is_given_up() {
 		close(net);
 	}
 }
+
+fn sent(net: &Net, data: &[u8]) -> bool {
+	net.unheard
+		.iter()
+		.any(|(_, out)| matches!(out, Out::Write { bytes, .. } if bytes == data))
+}
+
+/// A skip passes the bounded end without aging group 1. Group 3 arrives later and waits for its slot.
+#[test]
+fn stop_grace_does_not_hide_the_next_stream_expiry() {
+	let mut net = Net::new(2);
+	let conn = net.link(1, 0, 8, false);
+	let track = net.nodes[0].publish("room", "cam", "video");
+	net.nodes[0].append(track, 1, 0, b"first", None);
+	net.run();
+	net.nodes[0].limit(conn, 3); // Announce, GOAWAY, and a single data slot.
+	net.deaf.insert(1);
+	// Subscribe to [1, 5) with 100 ms Max Delay.
+	net.inject(
+		0,
+		conn,
+		100,
+		b"\x02\x19\x00\x04room\x03cam\x00\x05video\x00\x01\x00\x01\x01\x04\x05\x65",
+	);
+	net.run();
+	assert!(sent(&net, b"first"), "{:?}", net.unheard);
+	let base = net.nodes[0].now;
+	let deadline = |net: &mut Net| net.nodes[0].with(track, |track, _, _| track.deadline());
+	net.nodes[0].with(track, |track, _, now| track.skip(5, moq_host::Prev::Unknown, now));
+	net.run();
+	assert_eq!(deadline(&mut net), Some(base + 100_000_000));
+	net.wait(20_000_000);
+	net.nodes[0].append(track, 3, 0, b"waiting", None);
+	net.run();
+	assert!(!sent(&net, b"waiting"));
+	net.wait(80_000_000);
+	assert_eq!(deadline(&mut net), Some(base + 120_000_001));
+	net.wait(20_000_001);
+	assert!(sent(&net, b"waiting"));
+	close(net);
+}
+
+/// The lower-numbered track tries the new slot first. It has to try again after the higher priority waiter expires.
+#[test]
+fn expiring_a_waiter_releases_its_priority_on_the_next_slot() {
+	let mut net = Net::new(2);
+	let conn = net.link(1, 0, 8, false);
+	let low = net.nodes[0].publish("room", "cam", "audio");
+	let high = net.nodes[0].create("room", "cam", "video", false);
+	assert!(low < high);
+	net.run();
+	net.nodes[0].limit(conn, 3);
+	net.deaf.insert(1);
+	// Two live subscriptions from key 1. Only the second has a delay limit.
+	net.inject(
+		0,
+		conn,
+		100,
+		b"\x02\x18\x00\x04room\x03cam\x00\x05audio\x00\x01\x00\x01\x01\x00\x00",
+	);
+	net.inject(
+		0,
+		conn,
+		104,
+		b"\x02\x18\x01\x04room\x03cam\x00\x05video\x0a\x01\x00\x01\x01\x00\x65",
+	);
+	net.run();
+	let open = |net: &mut Net, number, key, data: &[u8]| {
+		net.nodes[0].with(number, |track, _, now| {
+			assert!(track.open(key, moq_host::Prev::Unknown, now));
+			assert_eq!(track.append(key, key, data, None, now), moq_host::Wrote::Kept);
+		});
+		net.run();
+	};
+	open(&mut net, high, 3, b"occupied");
+	open(&mut net, high, 2, b"old");
+	open(&mut net, low, 1, b"waiting");
+	assert!(sent(&net, b"occupied"), "{:?}", net.unheard);
+	assert!(!sent(&net, b"waiting"));
+	assert!(!sent(&net, b"old"));
+	let due = net.nodes[0].with(high, |track, _, _| track.deadline());
+	assert_eq!(due, Some(net.nodes[0].now + 100_000_001));
+	net.nodes[0].limit(conn, 4);
+	net.nodes[0].tick(100_000_001);
+	net.run();
+	assert!(!sent(&net, b"old"));
+	assert!(sent(&net, b"waiting"), "{:?}", net.unheard);
+	close(net);
+}

@@ -288,7 +288,7 @@ impl Object {
                 if let (Some(reply), Some(priority)) = (&mut it.reply, params.priority) {
                     reply.update(priority, port);
                 }
-                session.updated(self.id, Ok(None), port);
+                session.acknowledge(self.id, port);
             }
         }
     }
