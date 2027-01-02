@@ -1,8 +1,8 @@
-# [M] Support swole bench report v6 and bump swole pin
+# [M] Support swole bench report v6 and pin swole v0.6.1
 
 ## Goal
 
-Update `sh/gh/bench-report.py`, `bench/kuic.py`, their tests, and benchmark docs to support `swole bench --report` schema v6 (keeping v2-v4 readable during transition, keeping `inconclusive` distinct from `unchanged`, handling `unresolved` `timer_changed` without ratio/bounds and `throughput_changed` with diagnostic bounds, validating `clock_overhead_ns`, and failing closed on unknown verdicts, reasons, schemas, or malformed numbers), then bump the synchronized `flake.lock` + `Cargo.toml` (+ `Cargo.lock`) `swole` pin past `kixel-ai/swole#535` with x86_64 SwoleSim and real v6 `swole bench` verification.
+Update `sh/gh/bench-report.py`, `bench/kuic.py`, their tests, and benchmark docs to support `swole bench --report` schema v6 (keeping v2-v4 readable during transition, keeping `inconclusive` distinct from `unchanged`, handling `unresolved` `timer_changed` without ratio/bounds and `throughput_changed` with diagnostic bounds, validating `clock_overhead_ns`, and failing closed on unknown verdicts, reasons, schemas, or malformed numbers), then bump the synchronized `flake.lock` + `Cargo.toml` (+ `Cargo.lock`) `swole` pin to the `cargo-swole-v0.6.1` release with x86_64 SwoleSim and real v6 `swole bench` verification.
 
 Non-goals: public API or wire changes; recomputing `short_per_call_window` in `moq`'s readers (`cargo-swole` owns that check); dropping v2-v4 historical artifact readability before retention/publishing confirms none remain.
 
@@ -11,6 +11,8 @@ Non-goals: public API or wire changes; recomputing `short_per_call_window` in `m
 Imported 2026-12-29 from [#14936](https://github.com/moq-dev/moq/issues/14936).
 
 Decided 2026-12-29 (triage, `/quest-import` of [#14936](https://github.com/moq-dev/moq/issues/14936)): ✅ plan `[M]` in `0.23.x` bundling v6 reader support in `sh/gh/bench-report.py` and `bench/kuic.py` with the synchronized `swole` pin bump past `kixel-ai/swole#535` so v6 parsing is verified against a real producer on x86_64 while keeping `0.23.0` focused (rejected: reader-only `[S]` prep verified only against mocks; inline Fix; placing in `0.22.0` or `0`).
+
+Decided 2027-01-01 (maintainer): ✅ move this to `0.22.0` and upgrade now, straight to the `cargo-swole-v0.6.1` release, superseding the milestone pick above. It touches only benchmarks and their tooling, with no public API or wire change, and `moq` otherwise stays on a `0.2.0` pin without the later simulator fixes (rejected: waiting in `0.23.x` until `0.23.0` ships).
 
 ### Verified context on `origin/main`
 
@@ -37,9 +39,9 @@ Decided 2026-12-29 (triage, `/quest-import` of [#14936](https://github.com/moq-d
    - Update `bench/weekly/README.md:122-130` (at `:127`) to document `inconclusive`, the `unresolved` reasons (`mixed_window`, `short_per_call_window` with `clock_overhead_ns`, `timer_changed` without ratio/interval, `throughput_changed` with diagnostic bounds), and that only `slower`/`faster` indicate direction. Check `bench/kuic/README.md:74-78` for consistency.
    - Expand `sh/gh/bench-report.test.py:297-475` (updating `:351` where schema `5` was rejected to reject invalid schemas like `1` and `7`, and updating `paired_reports()` / `test_paired_reports_classify_by_interval_and_gate_regressions` / `test_paired_comparison_publishes_beside_the_trend` so the crossing-±10% `lock[1]` row asserts `inconclusive` beside an inside-±10% `unchanged` row) with fixtures for: v2-v4 compat, v6 `inconclusive`, `timer_changed` (no bounds, rendered cleanly in `paired_section`), `throughput_changed` (diagnostic bounds), `short_per_call_window` with `clock_overhead_ns`, mixed v2-v4 + v6 runs through `prepare`/`record`/`index`/`gate`, unknown verdicts/reasons/schemas, and malformed numbers (NaN/inf/negative/bool/`lower > upper`/partial bounds).
    - Expand `bench/kuic.test.py:244-298` with fixtures for v6 `inconclusive`, `timer_changed` (no bounds, rendered as `"-"` in `markdown()`), `throughput_changed` (with bounds), `short_per_call_window` with `clock_overhead_ns`, unknown verdicts/reasons/schemas, and malformed numbers.
-4. **Bump synchronized `swole` pin and audit upstream breaking changes (`0cc50d40..main`)**:
-   - Bump `swole` together in `flake.lock` (`:401`) and `Cargo.toml:235` + `Cargo.lock` past `kixel-ai/swole#535` (`728e64ee2d`), verified by `python3 sh/swole-pin.py`.
-   - Audit upstream breaking harness, SwoleSim, and CLI changes across `0cc50d40..main` and adapt any affected workspace benches (`rs/*/benches/`) or scripts (`sh/rs/instructions.sh`, `sh/gh/nightly.sh`, `bench/swole.sh`, `bench/kuic.py`):
+4. **Bump synchronized `swole` pin and audit upstream breaking changes (`0cc50d40..cargo-swole-v0.6.1`)**:
+   - Bump `swole` together in `flake.lock` (`:401`) and `Cargo.toml` + `Cargo.lock` to `cargo-swole-v0.6.1` (`a13da59cec92e62838ba4a423fc450dacda48017`), verified by `python3 sh/swole-pin.py`.
+   - Audit upstream breaking harness, SwoleSim, and CLI changes across `0cc50d40..cargo-swole-v0.6.1`, reading the release changelogs for anything after `#535` beyond this list (such as `inspect --json` schema v3), and adapt any affected workspace benches (`rs/*/benches/`) or scripts (`sh/rs/instructions.sh`, `sh/gh/nightly.sh`, `bench/swole.sh`, `bench/kuic.py`):
      - `#463` (CLI benchmark filtering, Cargo build pruning, missing harness diagnostics)
      - `#464` (per-call input preparation & explicit self-timed verification)
      - `#465` (`swole::Counter` typed units & sample peaks) and `#531` (splitting `Peak` from `Counter` & validating counter consistency)
