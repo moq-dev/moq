@@ -213,7 +213,7 @@ fn a_ceiling_holds_until_the_source_leaves_it() {
 }
 
 /// A serving rung ends with the snapshot its source falls to its bitrate in, even if no replacement
-/// resolves. One at the source's size may tie it and a fallback can cost more.
+/// resolves. A same-size rung must also undercut the source unless it deinterlaces or is a fallback.
 #[test]
 fn a_rung_ends_once_its_source_costs_no_more() {
 	let ladder = Ladder::default();
@@ -230,7 +230,7 @@ fn a_rung_ends_once_its_source_costs_no_more() {
 	assert!(at(&rung, 720, Some(600_001)));
 	assert!(!at(&rung, 720, Some(600_000)));
 	assert!(at(&rung, 720, None));
-	assert!(at(&rung, 360, Some(600_000)));
+	assert!(!at(&rung, 360, Some(600_000)));
 	let fallback = Resolved { fallback: true, ..rung };
 	assert!(at(&fallback, 720, Some(600_000)));
 }

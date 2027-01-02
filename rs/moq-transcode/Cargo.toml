@@ -70,6 +70,7 @@ serde_json = { workspace = true }
 swole = { workspace = true }
 # test-util unlocks tokio::time::pause for the deterministic live-feed tests.
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tracing-test = { workspace = true }
 url = { workspace = true }
 usage-rs = { workspace = true }

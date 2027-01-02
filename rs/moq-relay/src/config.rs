@@ -426,6 +426,7 @@ impl Config {
 			.settle(&self.handoff, &mut self.runtime, hooks.listen_cids.is_some())?;
 		self.settle_workers();
 		self.check_runtime(hooks.sockets.has_workers())?;
+		self.check_listen_consumers()?;
 		if hooks.listen_cids.is_some() && self.listen.routing.lb.id.is_some() {
 			anyhow::bail!(
 				"with_listen_cids cannot be combined with listen.lb.id, which encodes its own connection IDs"
@@ -573,6 +574,28 @@ impl Config {
 			}
 		}
 		Ok(hooks)
+	}
+
+	// Cluster sessions and WebSockets inherit the public listener's versions. All HTTP
+	// listeners also use its timeout, even when they serve no MoQ sessions.
+	fn check_listen_consumers(&self) -> anyhow::Result<()> {
+		let listen = &self.listen.config;
+		if listen.is_enabled() || self.cluster.listen.bind.is_some() {
+			return Ok(());
+		}
+		#[cfg(feature = "web")]
+		let (ws, http) = {
+			let web = self.web.http.listen.is_some() || self.web.https.listen.is_some();
+			(web && self.web.resolved_ws(), web || self.internal.listen.is_some())
+		};
+		#[cfg(not(feature = "web"))]
+		let (ws, http) = (false, false);
+		anyhow::ensure!(ws || listen.version.is_empty(), "listen.version needs a MoQ listener");
+		anyhow::ensure!(
+			http || listen.timeout.is_none(),
+			"listen.timeout needs a MoQ or HTTP listener"
+		);
+		Ok(())
 	}
 
 	/// Whether a listener serves the `listen.tls` identity: QUIC, or TCP with TLS.

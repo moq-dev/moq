@@ -99,7 +99,7 @@ impl Summary {
 			let mut runs = SkipRuns::default();
 			for _ in 0..fields.count(2).await? {
 				let run = runs.next(fields.varint().await?, fields.varint().await?)?;
-				if run.end > last || (frame_start > 0 && run.start <= first) {
+				if run.end > last || run.contains(&first) || (frame_start > 0 && run.start <= first) {
 					return Err(Error::Sequence);
 				}
 			}

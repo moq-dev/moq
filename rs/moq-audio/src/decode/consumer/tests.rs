@@ -2802,6 +2802,9 @@ async fn late_after(outage: Duration, max: Duration) -> (Duration, bool) {
 		let samples = frame.data.len() / size_of::<f32>();
 		sounded = begins + Duration::from_secs_f64(samples as f64 / 48_000.0);
 	}
+	if gap {
+		assert_eq!(consumer.stats().concealed, 0, "outage {outage:?} at {max:?}");
+	}
 	(late, gap)
 }
 

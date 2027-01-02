@@ -251,10 +251,33 @@ impl Config {
 		.dialable(url, client_cert, leaf_pins)
 	}
 
-	/// Build the [`Client`] this config describes, binding the QUIC socket up front.
-	pub fn init(self) -> crate::Result<Client> {
+	// Common checks even for a template whose first socket opens after startup.
+	fn checked_tls(&self) -> crate::Result<crate::tls::Connect> {
 		let mut trust = self.resolve_tls()?;
 		trust.provider = self.checked_provider(&trust)?;
+		self.quic.validate()?;
+		self.connect.websocket.validate()?;
+		// A zero bar would count every session as healthy and reset the timeout forever under
+		// a peer that drops each one on sight.
+		if self.healthy.is_some_and(|healthy| healthy.is_zero()) {
+			return Err(Error::BackoffHealthy);
+		}
+		if self.connect.resolve().timeout.is_some_and(|timeout| timeout.is_zero()) {
+			return Err(Error::ZeroBound("connect.timeout"));
+		}
+
+		Ok(trust)
+	}
+
+	/// Check the relay's lazy dial template without loading certificates or binding a socket.
+	#[cfg(feature = "_relay")]
+	pub fn validate(&self) -> crate::Result<()> {
+		self.checked_tls().map(drop)
+	}
+
+	/// Build the [`Client`] this config describes, binding the QUIC socket up front.
+	pub fn init(self) -> crate::Result<Client> {
+		let trust = self.checked_tls()?;
 		let Config {
 			connect: config,
 			tls: _,
@@ -267,17 +290,6 @@ impl Config {
 			#[cfg(feature = "_test")]
 			sim,
 		} = self;
-
-		quic.validate()?;
-		config.websocket.validate()?;
-		// A zero bar would count every session as healthy and reset the timeout forever under
-		// a peer that drops each one on sight.
-		if healthy.is_some_and(|healthy| healthy.is_zero()) {
-			return Err(Error::BackoffHealthy);
-		}
-		if config.resolve().timeout.is_some_and(|timeout| timeout.is_zero()) {
-			return Err(Error::ZeroBound("connect.timeout"));
-		}
 
 		// Only the rustls-backed transports use this. The plaintext qmux
 		// transports must not require a rustls crypto provider.

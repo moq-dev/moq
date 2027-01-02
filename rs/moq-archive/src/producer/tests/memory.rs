@@ -277,7 +277,12 @@ async fn a_resume_waits_for_room() {
 	finisher.finish();
 	settle().await;
 	assert!(task.is_finished(), "finish interrupts the budget wait");
-	assert!(task.await.unwrap().is_err());
+	let error = task.await.unwrap().expect_err("resume was interrupted");
+	assert!(
+		error.to_string().starts_with("Finisher::finish interrupted resume"),
+		"{error}"
+	);
+	assert!(!error.to_string().contains("object store"), "{error}");
 	assert!(!store.inner().gets().contains(&object), "no room to read it");
 	assert!(!complete(&store).await);
 	assert!(end(&store, "video").await.is_none());

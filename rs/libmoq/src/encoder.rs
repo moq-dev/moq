@@ -63,8 +63,8 @@ impl VideoPacket {
 }
 
 /// The packet count a call returns.
-fn count(packets: &[Bytes]) -> Result<i32, Error> {
-	i32::try_from(packets.len()).map_err(|_| Error::OutOfRange("too many packets".into()))
+fn count(packets: usize) -> Result<i32, Error> {
+	i32::try_from(packets).map_err(|_| Error::OutOfRange("too many packets".into()))
 }
 
 struct AudioEncoder {
@@ -73,6 +73,8 @@ struct AudioEncoder {
 	/// The init that publishes the packets, read once at creation.
 	init: Option<(crate::moq_audio_format, Bytes)>,
 	packets: Vec<Bytes>,
+	#[cfg(test)]
+	packet_count: Option<usize>,
 }
 
 impl AudioEncoder {
@@ -86,7 +88,10 @@ impl AudioEncoder {
 		// Reuses the buffer, since every received packet passes through it.
 		self.packets.clear();
 		self.packets.extend(packets.into_iter().map(|packet| packet.payload));
-		count(&self.packets)
+		let packets = self.packets.len();
+		#[cfg(test)]
+		let packets = self.packet_count.unwrap_or(packets);
+		count(packets)
 	}
 }
 
@@ -161,6 +166,8 @@ pub unsafe extern "C" fn moq_audio_encoder_create(output: *const moq_audio_encod
 			encoder: Some(encoder),
 			init,
 			packets: Vec::new(),
+			#[cfg(test)]
+			packet_count: None,
 		}))
 	})
 }
@@ -188,7 +195,7 @@ pub extern "C" fn moq_audio_encoder_frame_size(encoder: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_audio_encoder_init(encoder: u32, dst: *mut moq_audio_init) -> i32 {
 	ffi::enter(move || {
-		let dst = unsafe { ffi::out_ptr(dst)? };
+		let dst = ffi::out_ptr(dst)?;
 		with(encoder, audio, |audio| {
 			let (format, init) = audio
 				.init
@@ -252,7 +259,7 @@ pub unsafe extern "C" fn moq_audio_encoder_encode(encoder: u32, pcm: *const f32,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_audio_encoder_receive(encoder: u32, dst: *mut moq_audio_packet) -> i32 {
 	ffi::enter(move || {
-		let dst = unsafe { ffi::out_ptr(dst)? };
+		let dst = ffi::out_ptr(dst)?;
 		with(encoder, audio, |audio| {
 			let Some(ready) = audio.encoder()?.receive()? else {
 				return Ok(0);
@@ -302,17 +309,18 @@ pub unsafe extern "C" fn moq_audio_encoder_finish(
 ) -> i32 {
 	ffi::enter(move || {
 		let pcm = unsafe { ffi::parse_slice(pcm, pcm_len)? };
-		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
-		let discard_padding = unsafe { ffi::out_ptr(discard_padding)? };
+		let discard_padding = ffi::out_ptr(discard_padding)?;
 		with(encoder, audio, |audio| {
 			let encoder = audio
 				.encoder
 				.take()
 				.ok_or_else(|| Error::InvalidConfig("the encoder finished".into()))?;
 			let finish = encoder.finish(pcm)?;
+			let padding = finish.discard_padding() as u64;
+			let count = audio.keep(finish.into_packets())?;
 			// SAFETY: `out_ptr` validated `discard_padding`, and the caller guarantees it is writable.
-			unsafe { discard_padding.write(finish.discard_padding() as u64) };
-			audio.keep(finish.into_packets())
+			unsafe { discard_padding.write(padding) };
+			Ok(count)
 		})
 	})
 }
@@ -327,7 +335,7 @@ pub unsafe extern "C" fn moq_audio_encoder_finish(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_audio_encoder_packet(encoder: u32, index: u32, dst: *mut moq_audio_packet) -> i32 {
 	ffi::enter(move || {
-		let dst = unsafe { ffi::out_ptr(dst)? };
+		let dst = ffi::out_ptr(dst)?;
 		with(encoder, audio, |audio| {
 			unsafe { dst.write(packet(&audio.packets, index)?) };
 			Ok(())
@@ -436,7 +444,7 @@ pub extern "C" fn moq_video_encoder_bitrate(encoder: u32, bitrate: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_video_encoder_receive(encoder: u32, dst: *mut moq_frame) -> i32 {
 	ffi::enter(move || {
-		let dst = unsafe { ffi::out_ptr(dst)? };
+		let dst = ffi::out_ptr(dst)?;
 		with(encoder, video, |video| {
 			let Some(ready) = video.encoder.receive()? else {
 				return Ok(0);
@@ -476,4 +484,14 @@ pub extern "C" fn moq_video_encoder_free(encoder: u32) -> i32 {
 		shared.take();
 		Ok(())
 	})
+}
+
+#[cfg(test)]
+pub(crate) fn overflow_finish_count(encoder: u32) {
+	// Exercise the real checked conversion without allocating two billion packets.
+	with(encoder, audio, |audio| {
+		audio.packet_count = Some(i32::MAX as usize + 1);
+		Ok(())
+	})
+	.unwrap();
 }
