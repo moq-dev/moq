@@ -85,6 +85,158 @@ fn bucket_frame(path: &str, bytes: u64) -> BucketFrame {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn closed_paths_leave_on_departure() {
+	check_path_removal("depart").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_paths_leave_on_finish() {
+	check_path_removal("finish").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_paths_leave_on_unlist() {
+	check_path_removal("unlist").await;
+}
+
+async fn check_path_removal(end: &str) {
+	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
+	tokio::spawn(moq_net::clock::run(driver));
+	let route = origin.route(".stats/node/a", Default::default()).unwrap();
+	let frame = bucket_frame("live/cam", 42);
+	let tenant = Path::new("tenant").unwrap();
+	let name = crate::bucket_track(&tenant, &frame.epoch);
+	let info = moq_net::track::Info::default()
+		.with_timescale(moq_net::Timescale::MILLI)
+		.with_max_age(None);
+	let listing = route.broadcast().requests().lister().unwrap();
+	let track = route
+		.broadcast()
+		.reserve_unlisted_track(name.clone())
+		.unwrap()
+		.accept(info.clone());
+	listing.add(name.clone(), info).unwrap();
+	listing.synced();
+	let mut writer = moq_json::snapshot::Producer::new(track, Default::default());
+	writer.update(&frame, Timestamp::from_millis(1).unwrap()).unwrap();
+	let aggregate = Consumer::new(origin.consume(), Config::new()).unwrap();
+	let mut bucket = aggregate.bucket(tenant);
+	let first = bucket.next().await.unwrap().unwrap();
+	assert_eq!(first[""].paths["live/cam"].publisher.bytes, 42);
+	let _finished = match end {
+		"finish" => Some(writer.finish().unwrap()),
+		"unlist" => {
+			// The origin forwards listings asynchronously. Observe the withdrawal
+			// at the same broadcast as the aggregator, while the writer stays live.
+			let front = origin.consume().request(".stats/node/a", None).await.unwrap();
+			let mut tracks = front.tracks().unwrap();
+			assert!(matches!(
+				tracks.next().await.unwrap(),
+				Some(broadcast::TracksEvent::Added { .. })
+			));
+			assert!(matches!(
+				tracks.next().await.unwrap(),
+				Some(broadcast::TracksEvent::Synced)
+			));
+			listing.remove(broadcast::Kind::Track, name).unwrap();
+			assert!(matches!(
+				tracks.next().await.unwrap(),
+				Some(broadcast::TracksEvent::Removed { .. })
+			));
+			None
+		}
+		_ => {
+			drop(route);
+			None
+		}
+	};
+	let Poll::Ready(Ok(Some(next))) = bucket.poll_next(&Waiter::noop()) else {
+		panic!("{end} did not publish the removal");
+	};
+	assert!(next[""].paths.is_empty(), "{end}");
+	assert_eq!(next[""].publisher.bytes, 42);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_returning_in_the_same_poll_still_pins_retired_paths() {
+	let mut previous = Bucketed::default();
+	previous.observe(bucket_frame("live/cam", 10));
+	previous.depart();
+	let mut retired = BTreeMap::new();
+	previous.contribute(&mut retired);
+	let mut node = Node {
+		reader: Reader::Ended,
+		listing: None,
+		newest: None,
+		path: Path::new("a").unwrap(),
+		identity: Identity::random(),
+		shape: Bucketed::default(),
+		departed: Some(kio::clock::now()),
+		adopted: false,
+	};
+	node.shape.observe(bucket_frame("live/cam", 2));
+	assert!(node.depart());
+	// A restart adopts the node before pruning, without a fresh snapshot.
+	node.departed = None;
+	node.depart();
+	Bucketed::prune_retired(&mut retired, [&node.shape].into_iter());
+	let mut live = BTreeSet::new();
+	node.shape.live_keys(&mut live);
+	node.shape.contribute_live(&mut retired, &live);
+	assert_eq!(retired[""].paths["live/cam"].publisher.bytes, 12);
+
+	// The bucket left while the node was offline. Its new listing has no
+	// removal to report, but its first complete inventory proves absence.
+	let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
+	let route = origin.route(".stats/node/a", Default::default()).unwrap();
+	let lister = route.broadcast().requests().lister().unwrap();
+	node.listing = Some(Listing {
+		tracks: route.broadcast().consume().tracks().unwrap(),
+		offered: None,
+	});
+	node.reader = Reader::Waiting;
+	let mut poll = |node: &mut Node<Bucketed>| {
+		advance(
+			node,
+			&origin.consume(),
+			&Default::default(),
+			"tenant",
+			&Waiter::noop(),
+			&mut retired,
+		)
+	};
+	assert!(!poll(&mut node));
+	assert!(node.shape.has_paths());
+	lister.synced();
+	assert!(poll(&mut node));
+	assert!(!node.shape.has_paths());
+	Bucketed::prune_retired(&mut retired, [&node.shape].into_iter());
+	assert!(retired[""].paths.is_empty());
+}
+
+#[test]
+fn unlisting_before_the_last_frame_does_not_reopen_pairs() {
+	let mut bucket = Bucketed::default();
+	let mut frame = bucket_frame("live/cam", 42);
+	frame.tiers.get_mut("").unwrap().publisher.announces_started = 5;
+	bucket.observe(frame.clone());
+	assert!(bucket.unlist());
+	let mut before_end = BTreeMap::new();
+	bucket.contribute_live(&mut before_end, &BTreeSet::new());
+	assert!(before_end[""].paths.is_empty());
+	assert_eq!(before_end[""].publisher.announces_ended, 0);
+	frame.tiers.get_mut("").unwrap().publisher.bytes += 1;
+	bucket.observe(frame);
+	bucket.unlist();
+	bucket.depart();
+	let mut merged = BTreeMap::new();
+	bucket.contribute_live(&mut merged, &BTreeSet::new());
+	assert_eq!(merged[""].publisher.bytes, 43);
+	assert_eq!(merged[""].publisher.announces_started, 5);
+	assert_eq!(merged[""].publisher.announces_ended, 5);
+}
+
 #[test]
 fn retired_paths_stay_monotonic_while_another_node_is_live() {
 	let mut retired = BTreeMap::new();

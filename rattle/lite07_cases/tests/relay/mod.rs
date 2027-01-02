@@ -2,8 +2,6 @@
 
 #![allow(dead_code)]
 
-mod inflate;
-
 use std::{
 	cell::RefCell,
 	collections::{BTreeMap, VecDeque},
@@ -14,7 +12,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use inflate::Inflater;
 use kio::Waiter;
 use lite07_cases::{Op, Out, Reply, World};
 use moq_net::{
@@ -25,6 +22,7 @@ use moq_net::{
 		poll::{RecvStream as _, SendOptions, SendStream as _, Session as _},
 	},
 };
+use rattle_test_support::Inflater;
 
 type Send = <memory::Session as moq_net::transport::poll::Session>::SendStream;
 type Recv = <memory::Session as moq_net::transport::poll::Session>::RecvStream;

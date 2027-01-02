@@ -474,10 +474,10 @@ pub enum Denial {
 	/// The policy's grant bound is beyond what the system clock can represent.
 	#[error("the policy's grant bound reaches past the system clock's range")]
 	ExpiresOutOfRange,
-	/// The token's expiry has passed.
-	#[error("the token has expired")]
+	/// The credential has expired.
+	#[error("the credential has expired")]
 	Expired {
-		/// The token's root.
+		/// The token root, or the empty root for mTLS.
 		root: String,
 	},
 	/// A certificate in the verified chain was revoked.
@@ -546,7 +546,7 @@ impl Policy {
 			(permissions, rates, claims.expires, Some(claims.root))
 		} else if let Some(peer) = &request.tls {
 			if peer.expires.is_some_and(|expires| expires <= kio::clock::wall()) {
-				return Err(Denial::InvalidToken("client certificate expired".into()));
+				return Err(Denial::Expired { root: String::new() });
 			}
 			let rule = self.rule(peer)?.cloned().unwrap_or_default();
 			let publish = rule.publish.unwrap_or_else(|| Access::new(self.mtls.publish.clone()));
@@ -1014,7 +1014,7 @@ impl Server {
 		}
 		if policy
 			.expires
-			.is_some_and(|bound| kio::clock::wall().checked_add(bound).is_none())
+			.is_some_and(|bound| bound.is_zero() || kio::clock::wall().checked_add(bound).is_none())
 		{
 			return Err(crate::Error::ExpiresOutOfRange);
 		}
@@ -1143,7 +1143,12 @@ async fn handle(State(server): State<Server>, Json(request): Json<Request>) -> R
 		// which rule refused without the server saying anything to the client.
 		Err(denial) => {
 			tracing::info!(id = ?request.id, path = ?request.path, ?denial, "refused");
-			(StatusCode::FORBIDDEN, Json(denial.body(server.policy().tier.clone()))).into_response()
+			let mut refusal = denial.body(server.policy().tier.clone());
+			// An mTLS credential carries no signed token root, even on expiry.
+			if request.tls.is_some() {
+				refusal.root = None;
+			}
+			(StatusCode::FORBIDDEN, Json(refusal)).into_response()
 		}
 	}
 }

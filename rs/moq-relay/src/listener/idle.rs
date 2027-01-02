@@ -102,6 +102,10 @@ where
 					.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP connection idle deadline"))??,
 				None => accepted.await?,
 			};
+			// Classification (including TLS) may have been in progress at shutdown.
+			// That admitted handshake still gets its first request, possibly an
+			// upgrade. A connection already idle when shutdown starts can close.
+			let reading = shutdown.as_ref().is_some_and(Observer::is_draining);
 			let state = Arc::new(State {
 				timeout,
 				shutdown,
@@ -110,13 +114,13 @@ where
 					since,
 					http1: false,
 					http2_started: false,
-					reading: false,
-					streaming: false,
+					reading,
+					body_left: Some(0),
 					unflushed: None,
 					unsent: Vec::new(),
 				}),
 				wake: AtomicWaker::new(),
-				http2: Default::default(),
+				changed: Default::default(),
 			});
 			let timer = Box::pin(kio::clock::sleep(Duration::ZERO));
 			Ok((
@@ -143,10 +147,11 @@ struct Activity {
 	http1: bool,
 	/// Whether HTTP/2 has completed a request on this connection.
 	http2_started: bool,
-	/// Whether an HTTP/1 request has supplied bytes that hyper has not dispatched yet.
+	/// An admitted handshake or HTTP/1 request is still awaiting dispatch.
 	reading: bool,
-	/// An HTTP/1 response is under way, past its headers.
-	streaming: bool,
+	/// Bytes left to read from a fixed-length body. Hyper reports the end
+	/// of a chunked body (None) through RequestBody instead.
+	body_left: Option<u64>,
 	/// Holds the drain for an HTTP/1 response hyper has taken all of, until the socket has too.
 	unflushed: Option<ServingHttp>,
 	/// What HTTP/1 responses hyper has taken all of keep until the socket has too, pipelined
@@ -158,13 +163,26 @@ struct State {
 	shutdown: Option<Observer>,
 	activity: Mutex<Activity>,
 	wake: AtomicWaker,
-	/// Notified by each HTTP/2 request.
-	http2: tokio::sync::Notify,
+	/// A request started or finished.
+	changed: tokio::sync::Notify,
 }
 
 impl State {
 	fn lock(&self) -> MutexGuard<'_, Activity> {
 		self.activity.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// Register before the check so a final completion between checking
+	/// activity and parking cannot strand the drain.
+	async fn wait_until(&self, mut ready: impl FnMut() -> bool) {
+		loop {
+			let mut changed = std::pin::pin!(self.changed.notified());
+			changed.as_mut().enable();
+			if ready() {
+				return;
+			}
+			changed.await;
+		}
 	}
 
 	/// When the connection has gone the whole timeout without progress, given how long its
@@ -193,7 +211,7 @@ impl Active {
 		activity.reading = false;
 		drop(activity);
 		state.wake.wake();
-		state.http2.notify_waiters();
+		state.changed.notify_waiters();
 		let serving = state.shutdown.as_ref().map(Observer::serve_http);
 		Self {
 			state,
@@ -210,13 +228,13 @@ impl Drop for Active {
 			activity.since = Instant::now();
 		}
 		if activity.http1 {
-			activity.streaming = false;
+			activity.body_left = Some(0);
 			activity.unflushed = self.serving.take();
 			activity.unsent.extend(self.held.take());
 		}
 		drop(activity);
 		self.state.wake.wake();
-		self.state.http2.notify_waiters();
+		self.state.changed.notify_waiters();
 	}
 }
 
@@ -227,6 +245,7 @@ pub(crate) struct Requests<S> {
 }
 impl<S, B> Service<Request<B>> for Requests<S>
 where
+	B: http_body::Body,
 	S: Service<Request<RequestBody<B>>, Response = Response<Body>>,
 	S::Future: Send + 'static,
 	S::Error: 'static,
@@ -242,8 +261,13 @@ where
 		let state = self.state.clone();
 		let mut active = Active::new(state.clone(), version);
 		let timeout = self.state.timeout;
+		let reading = (version < Version::HTTP_2 && !request.body().is_end_stream()).then(|| {
+			state.lock().body_left = request.body().size_hint().exact();
+			state.clone()
+		});
 		let response = self.inner.call(request.map(|body| RequestBody {
 			body,
+			reading,
 			timeout,
 			timer: None,
 		}));
@@ -274,13 +298,10 @@ where
 					}),
 					// An HTTP/1 connection carries one response at a time, so its socket already
 					// tells whether the client takes it.
-					None => {
-						state.lock().streaming = true;
-						Body::new(ResponseBody {
-							body,
-							active: Some(active),
-						})
-					}
+					None => Body::new(ResponseBody {
+						body,
+						active: Some(active),
+					}),
 				}
 			}))
 		})
@@ -290,6 +311,7 @@ where
 /// A request body that fails once its reader has waited the whole timeout for the next frame.
 pub(crate) struct RequestBody<B> {
 	body: B,
+	reading: Option<Arc<State>>,
 	timeout: Option<Duration>,
 	/// Runs while the reader waits on the client.
 	timer: Option<Pin<Box<Sleep>>>,
@@ -303,6 +325,16 @@ impl<B: http_body::Body<Error: Into<axum::BoxError>> + Unpin> http_body::Body fo
 	) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
 		let this = &mut *self;
 		if let Poll::Ready(frame) = Pin::new(&mut this.body).poll_frame(cx) {
+			if let Some(state) = &this.reading {
+				if frame.is_none() || this.body.is_end_stream() {
+					state.lock().body_left = Some(0);
+					this.reading = None;
+				} else if let Some(left) = this.body.size_hint().exact() {
+					// Some body bytes may have arrived with the head before dispatch.
+					let mut activity = state.lock();
+					activity.body_left = activity.body_left.map(|remaining| remaining.min(left));
+				}
+			}
 			this.timer = None;
 			return Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
 		}
@@ -577,24 +609,17 @@ impl<I> Io<I> {
 		self.inner
 	}
 
-	/// Resolve once hyper can shut the connection down without cutting anything: during an
-	/// HTTP/1 response, whose headers may have gone out with no `Connection: close`, or after
-	/// an HTTP/2 request. hyper closes an HTTP/1 connection between responses at once, though
-	/// it may be sending a request that upgrades.
+	/// HTTP/2 drains streams with GOAWAY. For HTTP/1 let hyper dispatch any
+	/// arriving head (possibly an upgrade) and finish its response first.
 	pub(crate) fn closable(&self) -> impl Future<Output = ()> + Send + use<I> {
 		let state = self.state.clone();
 		async move {
-			loop {
-				let idle = {
+			state
+				.wait_until(|| {
 					let activity = state.lock();
-					(!activity.http1 && activity.http2_started)
-						|| (activity.http1 && activity.active == 0 && !activity.streaming && !activity.reading)
-				};
-				if idle {
-					return;
-				}
-				state.http2.notified().await;
-			}
+					activity.http2_started || (activity.active == 0 && !activity.reading)
+				})
+				.await;
 		}
 	}
 
@@ -636,10 +661,14 @@ impl<I: AsyncRead + Unpin> AsyncRead for Io<I> {
 		let result = Pin::new(&mut self.inner).poll_read(cx, buf);
 		if result.is_ready() && buf.filled().len() > before {
 			let mut activity = self.state.lock();
-			if activity.active == 0 {
-				activity.reading = true;
+			if !activity.http2_started
+				&& let Some(left) = activity.body_left
+			{
+				// A single read can end the body and start a pipelined head.
+				let received = (buf.filled().len() - before) as u64;
+				activity.body_left = Some(left.saturating_sub(received));
+				activity.reading |= received > left;
 			}
-			self.state.http2.notify_waiters();
 		}
 		result
 	}

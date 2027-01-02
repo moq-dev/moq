@@ -44,7 +44,3 @@ Public API: none (internal Stats tab UI additions in `@moq/watch/ui` and `@moq/p
 ## Closes
 
 - [#15136](https://github.com/moq-dev/moq/issues/15136)
-
-## Related
-
-- [Expose min_rtt across transports and link-scoped PROBE](/quest/0.23/path-rtt/transport-min-rtt.md) - supplies `connection.probe.minRtt` rendered in `<moq-publish-ui>`

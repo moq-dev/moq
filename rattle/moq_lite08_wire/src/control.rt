@@ -1,7 +1,5 @@
 //! What is about the session itself: PROBE and GOAWAY.
 
-ghost { use Rattle.moq_coding.specs as coding };
-
 use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
 
 use crate::Message;
@@ -16,24 +14,28 @@ pub struct Probe {
     pub bitrate: u64,
     /// Milliseconds, or 0 when it isn't known.
     pub rtt: u64,
+    /// Minimum over the last 60 seconds, in milliseconds.
+    pub min_rtt: Option<u64>,
 }
 
 impl<'a> Message<'a> for Probe {
     const TYPED: bool = false;
     ghost wire_kind = { λ _. None };
-    ghost wire = { λ it form. coding.varint form it.bitrate ++ coding.varint form it.rtt };
-    ghost Is = { λ it form. coding.Fits form it.bitrate × coding.Fits form it.rtt };
+    ghost wire = { specs.probe };
+    ghost Is = { specs.IsProbe };
 
     fn kind(&self) -> Option<u64> { None }
 
     fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
         w.varint(self.bitrate)?;
-        w.varint(self.rtt)
+        w.varint(self.rtt)?;
+        w.varint_opt(self.min_rtt)
     }
 
     fn read(_kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Probe, DecodeError> {
         let bitrate = r.varint()?;
-        Ok(Probe { bitrate, rtt: r.varint()? })
+        let rtt = r.varint()?;
+        Ok(Probe { bitrate, rtt, min_rtt: r.varint_opt()? })
     }
 }
 

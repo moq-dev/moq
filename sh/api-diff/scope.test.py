@@ -116,6 +116,7 @@ class ScopeTest(unittest.TestCase):
         self.assertTrue(pick("rs/libmoq/header.rs")["ffi"])
         self.assertTrue(pick("rs/moq-ffi/src/session.rs")["ffi"])
         self.assertTrue(pick("cpp/moq/uniffi.toml")["ffi"])
+        self.assertEqual(pick("sh/build-ffi.sh"), {**NOTHING, "ffi": True})
         self.assertFalse(pick("rs/libmoq/c-tests/a.c")["ffi"])
         self.assertFalse(pick("rs/moq-ffi/examples/a.rs")["ffi"])
         # Only the crates themselves: a dependency's source cannot move either header.
@@ -180,7 +181,8 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(
             {name: dirs[name] for name in scope.FFI_CRATES}, {"libmoq": "rs/libmoq/", "moq-ffi": "rs/moq-ffi/"}
         )
-        self.assertTrue((ROOT / scope.FFI_CONFIG).is_file())
+        for path in scope.FFI_CONFIG:
+            self.assertTrue((ROOT / path).is_file(), path)
 
     def test_published_packages_include_independently_versioned_ones(self):
         packages = scope.js_workspace("HEAD")

@@ -71,7 +71,7 @@ impl Client {
 
 	/// Share `allocator`'s reservations with every session this client dials.
 	///
-	/// Each session probes for what they add up to, and its
+	/// Each session probes for the reservations plus headroom, and its
 	/// [`Session::allocator`](crate::Session::allocator) reserves into the same registry,
 	/// so a reservation taken on one session still counts after a reconnect. An
 	/// [`unlimited`](crate::bandwidth::Allocator::unlimited) one follows the sessions'

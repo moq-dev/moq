@@ -102,7 +102,7 @@ strip c "$c_out/include/moq.h" "$out/current/moq.h"
 mkdir -p "$work/ffi"
 asset "$ffi_tag" "$ffi_asset" "$work/ffi/$ffi_asset"
 baseline_lib=$(python3 sh/api-diff/ffi_baseline.py extract-ffi-lib "$work/ffi/$ffi_asset" "$work/ffi/extracted")
-lib=$(cargo build-ffi --lib --message-format=json |
+lib=$(bash sh/build-ffi.sh --lib --message-format=json |
     jq --binary -r 'select(.reason == "compiler-artifact" and .target.name == "moq_ffi") | .filenames[] | select(test("\\.(so|dylib)$"))' | tail -1)
 if [[ -z "$lib" ]]; then
     echo "cargo build -p moq-ffi produced no shared library" >&2

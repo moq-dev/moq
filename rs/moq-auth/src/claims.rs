@@ -88,18 +88,35 @@ impl Scope {
 	/// The empty prefix covers everything beneath the scope root, so a scope of
 	/// `root: "demo"` + `publish: [""]` grants publish anywhere under `demo`.
 	pub fn allows(&self, claims: &Claims) -> bool {
+		self.covers(
+			&claims.root,
+			&claims.publish.path,
+			&claims.subscribe.path,
+			&claims.push,
+			&claims.listen,
+		)
+	}
+
+	pub(crate) fn covers(
+		&self,
+		root: &str,
+		publish: &Prefixes,
+		subscribe: &Prefixes,
+		push: &Prefixes,
+		listen: &Prefixes,
+	) -> bool {
 		let covers = |granted: &Prefixes, requested: &Prefixes| {
-			match (granted.rooted(&self.root), requested.rooted(&claims.root)) {
+			match (granted.rooted(&self.root), requested.rooted(root)) {
 				(Ok(granted), Ok(requested)) => granted.covers(&requested),
 				// A root too deep to place the prefixes beneath cannot be granted either way.
 				_ => false,
 			}
 		};
 
-		covers(&self.publish, &claims.publish.path)
-			&& covers(&self.subscribe, &claims.subscribe.path)
-			&& covers(&self.push, &claims.push)
-			&& covers(&self.listen, &claims.listen)
+		covers(&self.publish, publish)
+			&& covers(&self.subscribe, subscribe)
+			&& covers(&self.push, push)
+			&& covers(&self.listen, listen)
 	}
 }
 

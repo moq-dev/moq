@@ -3,10 +3,16 @@
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 from Rattle.moq_coding.specs use Fits, Form, IsText, from_option, prefixed, varint
 from Rattle.moq_lite08_wire.specs.Lists use Every, each
-from Rattle.moq_lite08_wire.types use auth-Auth as Auth, control-Goaway as Goaway
+from Rattle.moq_lite08_wire.types use auth-Auth as Auth, control-Goaway as Goaway, control-Probe as Probe
 from RattleOwnership.References use RefValue
 from native.List use length
 from std.List use List, ◌++◌
+
+abbrev pub probe : Probe → Form → List ℕ
+probe it form = varint form it.bitrate ++ (varint form it.rtt ++ varint form (from_option it.min_rtt))
+
+abbrev pub IsProbe : Probe → Form → Type 0
+IsProbe it form = Fits form it.bitrate × Fits form it.rtt × Fits form (from_option it.min_rtt)
 
 abbrev pub goaway : Goaway → Form → List ℕ
 goaway it form = prefixed form it.uri.now ++ varint form (from_option it.timeout)

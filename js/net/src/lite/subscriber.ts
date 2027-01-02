@@ -8,7 +8,7 @@ import * as broadcast from "../broadcast.ts";
 import { Edges } from "../cache.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import { draining, type Liveness } from "../connection/liveness.ts";
-import type { Probe as ProbeStats } from "../connection/stats.ts";
+import { type Probe as ProbeStats, RttWindow } from "../connection/stats.ts";
 import type { WebTransportLike } from "../connection/transport.ts";
 import { BroadcastCache } from "../consume.ts";
 import type * as datagram from "../datagram.ts";
@@ -518,6 +518,8 @@ export class Subscriber {
 
 	// The peer's PROBE estimates, written as they arrive (Lite03+ only).
 	#probe?: Signal<ProbeStats>;
+	// Lite-04 through 07 carry only smoothed RTT. Keep the floor across PROBE restarts on this link.
+	readonly #probeRtt = new RttWindow();
 
 	// The peer's SETUP (lite-05+), undefined until it arrives. Gates opening the PROBE
 	// stream on the peer having advertised Probe >= Report.
@@ -4369,7 +4371,8 @@ export class Subscriber {
 				this.#probe.set({
 					// `undefined` is the peer reporting "unknown"; a 0 would become a real ABR target.
 					estimatedRecvRate: probe.bitrate,
-					rtt: hasProbeRtt(this.version) ? rtt : (rtt ?? prev.rtt),
+					rtt: hasProbeRtt(this.version) ? rtt : prev.rtt,
+					minRtt: hasProbeRtt(this.version) ? rtt && this.#probeRtt.observe(rtt) : prev.minRtt,
 				});
 			}
 		} catch (err: unknown) {

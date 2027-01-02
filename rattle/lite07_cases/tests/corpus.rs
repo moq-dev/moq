@@ -17,7 +17,8 @@ fn number(version: &str) -> u64 {
 
 #[test]
 fn every_message_reads_and_writes_the_same() {
-	let cases: Vec<Value> = serde_json::from_str(include_str!("../../../rs/moq-net/fixtures/lite.json")).unwrap();
+	let corpus = rattle_test_support::fixture!("rs/moq-net/fixtures/lite.json");
+	let cases: Vec<Value> = serde_json::from_str(&corpus).unwrap();
 	let mut count = 0;
 	for case in &cases {
 		let text = |field: &str| case[field].as_str().unwrap_or_default();

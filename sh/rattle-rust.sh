@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test what Rattle's proofs don't cover: sh/rattle-rust.sh [asan | miri [--list] [CRATE...]]
+# Test what Rattle's proofs don't cover: sh/rattle-rust.sh [asan | [miri] [--list] [CRATE...]]
 #
 # - The Rust that `snek` makes of rattle/parity and each rattle/*_cases, and so of every crate there, answers what Rattle's
 #   interpreter answered, in debug and in release, and slab_store, rangemap, the live rings and the group cache also from
@@ -16,22 +16,22 @@ set -euo pipefail
 
 cd "${BASH_SOURCE[0]%/*}/.."
 usage() {
-    echo "usage: $0 [asan | miri [--list] [CRATE...]]" >&2
+    echo "usage: $0 [asan | [miri] [--list] [CRATE...]]" >&2
     exit 2
 }
-mode=${1:-}
-(($# == 0)) || shift
-list=
-case "$mode" in
-    "" | asan) (($# == 0)) || usage ;;
-    miri)
-        if [[ "${1:-}" == --list ]]; then
-            list=1
-            shift
-        fi
+mode=
+case "${1:-}" in
+    asan | miri)
+        mode=$1
+        shift
+        [[ "$mode" != asan || $# == 0 ]] || usage
         ;;
-    *) usage ;;
 esac
+list=
+if [[ "${1:-}" == --list ]]; then
+    list=1
+    shift
+fi
 
 crates=(parity live_cases cache_cases route_cases bridge_cases ietf_cases lite07_cases lite08_cases moq_host)
 if (($#)); then
@@ -85,8 +85,12 @@ if [[ -z "$mode" ]]; then
     translated nextest run
     translated nextest run --release
     # Each benchmark once, which checks what its readers got. `rattle/README.md` says how to count or time them.
-    env -u NEXTEST_PROFILE cargo bench --locked --manifest-path rattle/live_cases/Cargo.toml --target-dir target/rattle
-    cargo nextest run --locked -p kixel-net -p moq-net --lib -E 'test(/::parity::[a-z]+_agree$/)'
+    if [[ " ${crates[*]} " == *" live_cases "* ]]; then
+        cargo_in live_cases bench
+    fi
+    if [[ " ${crates[*]} " == *" parity "* ]]; then
+        cargo nextest run --locked -p kixel-net -p moq-net --lib -E 'test(/::parity::[a-z]+_agree$/)'
+    fi
     exit
 fi
 
@@ -102,11 +106,13 @@ if command -v nix >/dev/null 2>&1; then
     # The nightly flake.nix pins, so that only a bump of it changes the Miri that gates a merge.
     # Rooted so a store collection cannot delete it; mbx may have evicted what a `target` symlink points to.
     mkdir -p "$(readlink -m target)"
-    # shellcheck disable=SC2016 # Nix expands it.
-    sysroot=$(ROOT=$PWD nix build --impure --out-link target/nix-rust-miri --print-out-paths --expr '
-        (builtins.getFlake "git+file://${builtins.getEnv "ROOT"}").legacyPackages.${builtins.currentSystem}.rust-nightly.override {
-          extensions = [ "miri" "rust-src" ];
-        }')
+    link=target/nix-rust-miri
+    pin=$(git hash-object flake.nix flake.lock)
+    sysroot=$(readlink "$link" || true)
+    if [[ ! -x "$link/bin/cargo-miri" || "$(cat "$link.stamp" 2>/dev/null)" != "$pin"$'\n'"$sysroot" ]]; then
+        sysroot=$(nix build --out-link "$link" --print-out-paths .#rust-miri)
+        printf '%s\n' "$pin" "$sysroot" >"$link.stamp"
+    fi
     export PATH="$sysroot/bin:$PATH"
 else
     COMPONENTS=miri,rust-src source sh/rs/nightly.sh

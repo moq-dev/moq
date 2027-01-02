@@ -303,6 +303,8 @@ pub struct Stats {
 	/// has since freed included, with the RTT, window, bandwidth estimate, and MTU of the path
 	/// carrying data. For one path, see [`Connection::path_stats`](super::Connection::path_stats).
 	pub path: PathStats,
+	/// The data path's 60-second minimum, distinct from the recovery minimum in [`PathStats`].
+	pub min_rtt: Option<Duration>,
 	/// Connection-level receive flow control
 	pub credit: CreditStats,
 	/// Connection-level send flow control

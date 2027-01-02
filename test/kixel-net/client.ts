@@ -108,8 +108,15 @@ async function run(): Promise<void> {
 	const link = await connect(url, [stream]);
 	const granted = await link.authorized();
 	assert.deepEqual([granted.dial, granted.accept], [[""], [""]]);
-	assert.equal(link.peer.peek()?.implementation, "edge/1");
 	assert.equal((await claimed.promise).prefix, "rust");
+
+	// The relay answers the opener's three-field target with its own measured baseline.
+	const probing = await link.probe();
+	// PROBE waits for SETUP. Authorization can arrive on another stream first.
+	assert.equal(link.peer.peek()?.implementation, "edge/1");
+	const report = probing.report.peek() ?? (await probing.report.changed());
+	assert(report?.rtt && report.minRtt);
+	probing.close();
 
 	// More than a window of it, written before any answer.
 	const bulk = "from js ".repeat(100_000);

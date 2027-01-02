@@ -7,11 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use moq_host::Out;
 use net::{KIXEL, Net};
 
-const VECTORS: &str = include_str!("../../../vectors/protocol/lite08.json");
-
 /// The names in one section, by their numbers.
-fn names(section: &str) -> BTreeMap<u64, &'static str> {
-	let rest = VECTORS.split(&format!("\"{section}\": {{")).nth(1).expect("the section");
+fn names<'a>(vectors: &'a str, section: &str) -> BTreeMap<u64, &'a str> {
+	let rest = vectors.split(&format!("\"{section}\": {{")).nth(1).expect("the section");
 	let body = rest.split('}').next().unwrap();
 	let fields = body.split(',').map(|field| field.split_once(':').expect("a field"));
 	fields.map(|(name, number)| (number.trim().parse().unwrap(), name.trim().trim_matches('"'))).collect()
@@ -61,7 +59,8 @@ fn check(version: u64, shift: u64) {
 			_ => {}
 		}
 	}
-	let (bidi, uni) = (names("bidi"), names("uni"));
+	let vectors = rattle_test_support::fixture!("vectors/protocol/lite08.json");
+	let (bidi, uni) = (names(&vectors, "bidi"), names(&vectors, "uni"));
 	let mut had = BTreeSet::new();
 	for (to, stream) in opened {
 		let Some(bytes) = streams.get(&(to, stream)) else { continue };
@@ -103,7 +102,8 @@ fn a_setup_is_read_by_the_same_numbers() {
 	let mut net = Net::new(1);
 	net.join(0, 0, usize::MAX, &[8], false, false, 1);
 	let mut fields = Vec::new();
-	let names = names("setup");
+	let vectors = rattle_test_support::fixture!("vectors/protocol/lite08.json");
+	let names = names(&vectors, "setup");
 	for (id, name) in &names {
 		let value: &[u8] = match *name {
 			"Probe" => &[1],

@@ -3,7 +3,9 @@
 //! whole budget rather than [`MARGIN`] of it (moq-dev/moq#12635).
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::task::Poll;
+use std::time::Duration;
 
 use hang::catalog::{Orientation, Video, VideoConfig};
 use moq_net::bandwidth::{Rate, Viewer, Viewers};
@@ -13,6 +15,207 @@ use crate::playback::Track;
 /// The share of the grant selection spends, so a rendition that just fits does not
 /// oscillate with the estimate's noise. `@moq/watch`'s `MARGIN`.
 pub(crate) const MARGIN: f64 = 0.8;
+
+/// The shared automatic-upgrade backoff policy. Down-switches and explicit picks never use it.
+pub(crate) const BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
+pub(crate) const BACKOFF_STABLE: Duration = Duration::from_secs(6);
+pub(crate) const BACKOFF_RESET: Duration = Duration::from_secs(12);
+
+#[derive(Clone, Debug)]
+struct BackoffEntry {
+	failures: u8,
+	headroom_since: Option<kio::clock::Instant>,
+	promoted_at: Option<kio::clock::Instant>,
+	/// A lower rendition is replacing this one because of a rapid down-switch.
+	descending: bool,
+	track: Option<Track>,
+}
+
+/// Per-rendition cooldowns for automatic upward bandwidth changes.
+///
+/// The map is pruned against the current catalog by [`Backoff::retain_tracks`], so catalog-controlled
+/// names cannot grow the state indefinitely.
+#[derive(Default)]
+pub(crate) struct Backoff {
+	entries: HashMap<String, BackoffEntry>,
+}
+
+impl Backoff {
+	fn duration(failures: u8) -> Duration {
+		BACKOFF_INITIAL
+			.saturating_mul(2u32.saturating_pow(u32::from(failures.saturating_sub(1))))
+			.min(BACKOFF_MAX)
+	}
+
+	pub(crate) fn fail(&mut self, name: impl Into<String>) {
+		let name = name.into();
+		let entry = self.entries.entry(name).or_insert(BackoffEntry {
+			failures: 0,
+			headroom_since: None,
+			promoted_at: None,
+			descending: false,
+			track: None,
+		});
+		entry.failures = entry.failures.saturating_add(1);
+		entry.headroom_since = None;
+		entry.promoted_at = None;
+		entry.descending = false;
+	}
+
+	pub(crate) fn fail_track(&mut self, name: impl Into<String>, track: Track) {
+		let name = name.into();
+		self.fail(name.clone());
+		if let Some(entry) = self.entries.get_mut(&name) {
+			entry.track = Some(track);
+		}
+	}
+
+	pub(crate) fn promoted(&mut self, name: impl Into<String>, now: kio::clock::Instant) {
+		let name = name.into();
+		let entry = self.entries.entry(name).or_insert(BackoffEntry {
+			failures: 0,
+			headroom_since: None,
+			promoted_at: None,
+			descending: false,
+			track: None,
+		});
+		entry.promoted_at = Some(now);
+		entry.descending = false;
+	}
+
+	pub(crate) fn promoted_track(&mut self, name: impl Into<String>, track: Track, now: kio::clock::Instant) {
+		let name = name.into();
+		self.promoted(name.clone(), now);
+		if let Some(entry) = self.entries.get_mut(&name) {
+			entry.track = Some(track);
+		}
+	}
+
+	pub(crate) fn observe_stable(&mut self, name: &str, now: kio::clock::Instant) {
+		if self.entries.get(name).is_some_and(|entry| {
+			!entry.descending
+				&& entry
+					.promoted_at
+					.is_some_and(|at| now.saturating_duration_since(at) >= BACKOFF_STABLE)
+		}) {
+			self.entries.remove(name);
+		}
+	}
+
+	pub(crate) fn retain_tracks(&mut self, renditions: impl IntoIterator<Item = (String, Track)>) -> bool {
+		let tracks: HashMap<_, _> = renditions.into_iter().collect();
+		let before = self.entries.len();
+		self.entries.retain(|name, entry| {
+			tracks
+				.get(name)
+				.is_some_and(|track| entry.track.as_ref().is_none_or(|old| old == track))
+		});
+		self.entries.len() != before
+	}
+
+	/// Update continuous headroom for a failed rendition, clearing it on any dip.
+	/// Returns whether the exponent reset window has elapsed and removed the entry.
+	pub(crate) fn observe_headroom(&mut self, name: &str, now: kio::clock::Instant, headroom: bool) -> bool {
+		let Some(entry) = self.entries.get_mut(name) else {
+			return false;
+		};
+		if entry.failures == 0 {
+			return false;
+		}
+		if !headroom {
+			entry.headroom_since = None;
+			return false;
+		}
+		let since = *entry.headroom_since.get_or_insert(now);
+		if now.saturating_duration_since(since) >= Self::duration(entry.failures).saturating_add(BACKOFF_RESET) {
+			self.entries.remove(name);
+			return true;
+		}
+		false
+	}
+
+	/// Whether a candidate may be retried. `headroom` must use the inclusive, margin-adjusted fit.
+	pub(crate) fn permits(&mut self, name: &str, now: kio::clock::Instant, headroom: bool) -> bool {
+		let Some(entry) = self.entries.get_mut(name) else {
+			return true;
+		};
+		// A promotion marker with no failed attempt is only used to detect a rapid
+		// down-switch. It must not hold a normal upgrade back.
+		if entry.failures == 0 {
+			return true;
+		}
+		if !headroom {
+			entry.headroom_since = None;
+			return false;
+		}
+		let since = *entry.headroom_since.get_or_insert(now);
+		let cooldown = Self::duration(entry.failures);
+		if now.saturating_duration_since(since) >= cooldown.saturating_add(BACKOFF_RESET) {
+			self.entries.remove(name);
+			return true;
+		}
+		// One retry per failure after continuous headroom for the current cooldown.
+		now.saturating_duration_since(since) >= cooldown
+	}
+
+	/// Bandwidth is replacing the rendition playing, charged by [`Backoff::leave`] only once it does.
+	pub(crate) fn descend(&mut self, name: &str, now: kio::clock::Instant) {
+		if let Some(entry) = self.entries.get_mut(name)
+			&& entry
+				.promoted_at
+				.is_some_and(|at| now.saturating_duration_since(at) < BACKOFF_STABLE)
+		{
+			entry.descending = true;
+		}
+	}
+
+	/// The rendition playing stays after all.
+	pub(crate) fn hold(&mut self, name: &str) {
+		if let Some(entry) = self.entries.get_mut(name) {
+			entry.descending = false;
+		}
+	}
+
+	/// Forget the promotion, as a switch bandwidth did not cause says nothing about the rendition.
+	pub(crate) fn unmark(&mut self, name: &str) {
+		if let Some(entry) = self.entries.get_mut(name) {
+			entry.promoted_at = None;
+			entry.descending = false;
+			if entry.failures == 0 {
+				self.entries.remove(name);
+			}
+		}
+	}
+
+	/// Bandwidth replaced the rendition playing with another.
+	pub(crate) fn leave(&mut self, name: &str) {
+		match self.entries.get(name).is_some_and(|entry| entry.descending) {
+			true => self.fail(name),
+			false => self.unmark(name),
+		}
+	}
+
+	/// The next time selection may change, after the one `evaluated` last. One that passed
+	/// unevaluated is still due, rather than lost to whatever else the caller was handling.
+	pub(crate) fn deadline(&self, evaluated: kio::clock::Instant) -> Option<kio::clock::Instant> {
+		self.entries
+			.values()
+			.flat_map(|entry| {
+				[
+					entry
+						.headroom_since
+						.map(|since| since.saturating_add(Self::duration(entry.failures))),
+					entry.headroom_since.map(|since| {
+						since.saturating_add(Self::duration(entry.failures).saturating_add(BACKOFF_RESET))
+					}),
+				]
+			})
+			.flatten()
+			.filter(|at| *at > evaluated)
+			.min()
+	}
+}
 
 /// A video rendition to try: its name, its config, and the track it plays from.
 pub(crate) type Candidate = (String, VideoConfig, Track);
@@ -46,7 +249,7 @@ impl Budget {
 	/// [`MARGIN`] of the rate, so a switch up has headroom, while the one `playing` keeps
 	/// playing until the rate falls below it, so estimate noise under the margin does not
 	/// switch it down and straight back up.
-	fn fits(self, bitrate: u64, playing: bool) -> bool {
+	pub(crate) fn fits(self, bitrate: u64, playing: bool) -> bool {
 		match playing {
 			true => bitrate <= self.rate,
 			false => bitrate <= Rate::from_bps(self.rate).scaled(MARGIN).as_bps(),
@@ -232,6 +435,76 @@ pub(crate) fn ceiling(arranged: &[Candidate], video: bool, audio: u64) -> Rate {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn backoff_is_exponential_and_requires_continuous_headroom() {
+		let now = kio::clock::Instant::ZERO;
+		let mut backoff = Backoff::default();
+		backoff.fail("720p");
+		assert!(!backoff.permits("720p", now, true));
+		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(2)), true));
+		backoff.fail("720p");
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(2)), true));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(4)), true));
+		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(6)), true));
+		backoff.fail("720p");
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(6)), true));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(8)), false));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(10)), true));
+		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(18)), true));
+		backoff.fail("720p");
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(18)), true));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(32)), true));
+		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(34)), true));
+	}
+
+	#[test]
+	fn stable_promotion_clears_backoff_and_catalog_prunes_it() {
+		let now = kio::clock::Instant::ZERO;
+		let mut backoff = Backoff::default();
+		backoff.fail("720p");
+		backoff.promoted("720p", now);
+		backoff.observe_stable("720p", now.saturating_add(BACKOFF_STABLE));
+		assert!(backoff.permits("720p", now, true));
+		backoff.fail("1080p");
+		backoff.retain_tracks([("720p".to_owned(), Track::named("720p"))]);
+		assert!(backoff.permits("1080p", now, true));
+	}
+
+	#[test]
+	fn a_cancelled_down_switch_charges_nothing() {
+		let now = kio::clock::Instant::ZERO;
+		let at = |secs| now.saturating_add(Duration::from_secs(secs));
+		let mut backoff = Backoff::default();
+		for _ in 0..3 {
+			backoff.fail("1080p");
+		}
+		backoff.promoted("1080p", now);
+		backoff.descend("1080p", at(3));
+		backoff.hold("1080p");
+		// It never left the screen, so playing past the window still clears its failures.
+		backoff.observe_stable("1080p", at(6));
+		assert!(backoff.permits("1080p", at(6), true));
+
+		backoff.promoted("1080p", at(10));
+		backoff.descend("1080p", at(13));
+		backoff.leave("1080p");
+		assert!(!backoff.permits("1080p", at(13), true));
+	}
+
+	#[test]
+	fn a_deadline_that_passed_unevaluated_stays_due() {
+		let now = kio::clock::Instant::ZERO;
+		let at = |secs| now.saturating_add(Duration::from_secs(secs));
+		let mut backoff = Backoff::default();
+		backoff.fail("1080p");
+		assert!(!backoff.observe_headroom("1080p", now, true));
+		assert_eq!(backoff.deadline(now), Some(at(2)));
+		assert_eq!(backoff.deadline(at(1)), Some(at(2)));
+		// Evaluated at the deadline, only the exponent reset is left.
+		assert_eq!(backoff.deadline(at(2)), Some(at(14)));
+		assert_eq!(backoff.deadline(at(14)), None);
+	}
 
 	/// A landscape program ranked first, beside a lower-ranked portrait one and a square one.
 	fn oriented() -> Video {

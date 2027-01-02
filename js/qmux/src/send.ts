@@ -8,10 +8,8 @@ type SendState = "ready" | "dataSent" | "dataRecvd" | "resetSent";
 
 /** The send half of a stream: its state, the peer's MAX_STREAM_DATA, and its offset.
  *
- * Bytes count as sent once they take credit, before the scheduler writes them, as
- * Rust's send buffer counts them. So the final size a FIN or RESET_STREAM carries
- * covers every byte the peer may yet see, including a frame mid-write or still
- * queued. */
+ * The one queued frame reserves credit. It counts toward the final size once
+ * the scheduler takes it into a socket write that a reset can no longer drop. */
 export class SendHalf {
 	#state: SendState = "ready";
 	#offset = 0n;
@@ -34,9 +32,8 @@ export class SendHalf {
 		return this.#state === "dataRecvd" || this.#state === "resetSent";
 	}
 
-	/** Take up to `desired` bytes of both stream and connection credit, waiting for
-	 *  the peer to grant some, and count them as sent. Rejects once the half is reset,
-	 *  the session closes, or `signal` aborts. */
+	/** Reserve up to `desired` bytes, waiting on stream and connection credit.
+	 *  Rejects if the half resets, the session closes, or `signal` aborts. */
 	async claim(desired: bigint, conn: Credit, signal: AbortSignal): Promise<bigint> {
 		signal.throwIfAborted();
 		this.throwIfReset();
@@ -55,8 +52,7 @@ export class SendHalf {
 		}
 	}
 
-	/** Take up to `desired` bytes of whatever credit both hold now, counting them as sent,
-	 *  or 0n if either is exhausted. */
+	/** Reserve up to `desired` bytes of both credits, or 0n if either is exhausted. */
 	tryClaim(desired: bigint, conn: Credit): bigint {
 		const stream = this.credit.available;
 		const shared = conn.available;
@@ -64,8 +60,12 @@ export class SendHalf {
 		if (shared < n) n = shared;
 		this.credit.tryClaim(n);
 		conn.tryClaim(n);
-		this.#offset += n;
 		return n;
+	}
+
+	/** The scheduler took the queued frame into the socket write. */
+	commit(): void {
+		this.#offset = this.credit.used;
 	}
 
 	/** Throw the reset's reason once the half is reset, as a write that claimed credit
@@ -88,10 +88,11 @@ export class SendHalf {
 
 	/** Reset the half, returning the final size for RESET_STREAM, or undefined if it
 	 *  already ended. Writes parked on its credit reject with `reason`. */
-	reset(reason: Error): bigint | undefined {
+	reset(reason: Error, conn: Credit): bigint | undefined {
 		if (this.terminal) return undefined;
 		this.#state = "resetSent";
 		this.#reset.abort(reason);
+		conn.refund(this.credit.used - this.#offset);
 		return this.#offset;
 	}
 }

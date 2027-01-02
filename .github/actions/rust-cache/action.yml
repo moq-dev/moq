@@ -58,6 +58,15 @@ runs:
       shell: bash
       run: echo "MBX_SHARED_INCREMENTAL=false" >> "$GITHUB_ENV"
 
+    # A hosted Windows runner checks out on a data disk with about 150 GB free, but
+    # mbx caches on the system disk, which has about 24 GB. One full suite filled
+    # that, so mbx stopped storing results and evicted ones the next build needed.
+    - name: Keep the cache on the workspace's disk
+      if: runner.os == 'Windows' && runner.environment != 'self-hosted'
+      shell: bash
+      run: | # zizmor: ignore[github-env] The runner sets RUNNER_TEMP; nothing from the event does.
+        echo "MBX_CACHE_DIR=$RUNNER_TEMP\\mbx" >> "$GITHUB_ENV"
+
     # Only moq-dev's jobs are admitted to the shared cache; a fork's dispatched
     # run (CONTRIBUTING.md's Platform check) builds cold, as the dev shell and the
     # check scripts allow when mbx is absent.

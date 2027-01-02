@@ -147,6 +147,7 @@ impl Dialer {
 			connecting,
 			watch,
 			observation,
+			stopped: None,
 			granted: tokens,
 			dialer: self,
 		}

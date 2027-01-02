@@ -85,6 +85,7 @@ pub(super) struct PathData {
 	pub(super) remote: SocketAddr,
 	pub(super) report: Report,
 	pub(super) rtt: RttEstimator,
+	pub(super) rtt_window: super::RttWindow,
 	/// Whether we're enabling ECN on outgoing packets
 	pub(super) sending_ecn: bool,
 	/// Congestion controller state
@@ -165,6 +166,7 @@ impl PathData {
 		Self {
 			remote,
 			report: Report::None,
+			rtt_window: Default::default(),
 			rtt: RttEstimator::new(config.initial_rtt),
 			sending_ecn: true,
 			// Sized for the MTU discovery starts at, which a known peer limit may have lowered
@@ -189,6 +191,7 @@ impl PathData {
 		Self {
 			remote,
 			report: Report::None,
+			rtt_window: Default::default(),
 			rtt: prev.rtt,
 			sending_ecn: true,
 			congestion: prev.congestion.clone_box(),
@@ -214,6 +217,7 @@ impl PathData {
 	#[cfg(test)]
 	pub(super) fn reset(&mut self, now: Instant, seed: u64, config: &transport::Config) {
 		self.rtt = RttEstimator::new(config.initial_rtt);
+		self.rtt_window = Default::default();
 		self.reordering = config.packet_threshold;
 		self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
 		self.rebuild_congestion(now, seed, config);
@@ -963,7 +967,7 @@ impl RttEstimator {
 	// Forced inline for `receive_evict_churn::streams[16]`: a per-packet leaf the one-path
 	// route inlined as its only caller, which the many-path route's second call moves out of line
 	#[inline(always)]
-	pub(super) fn update(&mut self, ack_delay: Duration, rtt: Duration) {
+	pub(super) fn update(&mut self, ack_delay: Duration, rtt: Duration) -> Duration {
 		self.latest = rtt;
 		// min_rtt ignores ack delay.
 		self.min = cmp::min(self.min, self.latest);
@@ -977,10 +981,12 @@ impl RttEstimator {
 			let var_sample = smoothed.abs_diff(adjusted_rtt);
 			self.var = (3 * self.var + var_sample) / 4;
 			self.smoothed = Some((7 * smoothed + adjusted_rtt) / 8);
+			adjusted_rtt
 		} else {
 			self.smoothed = Some(self.latest);
 			self.var = self.latest / 2;
 			self.min = self.latest;
+			self.latest
 		}
 	}
 }

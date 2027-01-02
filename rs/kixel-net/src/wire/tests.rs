@@ -237,12 +237,16 @@ fn control_layout() {
 		},
 		&[2, 0, 0],
 	);
-	golden(Probe::default(), &[2, 0, 0]);
-	let probe = Probe {
-		bitrate: Some(Rate::from_bps(100)),
-		rtt: Some(Duration::from_millis(20)),
-	};
-	golden(probe, &[2, 100, 20]);
+	golden(Probe::default(), &[3, 0, 0, 0]);
+	for (min_rtt, wire) in [(None, 0), (Some(0), 1), (Some(15), 16)] {
+		let probe = Probe {
+			bitrate: Some(Rate::from_bps(100)),
+			rtt: Some(Duration::from_millis(20)),
+			min_rtt: min_rtt.map(Duration::from_millis),
+		};
+		golden(probe, &[3, 100, 20, wire]);
+	}
+	assert!(decode::<Probe>(&[2, 100, 20]).is_err());
 }
 
 #[test]

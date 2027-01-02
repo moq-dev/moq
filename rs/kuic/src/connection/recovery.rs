@@ -475,7 +475,9 @@ impl<R: Route> Conn<R> {
 				let rtt = time
 					.received
 					.saturating_duration_since(p.spaces[space].largest_acked_packet_sent);
-				p.data.rtt.update(ack_delay, rtt);
+				// Share the smoothed estimator's ACK-delay correction, even on sparse paths.
+				let adjusted = p.data.rtt.update(ack_delay, rtt);
+				p.data.rtt_window.observe(now, adjusted);
 				if p.data.first_packet_after_rtt_sample.is_none() {
 					p.data.first_packet_after_rtt_sample = Some((space, p.spaces[space].next_packet_number));
 				}

@@ -308,6 +308,11 @@ pub trait Metrics {
 		None
 	}
 
+	/// Minimum measured round trip over the last 60 seconds, once sampled.
+	fn min_rtt(&self) -> Option<Duration> {
+		None
+	}
+
 	/// Estimated available send bandwidth.
 	fn estimated_send_rate(&self) -> Option<crate::Rate> {
 		None

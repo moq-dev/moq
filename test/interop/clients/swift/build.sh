@@ -22,7 +22,7 @@ case "$(uname)" in
         exit 1
         ;;
 esac
-cargo build-ffi
+bash sh/build-ffi.sh
 cp "$lib/libmoq_ffi.$ext" "$build/"
 cargo run --locked --bin uniffi-bindgen --features cli -- \
     generate --library "$build/libmoq_ffi.$ext" --language swift --no-format --out-dir "$build"

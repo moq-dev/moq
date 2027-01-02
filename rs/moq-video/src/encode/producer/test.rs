@@ -1214,7 +1214,7 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 	estimate.set(Some(Rate::from_mbps(4))).unwrap();
 	let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
 	// A rung only disables while a session probes for it.
-	let _probing = moq_net::fuzz::ProbeTarget::new(&bandwidth);
+	let mut probing = moq_net::fuzz::ProbeTarget::new(&bandwidth);
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let low = probed(
@@ -1223,7 +1223,7 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 		&catalog,
 		"low",
 		Rate::from_kbps(500),
-		moq_net::bandwidth::Allocator::unlimited(),
+		bandwidth.clone(),
 		None,
 	);
 	let mut high = probed(
@@ -1236,6 +1236,9 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 		Some(low.rung()),
 	);
 	high.retain = true;
+	let _viewer = watch(&broadcast, "low").await;
+	let full = probing.poll().unwrap();
+	assert_eq!(full, 3_125_000, "probe for both ceilings plus headroom");
 	let mut micros = 0;
 
 	for _ in 0..3 {
@@ -1251,14 +1254,16 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 	assert_eq!(high.bitrate(), Some(ceiling));
 
 	// Funded in part, history nobody watches still stays under the grant.
-	let partial = Rate::from_kbps(1_500);
+	// At 2.5 Mbps the media budget is 2 Mbps, including 500 kbps for low.
+	let partial = Rate::from_kbps(2_500);
 	estimate.set(Some(partial)).unwrap();
 	high.write(frame(&mut micros)).await.unwrap();
-	assert_eq!(high.bitrate(), Some(partial));
+	assert_eq!(high.bitrate(), Some(Rate::from_kbps(1_500)));
 	assert!(enabled(&catalog, "high"));
 	let _ = probe.take();
 
-	estimate.set(Some(Rate::from_kbps(600))).unwrap();
+	// 940 kbps remains for high, just under its 1 Mbps boundary.
+	estimate.set(Some(Rate::from_kbps(1_800))).unwrap();
 	for _ in 0..3 {
 		high.write(frame(&mut micros)).await.unwrap();
 	}
@@ -1267,13 +1272,14 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 	let unfunded: Vec<_> = probe.take().into_iter().map(|(event, _)| event).collect();
 	assert_eq!(unfunded, ["flush", "drop"]);
 
-	estimate.set(Some(partial)).unwrap();
-	for _ in 0..10 {
-		tokio::time::advance(Duration::from_millis(100)).await;
-		high.write(frame(&mut micros)).await.unwrap();
-	}
+	estimate.set(Some(Rate::from_bps(full))).unwrap();
+	high.write(frame(&mut micros)).await.unwrap();
 	assert!(enabled(&catalog, "high"));
-	assert!(high.bitrate().unwrap() <= partial);
+	assert_eq!(high.bitrate(), Some(Rate::from_mbps(1)));
+	// The ramp allows a doubling in four seconds.
+	tokio::time::advance(Duration::from_secs(4)).await;
+	high.write(frame(&mut micros)).await.unwrap();
+	assert_eq!(high.bitrate(), Some(ceiling));
 	let resumed: Vec<_> = probe.take().into_iter().map(|(event, _)| event).collect();
 	assert_eq!(
 		resumed.iter().filter(|event| **event == "open").count(),

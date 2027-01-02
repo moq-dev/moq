@@ -2,14 +2,14 @@
 
 ## Goal
 
-Prove the 3-state `CLAIM_REACH` (`OPEN` / `DETOUR` / `SHUT`) per-link reachability and one-step detour routing protocol introduced by [#14893](https://github.com/moq-dev/moq/pull/14893) (`drafts/draft-lcurley-kixel.md` §"Claims without a Way", `rs/kixel-net/src/route/relay/reach.rs`, `rattle/kixel_relay/src/reach.rt`) directly at code level using **Rattle MIR specs** (`rattle/kixel_relay/specs/`) and an **exhaustive `klaw::live` `Machine`** in `rs/kixel-net/src/route/relay/tests/reach_model.rs` (driving production `Router` instances, beside `copies.rs` and `limits.rs`), keeping verification code-level per [formal-invariants/README.md](/quest/0.22.0/formal-invariants-cleanup.md) rather than adding a new standalone TLA+ model.
+Prove the 3-state `CLAIM_REACH` (`OPEN` / `DETOUR` / `SHUT`) per-link reachability and one-step detour routing protocol introduced by [#14893](https://github.com/moq-dev/moq/pull/14893) (`drafts/draft-lcurley-kixel.md` §"Claims without a Way", `rs/kixel-net/src/route/relay/reach.rs`, `rattle/kixel_relay/src/reach.rt`) directly at code level using **Rattle MIR specs** (`rattle/kixel_relay/specs/`) and an **exhaustive `klaw::live` `Machine`** in `rs/kixel-net/src/route/relay/tests/reach_model.rs` (driving production `Router` instances, beside `copies.rs` and `limits.rs`).
 
 Non-goals: writing a new standalone `.tla` model or expanding the Weekly `tla` matrix, proving full cross-crate `route_node` `advertise == forward` or waiter-wakeup completeness (tracked in [route-node-proofs.md](/quest/0.23.x/route-node-proofs.md)), or changing the `CLAIM_REACH` wire format unless verification exposes a real protocol bug (fix inline or file a bug issue if so).
 
 ## Plan
 
 Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit, superseding the earlier TLA+ plan in `#14951`):
-- ✅ Prove `CLAIM_REACH` directly at code level in `rattle/kixel_relay` (64-bit Rattle MIR) + a `Clone + Eq + Hash` `klaw::live` `Machine` in `rs/kixel-net/src/route/relay/tests/reach_model.rs` instead of adding a standalone TLA+ model, matching [formal-invariants/README.md](/quest/0.22.0/formal-invariants-cleanup.md) and moving toward retiring TLA+ from the toolchain (rejected: adding a new `rs/kixel-net/verify/reach/` TLA+ spec and Weekly TLC matrix leg).
+- ✅ Prove `CLAIM_REACH` directly at code level in `rattle/kixel_relay` (64-bit Rattle MIR) + a `Clone + Eq + Hash` `klaw::live` `Machine` in `rs/kixel-net/src/route/relay/tests/reach_model.rs` instead of adding a standalone TLA+ model, matching the [routing checks](/rs/kixel-net/verify/README.md) and moving toward retiring TLA+ from the toolchain (rejected: adding a new `rs/kixel-net/verify/reach/` TLA+ spec and Weekly TLC matrix leg).
 
 ### Why this matters
 
@@ -44,7 +44,7 @@ Public API: none. Wire: none.
 
 - [#14973](https://github.com/moq-dev/moq/pull/14973) - immediate Nightly bug fix for `#14893`
 - [Prove route_node advertise == forward and waiter-wakeup completeness in Rattle MIR](/quest/0.23.x/route-node-proofs.md) - `0.24` cross-crate MIR proofs
-- [Prove core implicit invariants and retire Rust TLA+ models](/quest/0.22.0/formal-invariants-cleanup.md) - code-level proof standard
+- [Routing checks](https://github.com/moq-dev/moq/pull/12195) - bounded multicast, turnover and outbox searches
 - [#14893](https://github.com/moq-dev/moq/pull/14893) - PR that introduced `CLAIM_REACH`
 
 ## Hosts

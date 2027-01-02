@@ -54,10 +54,6 @@ Settled in [path-rtt/README.md](/quest/0.23/path-rtt/README.md) (2026-12-31, mai
 
 Public API: additive `min_rtt` and `hops` on `kixel_net::route` types (`Offer`, `Claim`, `Port`) and `@kixel/net` `ClaimInfo`. Wire: breaking within unpublished `kixel-00-wip` (`ROUTE` appends `Min RTT`, `Claim` appends `Hops` + `Min RTT`) and `moq-lite-08-wip` (`Announce` `Claim` appends `Hops` + `Min RTT`); published `moq-lite-01..07` and `moq-transport` unchanged.
 
-## Required
-
-- [Expose min_rtt across transports and link-scoped PROBE](/quest/0.23/path-rtt/transport-min-rtt.md) - supplies `Metrics::min_rtt()` for `kixel-00` link ports
-
 ## Related
 
 - [#15136](https://github.com/moq-dev/moq/issues/15136) - core `ROUTE` + `CLAIM` propagation layer

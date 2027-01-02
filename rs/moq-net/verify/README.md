@@ -1,8 +1,6 @@
 # Model checks
 
-Shared guidance for TLA+ model checks (`verify/*/README.md` and any `verify-*` skills). Each doc names its own model, configs, and replay helpers.
-
-Each `.tla` header states its model and scope, each rule and `.cfg` comment says what it checks, and an `\* Open finding:` line marks a config expected to fail: nightly runs every config and fails if one of those passes.
+The Rust tests use `klaw` to explore bounded schedules. Replay a failing history against the implementation. Identify the first divergence and check it against the intended rule. Never shrink the bounds or weaken the rule to make the search pass. For example, the [gap](../src/model/gaps_model.rs) and [span](../src/model/spans_model.rs) searches replay publisher and reader operations on real tracks.
 
 ## Subscription and session checks
 
@@ -72,13 +70,9 @@ quest gate just rs test -p moq-net --lib -E 'test(stale_model) | test(judging_mo
 
 After adding an event or a field the reader can observe, add `.max_depth(4).audit()` to the search once: it panics if the state key merges histories that go on to differ.
 
-## Reading a failure
+## Multi-hop failover
 
-A counterexample is a path through the model, not yet a bug. Replay it on the code with the skill's helpers. If the code does not follow the path, decide which side is wrong: fix a model that misdescribes the code, and keep a model that states the intended behavior, reporting the gap in the code. If it does, report the path and the rule in the code's words. Do not weaken a rule, add a constraint, or shrink the bounds until the check passes.
-
-## Coverage
-
-After a change to a covered function, mirror it in the model, rerun every config, and move the sync commit forward only once the model describes the code at the new commit. `just check` fails when a function or type the table names no longer exists in its file (`sh/coverage-tables.py`), so each Code cell starts with a repo-relative path, then the symbols in it.
+[Integration tests](../tests/integration/failover_chain.rs) exercise route loss, outstanding fetches and track ends on Rust relays. The [`klaw` histories](../../../rattle/bridge_cases/tests/model.rs) drive the translated Rattle `track_bridge` and `track_reader` through route changes, including mid-group failover. They check the replacement engine, so they do not establish the same guarantees for the legacy Rust implementation.
 
 ## Reconnect handover
 

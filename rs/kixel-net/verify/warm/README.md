@@ -4,6 +4,8 @@
 
 ## Run
 
+Run `quest gate just test tla rs/kixel-net/verify/warm` for the eight Weekly configs. The two marked `\* Open finding:` must still fail. This command runs just the drones case.
+
 ```sh
 quest gate just rs tla kixel-net/verify/warm/WarmSettle.tla -config rs/kixel-net/verify/warm/Drones.cfg
 ```
@@ -19,11 +21,11 @@ quest gate just rs tla kixel-net/verify/warm/WarmSettle.tla -config rs/kixel-net
 
 ## Reading a failure
 
-Follow `rs/moq-net/verify/README.md`. Replay on the simulator in `rs/kixel-net/src/route/tests/warmth.rs`: `WarmSim::link`, `publish`, `read`, `close`, and `deliver` at each of the trace's `Deliver` steps in order, under the arm the config's `Rule` names (`ORDER_ROUTE`, `ORDER_HASH`, `REROUTE_UNQUERIED`, `NOT_DOWN_QUERY`). `ranked_pulls_settle_random_case_503` replays case 503.
+Recreate the topology and reader changes on [`WarmSim`](../../src/route/tests/warm.rs) using `link`, `publish`, `read`, `close` and `reopen`. The [warmth tests](../../src/route/tests/warmth.rs) define the simulator arms and replay mesh 503 in `ranked_pulls_settle_random_case_503`. Compare the first differing decision with the intended rule. A TLC `Deliver` updates a whole register, while `WarmSim::deliver` chooses a queue and delivers one message. A trace may need several simulator steps per delivery.
 
 ## Coverage
 
-Sync commit: `1d8fe485dc21cd012bc3bd096cd8b0d2e086aab7`. Run `git log 1d8fe485dc.. -- rs/kixel-net/src/route/tests/warm.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function. The rule lives in the simulator only; porting it into the relay (`quest/0.23.x/cache-routing/select.md`) moves this table with it.
+Sync commit: `9dd3241656edb30e1981e8c5eaa56519959e6092`. Run `git log 9dd3241656.. -- rs/kixel-net/src/route/tests/warm.rs` to see what changed since. After a covered change, mirror it in the model, run every config and advance the sync commit only once they agree. `just check` checks the paths and symbols in the table. The rule lives in the simulator until the [relay port](../../../../quest/0.24/cache-routing/select.md) replaces this model with a `klaw` check.
 
 | Code | Model |
 | --- | --- |

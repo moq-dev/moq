@@ -141,6 +141,9 @@ pub struct Stats {
 	/// Smoothed round-trip time estimate.
 	pub rtt: Option<Duration>,
 
+	/// Minimum measured round trip over the last 60 seconds, once sampled.
+	pub min_rtt: Option<Duration>,
+
 	/// Estimated send bandwidth from the congestion controller.
 	pub estimated_send_rate: Option<bandwidth::Rate>,
 
@@ -204,6 +207,7 @@ impl Default for Stats {
 	fn default() -> Self {
 		Self {
 			rtt: None,
+			min_rtt: None,
 			estimated_send_rate: None,
 			bytes_sent: None,
 			bytes_received: None,
@@ -412,7 +416,7 @@ impl Session {
 
 	/// Divides [`send_bandwidth`](Self::send_bandwidth) among this session's senders.
 	///
-	/// The session probes up to what the reservations add up to, through its
+	/// The session probes for the reservations plus headroom through its
 	/// transport's [`Probe`](crate::transport::Probe) when it has one, so reserve
 	/// here rather than on an allocator of your own. Clones share one registry: a
 	/// [`Client::with_allocator`](crate::Client::with_allocator) allocator's when the
@@ -981,9 +985,10 @@ impl Session {
 		// Seeded with the first sample, so a consumer taken before the sampler
 		// first runs reads the estimate instead of `None`. One fed to a shared
 		// allocator is sampled as it starts to count, and reads `None` until then.
+		let sender = session.probe();
 		let adoption = bandwidth.adoption().map(Box::new);
 		let (send_bandwidth, send_producer) = if sample.estimated_send_rate.is_some() {
-			let producer = bandwidth::Producer::new();
+			let producer = bandwidth::Producer::for_session(sender.is_some());
 			if adoption.is_none() {
 				let _ = producer.set(sample.estimated_send_rate);
 			}
@@ -993,7 +998,7 @@ impl Session {
 		};
 
 		// Without a sender there is nothing to hand the target to, so don't follow it.
-		let probe = session.probe().map(|sender| Probing {
+		let probe = sender.map(|sender| Probing {
 			sender,
 			local: bandwidth.target(),
 			peer: peer_target,
@@ -1601,6 +1606,7 @@ fn snapshot<S: crate::transport::poll::Session>(session: &S, at: crate::clock::I
 	let bytes = wire.as_ref().filter(|wire| wire.counts_bytes());
 	Stats {
 		rtt: metrics.rtt(),
+		min_rtt: metrics.min_rtt(),
 		estimated_send_rate: metrics.estimated_send_rate(),
 		bytes_sent: bytes.map(crate::transport::Wire::sent_bytes),
 		bytes_received: bytes.map(crate::transport::Wire::received_bytes),

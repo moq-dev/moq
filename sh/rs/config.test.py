@@ -47,6 +47,33 @@ class ConfigTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(result.stdout.splitlines(), args, result.stderr)
 
+    def test_build_ffi_script_spells_out_the_alias(self):
+        alias = tomllib.loads((ROOT / ".cargo/config.toml").read_text())["alias"]["build-ffi"]
+        script = ROOT / "sh/build-ffi.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            for name in ("sh", ".cargo", "bin"):
+                (checkout / name).mkdir()
+            shutil.copyfile(script, checkout / "sh/build-ffi.sh")
+            config = checkout / ".cargo/config.toml"
+            shutil.copyfile(ROOT / ".cargo/config.toml", config)
+            cargo = checkout / "bin/cargo"
+            cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=f"{cargo.parent}{os.pathsep}{os.environ['PATH']}")
+
+            def build(*args):
+                return subprocess.run(
+                    ["bash", checkout / "sh/build-ffi.sh", *args], env=env, capture_output=True, text=True
+                )
+
+            result = build("--message-format", "a b")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [*alias.split(), "--message-format", "a b"])
+            # An alias the script cannot read fails rather than building something else.
+            config.write_text('[alias]\nbuild-ffi = ["build", "--locked"]\n')
+            self.assertNotEqual(build().returncode, 0)
+
     def test_macos_profiles_need_the_link(self):
         macos = tomllib.loads((ROOT / ".cargo/macos.toml").read_text())
         env = dict(os.environ, RUSTC_BOOTSTRAP="1")

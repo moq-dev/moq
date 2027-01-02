@@ -137,8 +137,8 @@ pub enum Error {
 	#[error("session limits need a revalidate cadence, which ages out the slots of a relay that died")]
 	LimitsWithoutRevalidate,
 
-	/// The grant's expiry is beyond what the system clock can represent.
-	#[error("the grant bound reaches past the system clock's range")]
+	/// The grant's lifetime is zero or its expiry exceeds the clock's range.
+	#[error("the grant bound must be positive and fit the system clock's range")]
 	ExpiresOutOfRange,
 
 	/// The grant's revalidate interval is under a second, the finest the wire writes.

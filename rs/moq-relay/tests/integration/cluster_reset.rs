@@ -52,8 +52,8 @@ impl Fixture {
 		}
 	}
 
-	/// Run a relay from a runtime of its own, returned with its public and cluster addresses.
-	fn serve(&self, public: SocketAddr, cluster: SocketAddr) -> (tokio::runtime::Runtime, SocketAddr, SocketAddr) {
+	/// Run a relay from a runtime of its own, returned with its cluster address.
+	fn serve(&self, public: Option<SocketAddr>, cluster: SocketAddr) -> (tokio::runtime::Runtime, SocketAddr) {
 		let runtime = tokio::runtime::Builder::new_multi_thread()
 			.worker_threads(1)
 			.enable_all()
@@ -62,18 +62,23 @@ impl Fixture {
 		let mut config = crate::relay_config();
 		// The runtime then owns every socket, so dropping it is the crash.
 		config.runtime.workers = moq_relay::runtime::Workers::Shared;
-		config.listen.config.bind = Some(public.to_string().parse().unwrap());
-		config.listen.config.tls.cert = vec![self.cert.clone()];
-		config.listen.config.tls.key = vec![self.key.clone()];
+		if let Some(addr) = public {
+			config.listen.config.bind = Some(moq_tokio::listen::Bind::Addr(addr));
+			config.listen.config.tls.cert = vec![self.cert.clone()];
+			config.listen.config.tls.key = vec![self.key.clone()];
+		} else {
+			config.listen.config.enabled = Some(false);
+		}
 		config.listen.config.reset.secret = Some(self.reset_secret.clone());
 		config.cluster.listen.bind = Some(cluster.to_string().parse().unwrap());
 		config.cluster.listen.cert = vec![self.cert.clone()];
 		config.cluster.listen.key = vec![self.key.clone()];
 		config.cluster.listen.root = vec![self.root.clone()];
-		let (public, cluster) = runtime.block_on(async {
+		let cluster = runtime.block_on(async {
 			kio::clock::host_time(); // QUIC over real UDP.
 			let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
-			let addrs = (relay.quic_addr().unwrap(), relay.cluster_addr().unwrap());
+			assert_eq!(relay.quic_addr().is_some(), public.is_some());
+			let addr = relay.cluster_addr().unwrap();
 			let ready = relay.ready();
 			// Stands in for an auth server: the links here end before asking for a grant.
 			let admissions = relay.admissions().expect("admissions");
@@ -82,9 +87,9 @@ impl Fixture {
 				relay.run().await
 			});
 			ready.wait().await.expect("relay ready");
-			addrs
+			addr
 		});
-		(runtime, public, cluster)
+		(runtime, cluster)
 	}
 }
 
@@ -92,7 +97,7 @@ impl Fixture {
 /// `successor` picks on the link's port. Reports how the link ended once it next sent
 /// something.
 fn restart(
-	successor: impl FnOnce(SocketAddr, SocketAddr) -> (SocketAddr, SocketAddr),
+	successor: impl FnOnce(SocketAddr, SocketAddr) -> (Option<SocketAddr>, SocketAddr),
 ) -> Result<driver::connection::Error, kio::clock::Elapsed> {
 	let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
 	let fixture = Fixture::new();
@@ -101,7 +106,7 @@ fn restart(
 		.build()
 		.expect("client runtime");
 
-	let (relay, _, cluster) = fixture.serve(any, any);
+	let (relay, cluster) = fixture.serve(Some(any), any);
 	let (_endpoint, link) = client.block_on(async {
 		kio::clock::host_time();
 		let endpoint =
@@ -134,13 +139,19 @@ fn restart(
 
 #[test]
 fn a_restarted_cluster_listener_resets_its_predecessors_links() {
-	let closed = restart(|link, any| (any, link));
+	let closed = restart(|link, any| (Some(any), link));
+	assert!(matches!(closed, Ok(driver::connection::Error::Reset)), "{closed:?}");
+}
+
+#[test]
+fn a_headless_successor_keeps_the_cluster_reset_key() {
+	let closed = restart(|link, _| (None, link));
 	assert!(matches!(closed, Ok(driver::connection::Error::Reset)), "{closed:?}");
 }
 
 /// The public listener shares the secret, but its key is not the cluster listener's.
 #[test]
 fn the_public_listener_does_not_reset_cluster_links() {
-	let closed = restart(|link, any| (link, any));
+	let closed = restart(|link, any| (Some(link), any));
 	assert!(closed.is_err(), "{closed:?}");
 }

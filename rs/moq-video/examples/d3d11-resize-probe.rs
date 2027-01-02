@@ -61,7 +61,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "windows")]
 #[expect(
 	clippy::undocumented_unsafe_blocks,
-	reason = "this standalone probe shares moq-video's backlog in sh/rs/undocumented-unsafe.allow"
+	reason = "this standalone probe shares moq-video's legacy backlog"
 )]
 #[expect(
 	clippy::disallowed_methods,

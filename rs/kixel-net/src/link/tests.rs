@@ -1063,6 +1063,13 @@ fn a_probe_waits_less_for_a_larger_change() {
 	assert_eq!(probe::wait(Some(0), Some(50)), Duration::ZERO);
 	assert_eq!(probe::wait(Some(1000), Some(900)), 6 * second);
 	assert_eq!(probe::wait(Some(1000), Some(1100)), 6 * second);
+
+	let report = |ms| wire::Probe {
+		min_rtt: Some(Duration::from_millis(ms)),
+		..Default::default()
+	};
+	assert_eq!(probe::report_wait(&report(30), &report(90)), Duration::ZERO);
+	assert_eq!(probe::report_wait(&report(30), &report(33)), 6 * second);
 }
 
 /// A credential never shows in a log.

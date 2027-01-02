@@ -748,6 +748,14 @@ async fn send_bandwidth_samples_while_the_driver_runs() {
 		Some(crate::bandwidth::Rate::from_bps(1_000_000))
 	);
 
+	// This transport has no probe sender, so its reservation gets the full estimate.
+	let (_broadcast, track) = reservable();
+	let reserved = session
+		.allocator()
+		.reserve(&track.demand(), crate::bandwidth::Rate::from_bps(4_000_000));
+	assert_eq!(reserved.rate(), bandwidth.peek());
+	assert!(!reserved.consume().probed());
+
 	// A later change is picked up by the next interval tick.
 	fake.set_send_rate(Some(2_000_000));
 	assert_eq!(
@@ -785,17 +793,23 @@ async fn the_sender_probes_to_the_reservations() {
 	let (_watched_broadcast, watched) = reservable();
 	let _sub = watched.subscribe(None);
 	let watched = bandwidth.reserve(&watched.demand(), crate::bandwidth::Rate::from_bps(4_000_000));
-	probes_to(&fake, 4_000_000).await;
+	probes_to(&fake, 5_000_000).await;
+
+	assert_eq!(watched.rate(), Some(crate::bandwidth::Rate::from_bps(800_000)));
+	assert_eq!(
+		session.send_bandwidth().unwrap().peek(),
+		Some(crate::bandwidth::Rate::from_bps(1_000_000))
+	);
 
 	let (_idle_broadcast, idle) = reservable();
 	let idle = bandwidth.reserve(&idle.demand(), crate::bandwidth::Rate::from_bps(1_000_000));
-	probes_to(&fake, 5_000_000).await;
+	probes_to(&fake, 6_250_000).await;
 
 	idle.update(crate::bandwidth::Rate::from_bps(2_000_000));
-	probes_to(&fake, 6_000_000).await;
+	probes_to(&fake, 7_500_000).await;
 
 	drop(watched);
-	probes_to(&fake, 2_000_000).await;
+	probes_to(&fake, 2_500_000).await;
 	drop(idle);
 	probes_to(&fake, 0).await;
 }
@@ -812,7 +826,7 @@ async fn an_override_replaces_the_reservations() {
 
 	let (_broadcast, track) = reservable();
 	let _reserved = bandwidth.reserve(&track.demand(), crate::bandwidth::Rate::from_bps(4_000_000));
-	probes_to(&fake, 4_000_000).await;
+	probes_to(&fake, 5_000_000).await;
 
 	bandwidth.set_target(Some(crate::bandwidth::Rate::ZERO));
 	probes_to(&fake, 0).await;
@@ -821,7 +835,7 @@ async fn an_override_replaces_the_reservations() {
 	probes_to(&fake, 10_000_000).await;
 
 	bandwidth.set_target(None);
-	probes_to(&fake, 4_000_000).await;
+	probes_to(&fake, 5_000_000).await;
 }
 
 // A reconnecting caller dials every session with one allocator, so a reservation
@@ -839,7 +853,7 @@ async fn a_reconnect_keeps_following_the_reservations() {
 	let first = FakeSession::new(Some(ALPN_LITE_04), Vec::new()).with_probe();
 	let (session, driver) = client.connect(kio::clock::now(), first.clone()).await.unwrap();
 	kio::clock::sim::spawn(crate::clock::run(driver));
-	probes_to(&first, 4_000_000).await;
+	probes_to(&first, 5_000_000).await;
 	session.abort(Error::Stream(crate::StreamError::Cancel));
 	session.closed().await;
 	drop(session);
@@ -847,13 +861,13 @@ async fn a_reconnect_keeps_following_the_reservations() {
 	let second = FakeSession::new(Some(ALPN_LITE_04), Vec::new()).with_probe();
 	let (_session, driver) = client.connect(kio::clock::now(), second.clone()).await.unwrap();
 	kio::clock::sim::spawn(crate::clock::run(driver));
-	probes_to(&second, 4_000_000).await;
+	probes_to(&second, 5_000_000).await;
 
 	reserved.update(crate::bandwidth::Rate::from_bps(3_000_000));
-	probes_to(&second, 3_000_000).await;
+	probes_to(&second, 3_750_000).await;
 	assert_eq!(
 		first.probe_target(),
-		4_000_000,
+		5_000_000,
 		"a closed session's sender is left alone"
 	);
 }

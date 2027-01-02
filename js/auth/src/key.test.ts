@@ -1093,6 +1093,22 @@ test("parse - refuses an algorithm another key type owns", async () => {
 	expect(() => Jwk.parse(JSON.stringify({ ...ec, alg: "ES384" }))).toThrow(/requires curve/);
 });
 
+test("derived signers cannot widen scope", async () => {
+	const signer = await SigningKey.generate("ES256");
+	const parent = signer.withScope({ root: "room", publish: ["live"] });
+	const child = parent.withScope({ root: "room/live", publish: ["cam"] });
+	expect(child.withScope(child.scope).scope).toEqual(child.scope);
+	for (const wider of [
+		parent.scope,
+		{ root: "room", publish: ["lively"] },
+		{ root: "room/live/cam", subscribe: [""] },
+		{ ...child.scope, root: "room/live", push: [""] },
+		{ ...child.scope, root: "room/live", listen: [""] },
+	]) {
+		expect(() => child.withScope(wider)).toThrow(/scope/);
+	}
+});
+
 test("withScope refuses removing a scope and validates signable roots", async () => {
 	const signer = await Jwk.intoSigning({ ...Jwk.parse(encodeJwk(testKey)), scope: { root: "room", publish: [""] } });
 	expect(() => signer.withScope(undefined)).toThrow(/remove an existing key scope/);

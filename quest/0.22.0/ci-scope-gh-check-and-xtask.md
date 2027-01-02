@@ -43,4 +43,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Reuse local check-to-ci memos, scope snapshot() per module, and preserve queue CMake trees](/quest/0.22.0/ci-reuse-local-memos-and-targets.md) - complementary local & queue CPU savings
-- [Narrow queue-nvidia.yml push paths to moq-video/moq-transcode closure](/quest/0.22.0/ci-narrow-nvidia-trigger-and-coalesce.md) - shares `sh/gh/queue-nvidia-paths.test.ts`

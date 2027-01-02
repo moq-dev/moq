@@ -470,14 +470,12 @@ impl<T> Run<T> {
 		let Some(socket) = self.socket.take() else {
 			return;
 		};
-		let released = Socket::Released {
-			rtt: socket.rtt(),
-			rate: socket.estimated_send_rate(),
-		};
+		let rtt = socket.rtt();
+		let rate = socket.estimated_send_rate();
 		socket.shutdown();
 		drop(socket);
 		// The session's own reference, after which only a caller's copy keeps the descriptor.
-		self.inner.lock().socket = released;
+		self.inner.lock().release_socket(rtt, rate);
 	}
 
 	/// Copy the socket's byte counts to the session's wire counters now.

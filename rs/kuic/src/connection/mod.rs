@@ -57,6 +57,8 @@ mod migration;
 mod mtud;
 mod multipath;
 pub mod mux;
+mod rtt_window;
+pub use rtt_window::RttWindow;
 
 mod packet_builder;
 
@@ -679,6 +681,7 @@ impl<R: Route> Conn<R> {
 			frame_tx: frame_tx.snapshot(tx),
 			frame_rx: frame_rx.snapshot(rx),
 			path,
+			min_rtt: self.min_rtt(),
 			credit: self.streams.credit_stats(),
 			send_credit: self.streams.send_credit_stats(),
 		}
@@ -767,6 +770,10 @@ impl<R: Route> Conn<R> {
 	pub fn rtt(&self) -> Duration {
 		let path = R::data_path(self);
 		self.paths[path].data.rtt.get()
+	}
+
+	pub fn min_rtt(&self) -> Option<Duration> {
+		self.paths[R::data_path(self)].data.rtt_window.min_rtt()
 	}
 
 	#[cfg(test)]

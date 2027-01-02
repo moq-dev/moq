@@ -672,6 +672,11 @@ impl Connection {
 		self.0.state.lock().inner.rtt()
 	}
 
+	/// Minimum measured round trip over the last 60 seconds on the data path.
+	pub fn min_rtt(&self) -> Option<Duration> {
+		self.0.state.lock().inner.min_rtt()
+	}
+
 	/// Returns connection statistics
 	pub fn stats(&self) -> Stats {
 		self.0.state.lock().inner.stats()

@@ -43,6 +43,7 @@ pub(crate) enum Socket {
 pub(crate) struct State {
 	pub(crate) conn: mux::Connection,
 	pub(crate) socket: Socket,
+	socket_rtt: kuic::connection::RttWindow,
 	/// The driver may be blocked on the transport when a new PING interval moves a deadline.
 	pub(crate) deadline_changed: kio::WaiterList,
 	/// Runtime PING overrides for WebSocket sessions on draft-00.
@@ -63,6 +64,32 @@ pub(crate) struct State {
 }
 
 impl State {
+	/// Keep socket and QX_PING samples separate: only compare like round trips.
+	fn round_trip(&mut self) -> (Option<Duration>, Option<Duration>) {
+		let rtt = match &self.socket {
+			Socket::Live(stats) => {
+				let rtt = stats.rtt();
+				if let Some(sample) = rtt {
+					self.socket_rtt.observe(kio::clock::now(), sample);
+				}
+				rtt
+			}
+			Socket::Released { rtt, .. } => *rtt,
+		};
+		match rtt {
+			Some(_) => (rtt, self.socket_rtt.min_rtt()),
+			None => (self.conn.rtt(), self.conn.min_rtt()),
+		}
+	}
+
+	/// Freeze the final sample. A later read of a closed session isn't another measurement.
+	pub(crate) fn release_socket(&mut self, rtt: Option<Duration>, rate: Option<u64>) {
+		if let Some(sample) = rtt {
+			self.socket_rtt.observe(kio::clock::now(), sample);
+		}
+		self.socket = Socket::Released { rtt, rate };
+	}
+
 	/// Terminate with `err` (the first one wins), waking whoever waits on the session's
 	/// `poll_closed`.
 	///
@@ -163,6 +190,12 @@ pub struct Session {
 }
 
 impl Session {
+	/// Minimum observed socket RTT over the last 60 seconds, or the QX_PING minimum
+	/// when the socket has no measurements.
+	pub fn min_rtt(&self) -> Option<Duration> {
+		self.inner.lock().round_trip().1
+	}
+
 	/// Open a client-side session over the given transport, waiting until it is established
 	/// before returning it with the [`Driver`] that runs it.
 	///
@@ -214,6 +247,10 @@ impl Session {
 			Some(_) => net::Wire::new(),
 			None => net::Wire::without_bytes(),
 		};
+		let mut socket_rtt = kuic::connection::RttWindow::default();
+		if let Some(seed) = stats.as_ref().and_then(|stats| stats.min_rtt()) {
+			socket_rtt.observe(kio::clock::now(), seed);
+		}
 		let socket = match stats {
 			Some(stats) => Socket::Live(stats),
 			None => Socket::Released { rtt: None, rate: None },
@@ -222,6 +259,7 @@ impl Session {
 			state: Mutex::new(State {
 				conn,
 				socket,
+				socket_rtt,
 				deadline_changed: kio::WaiterList::new(),
 				websocket_ping: None,
 				closed: None,
@@ -449,15 +487,15 @@ impl poll::Session for Session {
 	}
 
 	fn metrics(&self) -> impl net::Metrics {
-		let state = self.inner.lock();
-		// The kernel's view of the socket underneath beats a QX_PING sample: it is there
-		// from the first byte and costs no traffic.
-		let (rtt, rate) = match &state.socket {
-			Socket::Live(stats) => (stats.rtt(), stats.estimated_send_rate()),
-			Socket::Released { rtt, rate } => (*rtt, *rate),
+		let mut state = self.inner.lock();
+		let (rtt, min_rtt) = state.round_trip();
+		let rate = match &state.socket {
+			Socket::Live(stats) => stats.estimated_send_rate(),
+			Socket::Released { rate, .. } => *rate,
 		};
 		Metrics {
-			rtt: rtt.or(state.conn.rtt()),
+			rtt,
+			min_rtt,
 			rate,
 			evicted: state.conn.credit_stats().evicted,
 		}
@@ -510,6 +548,7 @@ impl poll::Session for Session {
 
 /// A snapshot of the session's metrics; its [`net::Wire`] holds the byte counts.
 struct Metrics {
+	min_rtt: Option<Duration>,
 	rtt: Option<Duration>,
 	rate: Option<u64>,
 	evicted: u64,
@@ -518,6 +557,10 @@ struct Metrics {
 impl net::Metrics for Metrics {
 	fn rtt(&self) -> Option<Duration> {
 		self.rtt
+	}
+
+	fn min_rtt(&self) -> Option<Duration> {
+		self.min_rtt
 	}
 
 	fn estimated_send_rate(&self) -> Option<kixel_net::Rate> {

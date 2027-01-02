@@ -240,7 +240,7 @@ export class Renderer {
 			}
 			try {
 				surface.draw(frame, presentation);
-				canvasHealthy(canvas);
+				if (frame) canvasHealthy(canvas);
 			} catch (error) {
 				// A device can be lost between the surface check and draw. The surface effect will
 				// replace it, while this frame is safely retried on the next signal.

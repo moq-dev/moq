@@ -528,6 +528,17 @@ trait Shape: Default {
 	/// closed. Returns whether the contribution changed.
 	fn depart(&mut self) -> bool;
 
+	/// Whether removing this node from the live set can hide paths.
+	fn has_paths(&self) -> bool {
+		false
+	}
+
+	/// Release an unlisted track's paths without closing its counters before
+	/// the last snapshot arrives.
+	fn unlist(&mut self) -> bool {
+		false
+	}
+
 	/// Add this contribution to `acc`.
 	fn contribute(&self, acc: &mut Self::Merged);
 
@@ -640,14 +651,6 @@ impl<V: Mergeable, K: Ord + Clone> Keyed<V, K> {
 		}
 	}
 
-	fn live_each(&self, mut f: impl FnMut(&K, &V)) {
-		if !self.stale {
-			for (key, value) in self.last.iter().flatten() {
-				f(key, value);
-			}
-		}
-	}
-
 	fn forget(&mut self) {
 		self.base.clear();
 		self.last = None;
@@ -695,6 +698,9 @@ struct Bucketed {
 	/// The bucket counter epoch the last frame came from.
 	epoch: Option<Epoch>,
 	totals: Keyed<Totals>,
+	/// A withdrawn track no longer keeps retired paths live. Its own counters
+	/// still contribute wherever another node reports the same path.
+	withdrawn: bool,
 	paths: Keyed<Usage, (String, String)>,
 	labels: Keyed<Gauge, (String, String)>,
 }
@@ -729,12 +735,23 @@ impl Shape for Bucketed {
 			);
 		}
 		self.totals.update(totals, reset);
+		self.withdrawn = false;
 		self.paths.update(paths, reset);
 		self.labels.update(labels, reset);
 	}
 
 	fn depart(&mut self) -> bool {
 		self.totals.leave() | self.paths.leave() | self.labels.leave()
+	}
+
+	fn has_paths(&self) -> bool {
+		!self.withdrawn && self.paths.last.as_ref().is_some_and(|paths| !paths.is_empty())
+	}
+
+	fn unlist(&mut self) -> bool {
+		let removed = self.has_paths();
+		self.withdrawn = true;
+		removed
 	}
 
 	fn contribute(&self, acc: &mut Self::Merged) {
@@ -762,7 +779,7 @@ impl Shape for Bucketed {
 			bucket.sessions.add(totals.sessions);
 		});
 		self.paths.each(|(tier, path), usage| {
-			if !self.paths.stale || live_paths.contains(&(tier.clone(), path.clone())) {
+			if (!self.withdrawn && !self.paths.stale) || live_paths.contains(&(tier.clone(), path.clone())) {
 				let bucket = acc.entry(tier.clone()).or_default();
 				bucket.paths.entry(path.clone()).or_default().add(usage);
 			}
@@ -786,13 +803,10 @@ impl Shape for Bucketed {
 	}
 
 	fn live_keys(&self, keys: &mut BTreeSet<(String, String)>) {
-		self.paths.live_each(|key, _| {
-			keys.insert(key.clone());
-		});
-		if self.paths.stale {
-			for (key, _) in self.paths.last.iter().flatten() {
-				keys.insert(key.clone());
-			}
+		if !self.withdrawn
+			&& let Some(paths) = &self.paths.last
+		{
+			keys.extend(paths.keys().cloned());
 		}
 	}
 
@@ -930,7 +944,9 @@ impl<S: Shape> Node<S> {
 	fn depart(&mut self) -> bool {
 		self.reader = Reader::Ended;
 		self.listing = None;
-		self.shape.depart()
+		// Membership alone hides the node's paths, so a takeover in the
+		// same poll can keep them live until its first fresh frame.
+		self.shape.depart() || (self.departed.is_some() && self.shape.has_paths())
 	}
 
 	/// A listed read ended. A failure retries once while the track is still
@@ -954,7 +970,8 @@ impl<S: Shape> Node<S> {
 			}
 			_ => Reader::Waiting,
 		};
-		self.shape.depart()
+		let removed = !failed && self.shape.unlist();
+		self.shape.depart() || removed
 	}
 
 	/// Take a fresh frame.
@@ -987,6 +1004,15 @@ impl<S: Shape> Node<S> {
 		}
 		self.settle_adopted(&frame.value, retired);
 		self.observe(frame.value);
+		// A final in-flight frame still counts, but cannot revive an unlisted path.
+		if let Reader::Active(reader) = &self.reader
+			&& reader
+				.listed
+				.as_ref()
+				.is_some_and(|track| matches!(track.retry, Retry::Withdrawn))
+		{
+			self.shape.unlist();
+		}
 		true
 	}
 
@@ -1146,8 +1172,7 @@ impl<S: Shape> Merged<S> {
 	}
 
 	/// Apply one announce update to the node set. Returns whether the merged view
-	/// changed (only a departure closing open pairs, or a gauge's contribution
-	/// leaving, does).
+	/// changed as open pairs closed, gauges left, or paths disappeared.
 	/// Fold `update` in under `identity`: the route's own, or the one a restart replaced.
 	fn apply_announce(
 		&mut self,
@@ -1308,17 +1333,26 @@ fn advance<S: Shape>(
 							if let Some(read) = &mut reader.listed
 								&& read.name == listed
 							{
+								changed |= node.shape.unlist();
 								read.retry = Retry::Withdrawn;
 							}
 						}
 						// Its next listing is new evidence, as after a withdrawal mid-read.
 						Reader::Retrying { failed, .. } | Reader::Stalled { failed } if *failed == listed => {
+							changed |= node.shape.unlist();
 							node.reader.rearm()
 						}
 						_ => {}
 					}
 				}
-				// SYNCED, and datagram tracks: buckets are tracks of groups.
+				// A track withdrawn while this node was away has no removal
+				// event in its new listing. Wait for a complete inventory.
+				Poll::Ready(Ok(Some(broadcast::TracksEvent::Synced)))
+					if listing.offered.is_none() && matches!(node.reader, Reader::Waiting) =>
+				{
+					changed |= node.shape.unlist();
+				}
+				// Other listing events, including datagram tracks.
 				Poll::Ready(Ok(Some(_))) => {}
 				Poll::Ready(result) => {
 					if let Err(err) = result {

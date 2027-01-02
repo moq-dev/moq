@@ -10,9 +10,9 @@ Boundaries and non-goals: no new standalone TLA+ models; conformance stays deter
 
 Decided 2026-11-26 (maintainer, `/quest-plan` of the QMux audit): ✅ Confirm full scope including formal proofs and Rust-to-JS conformance vectors (rejected: Correctness and web-transport ports only; Drop).
 
-Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ switch QMux verification from standalone TLA+ specs under `rs/moq-net/verify/` to pure `kio::model` state machines with SCC liveness checking, matching the repo-wide retirement of Rust TLA+ models (rejected: adding new TLA+ specs).
+Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ switch QMux verification to code-level state machines with SCC liveness checking (originally `kio::model`), matching the repo-wide retirement of Rust TLA+ models (rejected: adding new TLA+ specs).
 
-Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `klaw` once [moq's model checks run on klaw](https://github.com/moq-dev/moq/pull/10047) lands, keep-alive and close-drain termination with `klaw::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
+Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ use [`klaw`](https://github.com/moq-dev/moq/pull/10047) for these checks and `klaw::live` for keep-alive and close-drain termination (rejected: a liveness checker built into `kio::model`; TLC for liveness).
 
 Updated 2027-01-01 (maintainer, `/quest-plan` vision backlog audit): ✅ fold into [rattle-qmux](/quest/0.23.x/rattle-qmux/README.md) after dropping superseded `qmux-kuic-core.md`, verifying the cut-over `rattle/qmux`-backed `rs/qmux` and `js/qmux` implementations directly.
 

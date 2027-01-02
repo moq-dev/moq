@@ -3,16 +3,15 @@
 
 #![allow(dead_code)]
 
-mod inflate;
 pub mod raw;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use inflate::Inflater;
 use moq_host::{
 	Cast, Caught, End, Finish, Freed, Got, Governor, List, Listed, Msg, Need, Order, Origin, Out, Prev, Read, Request,
 	Served, Session, Since, Stir, Told, Totals, Track, TrackKind, TracksAnswer, Wake, Want, Wrote,
 };
+use rattle_test_support::Inflater;
 
 /// Miri takes the first alone, for a node of its own takes it seconds.
 pub fn few<T>(all: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
@@ -699,7 +698,7 @@ impl Node {
 						is_last,
 					} => {
 						let inflater = link.inflaters.entry(stream).or_insert_with(Inflater::new);
-						let bytes = inflater.next(&bytes, size, is_last).expect("a frame of that size");
+						let bytes = inflater.next_or_empty(&bytes, size, is_last).expect("a frame of that size");
 						Out::Write { stream, bytes }
 					}
 					Out::Prime {
@@ -709,7 +708,7 @@ impl Node {
 						is_last,
 					} => {
 						let inflater = link.inflaters.entry(stream).or_insert_with(Inflater::new);
-						inflater.next(&bytes, size, is_last).expect("a frame of that size");
+						inflater.next_or_empty(&bytes, size, is_last).expect("a frame of that size");
 						continue;
 					}
 					out => out,
@@ -1663,7 +1662,7 @@ pub fn inflate(frames: &[Vec<u8>], sizes: &[u32]) -> Vec<Vec<u8>> {
 	let mut inflater = Inflater::new();
 	let frames = frames.iter().zip(sizes);
 	frames
-		.map(|(frame, size)| inflater.next(frame, *size, true).expect("a frame of that size"))
+		.map(|(frame, size)| inflater.next_or_empty(frame, *size, true).expect("a frame of that size"))
 		.collect()
 }
 

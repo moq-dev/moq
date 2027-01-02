@@ -225,6 +225,7 @@ pub fn seeds() -> Vec<Seed> {
 			&wire::Probe {
 				bitrate: Some(Rate::from_bps(1)),
 				rtt: Some(Duration::from_millis(1)),
+				min_rtt: Some(Duration::ZERO),
 			},
 		),
 		wire(

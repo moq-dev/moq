@@ -40,7 +40,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [Scope check gh to diff-affected invariants, batch select.test.py, and cache sh/xtask](/quest/0.22.0/ci-scope-gh-check-and-xtask.md) - complementary `just ci` overhead reduction
-- [Scope just rattle-rust to changed crates, fix Rattle mbx cache misses, and stamp rust-miri](/quest/0.22.0/ci-rattle-scope-and-mbx-cache.md) - Rattle `mbx` cache fixes
 - [moq-dev/moq#14922](https://github.com/moq-dev/moq/pull/14922) - earlier queue cache preservation work
 - [moq-dev/moq#14923](https://github.com/moq-dev/moq/pull/14923) - made local `target/send-depth` and `target/check-*` disposable to bound worktree disk usage
 - [moq-dev/moq#14943](https://github.com/moq-dev/moq/pull/14943) - earlier dispatch lock and task cache narrowing

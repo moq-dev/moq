@@ -180,7 +180,7 @@ python3 sh/js/workspace.py test --units moq-doc
 # configuration as well as their own trees.
 [tests.go]
 tier = "pr"
-paths = ["sdk/", "go/", "test/interop/clients/go/", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
+paths = ["sdk/", "go/", "test/interop/clients/go/", "sh/build-ffi.sh", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
 inputs = [
     "Cargo.toml",
     "Cargo.lock",
@@ -208,7 +208,17 @@ run = "just go check"
 
 [tests.c]
 tier = "pr"
-paths = ["sdk/", "c/", "sh/c/", "sh/cpp/in-tree/", "sh/clang-format.sh", ".clang-format", "cpp/moq/FFI_VERSION", "cpp/moq/cmake/moq-ffi.cmake"]
+paths = [
+    "sdk/",
+    "c/",
+    "sh/build-ffi.sh",
+    "sh/c/",
+    "sh/cpp/in-tree/",
+    "sh/clang-format.sh",
+    ".clang-format",
+    "cpp/moq/FFI_VERSION",
+    "cpp/moq/cmake/moq-ffi.cmake",
+]
 inputs = [
     "Cargo.toml",
     "Cargo.lock",
@@ -237,7 +247,17 @@ run = "just c check"
 
 [tests.cpp]
 tier = "pr"
-paths = ["sdk/", "cpp/moq/", "test/interop/clients/cpp/", "sh/cpp/", "sh/clang-format.sh", ".clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
+paths = [
+    "sdk/",
+    "cpp/moq/",
+    "test/interop/clients/cpp/",
+    "sh/build-ffi.sh",
+    "sh/cpp/",
+    "sh/clang-format.sh",
+    ".clang-format",
+    "doc/lib/cpp/",
+    "doc/lib/samples.sh",
+]
 inputs = [
     "Cargo.toml",
     "Cargo.lock",
@@ -301,7 +321,7 @@ just py pytest
 
 [tests.kt]
 tier = "pr"
-paths = ["sdk/", "kt/", "sh/kt/", "doc/lib/kt/", "doc/lib/samples.sh"]
+paths = ["sdk/", "kt/", "sh/build-ffi.sh", "sh/kt/", "doc/lib/kt/", "doc/lib/samples.sh"]
 inputs = [
     "Cargo.toml",
     "Cargo.lock",
@@ -462,6 +482,7 @@ paths = [
     "rattle/route_node/",
     "rattle/scope_view/",
     "rattle/slab_store/",
+    "rattle/test-support/",
     "rattle/track_bridge/",
     "rattle/track_reader/",
     "rattle/waiters/",
@@ -493,6 +514,7 @@ paths = [
     "rattle/route_node/",
     "rattle/scope_view/",
     "rattle/slab_store/",
+    "rattle/test-support/",
     "rattle/track_bridge/",
     "rattle/track_reader/",
     "rattle/waiters/",
@@ -577,11 +599,12 @@ paths = [
     "rattle/route_node/",
     "rattle/scope_view/",
     "rattle/slab_store/",
+    "rattle/test-support/",
     "rattle/track_bridge/",
     "rattle/track_reader/",
     "rattle/waiters/",
 ]
-inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh", "vectors/protocol/lite08.json"]
 run = "bash sh/local.sh just rattle-rust miri moq_host"
 
 # The formal proofs, one task per crate (sh/dispatch.d/proofs.sh): the crate, the workspace crates its

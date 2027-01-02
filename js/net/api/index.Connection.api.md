@@ -86,6 +86,7 @@ export namespace Connection {
 	export type Liveness = "live" | "stale";
 	export interface Probe {
 		estimatedRecvRate?: number;
+		minRtt?: Duration;
 		rtt?: Duration;
 	}
 	export type Props = {
@@ -155,6 +156,7 @@ export namespace Connection {
 		creditStalls?: number;
 		datagramsUnrouted?: number;
 		estimatedSendRate?: number;
+		minRtt?: Duration;
 		packetsLost?: number;
 		packetsReceived?: number;
 		packetsSent?: number;

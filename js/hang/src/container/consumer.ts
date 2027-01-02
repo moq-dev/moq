@@ -396,6 +396,20 @@ export class Consumer {
 	/** The time ranges currently buffered and ready to play. */
 	readonly buffered: Getter<BufferedRanges> = this.#buffered;
 
+	#atCapacity = new Signal(false);
+	/** Read-ahead cannot grow until the reader makes room. @internal */
+	readonly atCapacity: Getter<boolean> = this.#atCapacity;
+
+	#faulted = new Signal(false);
+	/** Read-ahead encountered a terminal failure. Only next() raises it, in delivery order. @internal */
+	readonly faulted: Getter<boolean> = this.#faulted;
+
+	/** The next buffered timestamp if still in the given group, for a reader holding its last read. @internal */
+	continuation(group: bigint): Duration | undefined {
+		const head = this.#groups[0];
+		return head?.consumer.start === group ? head.frames[0]?.timestamp : undefined;
+	}
+
 	// The transport delivered every group up to the publisher's declared end.
 	#delivered = false;
 	#finished = new Signal(false);
@@ -527,6 +541,7 @@ export class Consumer {
 	}
 
 	#finish(end: Error | null): void {
+		if (end) this.#faulted.set(true);
 		if (this.#closed.peek() === undefined) this.#closed.set(end);
 		this.#notify?.();
 		this.#notify = undefined;
@@ -885,6 +900,7 @@ export class Consumer {
 					}
 					if (!wire) break;
 					this.#decode(group, wire);
+					if (group.fault) this.#faulted.set(true);
 					decoded = true;
 					if (group.consumer.start !== this.#active) ahead = true;
 				}
@@ -1268,11 +1284,13 @@ export class Consumer {
 	#charge(group: Group, bytes: number): void {
 		group.charged += bytes;
 		this.#used += bytes;
+		if (this.#full() && !this.#atCapacity.peek()) this.#atCapacity.set(true);
 	}
 
 	#refund(group: Group, bytes: number): void {
 		group.charged -= bytes;
 		this.#used -= bytes;
+		if (!this.#full() && this.#atCapacity.peek()) this.#atCapacity.set(false);
 		this.#wake();
 	}
 

@@ -20,19 +20,19 @@ module py '^(sdk/|py/|test/interop/clients/python/|sh/py/|pyproject\.toml$|uv\.l
     tools='uv' compiles=check
 # The C package links libmoq's native-libs lists, and the C++ package's FFI
 # pin. Both packages format with sh/clang-format.sh and root .clang-format.
-module c '^(sdk/|\.cargo/config\.toml$|c/|sh/c/|sh/cpp/in-tree/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|cpp/moq/FFI_VERSION$|cpp/moq/cmake/moq-ffi\.cmake$)' \
+module c '^(sdk/|\.cargo/config\.toml$|sh/build-ffi\.sh$|c/|sh/c/|sh/cpp/in-tree/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|cpp/moq/FFI_VERSION$|cpp/moq/cmake/moq-ffi\.cmake$)' \
     tools='cargo cmake cc c++ pkg-config uniffi-bindgen-cpp clang-format' compiles=check lane=ffi fix
 # The package links libmoq's native-libs lists, and compiles its doc samples.
-module cpp '^(sdk/|\.cargo/config\.toml$|cpp/moq/|test/interop/clients/cpp/|sh/cpp/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
+module cpp '^(sdk/|\.cargo/config\.toml$|sh/build-ffi\.sh$|cpp/moq/|test/interop/clients/cpp/|sh/cpp/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
     tools='cargo cmake c++ uniffi-bindgen-cpp clang-format' compiles=check lane=ffi fix
-module kt '^(sdk/|\.cargo/config\.toml$|kt/|sh/kt/|doc/lib/kt/|doc/lib/samples\.sh$)' \
+module kt '^(sdk/|\.cargo/config\.toml$|sh/build-ffi\.sh$|kt/|sh/kt/|doc/lib/kt/|doc/lib/samples\.sh$)' \
     tools='cargo gradle java ktfmt' compiles=check lane=ffi fix
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
 # real gate. Every Linux dev shell carries its formatter (see flake.nix), so
 # flake.lock selects it and the queue checks a formatter bump.
-module swift '^(sdk/|\.cargo/config\.toml$|flake\.lock$|swift/|sh/swift/|doc/lib/swift/|doc/lib/samples\.sh$)' \
+module swift '^(sdk/|\.cargo/config\.toml$|sh/build-ffi\.sh$|flake\.lock$|swift/|sh/swift/|doc/lib/swift/|doc/lib/samples\.sh$)' \
     fix
-module go '^(sdk/|\.cargo/config\.toml$|go/|test/interop/clients/go/|sh/go/|doc/lib/go/|doc/lib/samples\.sh$)' \
+module go '^(sdk/|\.cargo/config\.toml$|sh/build-ffi\.sh$|go/|test/interop/clients/go/|sh/go/|doc/lib/go/|doc/lib/samples\.sh$)' \
     tools='cargo go uniffi-bindgen-go' compiles=check lane=ffi fix
 
 # A check's own build already installed the test features.

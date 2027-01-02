@@ -58,7 +58,7 @@ fi
 # Cargo under `mbx exec` compiles Rust uncached, so build moq-ffi's shared default
 # (.cargo/config.toml) first, where mbx caches it, as check.sh does.
 if [[ "${cmake_command[0]}" == mbx ]]; then
-    (cd .. && cargo build-ffi)
+    bash ../sh/build-ffi.sh
 fi
 
 # c/moq compiles its wrapper (C and the generated C++) into the package; cpp/moq ships its

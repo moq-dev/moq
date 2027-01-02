@@ -992,7 +992,7 @@ async function probeBytes(probes: Probe[], version: Version): Promise<Uint8Array
  * on exit, so reading afterwards would report `{}` no matter what the loop did. The
  * wait keys off the final message's bitrate, so give the script a distinct one.
  */
-async function runProbeScript(version: Version, probes: Probe[], initial: ProbeStats = {}): Promise<ProbeStats> {
+function probeSession(version: Version, initial: ProbeStats = {}) {
 	let readableController!: ReadableStreamDefaultController<Uint8Array>;
 	const quic = fakeTransport({
 		createBidirectionalStream: async () => ({
@@ -1003,26 +1003,46 @@ async function runProbeScript(version: Version, probes: Probe[], initial: ProbeS
 
 	const signal = new Signal<ProbeStats>(initial);
 	const subscriber = new Subscriber(quic, version, toHop(1n), signal);
-	const running = subscriber.runProbe();
+	return async (probes: Probe[]): Promise<ProbeStats> => {
+		const running = subscriber.runProbe();
 
-	await Promise.resolve();
-	readableController.enqueue(await probeBytes(probes, version));
+		await Promise.resolve();
+		readableController.enqueue(await probeBytes(probes, version));
 
-	const last = probes[probes.length - 1];
-	while (signal.peek().estimatedRecvRate !== last.bitrate) await signal.changed();
-	const snapshot = signal.peek();
+		const last = probes[probes.length - 1];
+		while (signal.peek().estimatedRecvRate !== last.bitrate) await signal.changed();
+		const snapshot = signal.peek();
 
-	readableController.close();
-	await running.catch(() => {});
-	return snapshot;
+		readableController.close();
+		await running;
+		expect(signal.peek()).toEqual({});
+		return snapshot;
+	};
 }
+
+test.each([Version.DRAFT_04, Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])(
+	"derives the baseline from smoothed RTT on %s",
+	async (version) => {
+		const clock = manual();
+		const run = probeSession(version);
+		await run([new Probe({ bitrate: 1_000_000, rtt: 30 })]);
+		await clock.advance(Duration.millis(20_000));
+		const got = await run([new Probe({ bitrate: 2_000_000, rtt: 280 })]);
+		expect(got.rtt).toEqual(Duration.millis(280));
+		expect(got.minRtt).toEqual(Duration.millis(30));
+		await clock.advance(Duration.millis(40_000));
+		const rerouted = await run([new Probe({ bitrate: 3_000_000, rtt: 90 })]);
+		expect(rerouted.minRtt).toEqual(Duration.millis(90));
+	},
+);
 
 // From lite-04 the RTT field is always on the wire and 0 explicitly means unknown, so
 // an absent value is the publisher retracting a reading rather than declining to
 // repeat it. Holding the old value would keep the jitter buffer adapting to a
 // measurement the publisher had already withdrawn.
 test("an RTT retraction clears the reading on lite-04+", async () => {
-	const got = await runProbeScript(Version.DRAFT_05, [
+	const run = probeSession(Version.DRAFT_05);
+	const got = await run([
 		new Probe({ bitrate: 1_000_000, rtt: 40 }),
 		new Probe({ bitrate: 2_000_000, rtt: undefined }),
 	]);
@@ -1030,15 +1050,15 @@ test("an RTT retraction clears the reading on lite-04+", async () => {
 	// RTT here is the retraction landing rather than the loop never having run.
 	expect(got.estimatedRecvRate).toBe(2_000_000);
 	expect(got.rtt).toBeUndefined();
+	expect(got.minRtt).toBeUndefined();
 });
 
 // lite-03's PROBE carries no RTT field at all, so an absent value there is "not
 // carried" rather than a retraction, and a reading already on the signal must stand.
 // Seeded rather than sent, because lite-03 has no way to put one on the wire.
 test("lite-03 keeps an existing RTT, since its PROBE cannot carry one", async () => {
-	const got = await runProbeScript(Version.DRAFT_03, [new Probe({ bitrate: 2_000_000 })], {
-		rtt: Duration.millis(40),
-	});
+	const run = probeSession(Version.DRAFT_03, { rtt: Duration.millis(40) });
+	const got = await run([new Probe({ bitrate: 2_000_000 })]);
 	expect(got.estimatedRecvRate).toBe(2_000_000);
 	expect(got.rtt).toEqual(Duration.millis(40));
 });

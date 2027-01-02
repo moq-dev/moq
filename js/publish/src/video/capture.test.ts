@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { Duration, type Installed, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { FakeVideoFrame as Frame } from "@moq/common/media.test";
+import { FakeVideoEncoder, FakeVideoFrame as Frame } from "@moq/common/media.test";
 import { stubGlobals } from "@moq/common/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
@@ -41,6 +41,9 @@ class Track extends EventTarget {
 	stop() {
 		this.readyState = "ended";
 	}
+	getConstraints() {
+		return {};
+	}
 	getSettings() {
 		return { width: 1280, height: 720 };
 	}
@@ -64,6 +67,64 @@ function camera() {
 	});
 	return { ...globals, inputs, track: new Track() as unknown as StreamTrack };
 }
+
+test("a camera clock rewind through Capture opens a keyframe and preserves cadence", async () => {
+	using input = camera();
+	const frames: { timestamp: number; key: boolean }[] = [];
+	using _globals = stubGlobals({
+		VideoEncoder: class extends FakeVideoEncoder {
+			override encode(frame: VideoFrame, options: VideoEncoderEncodeOptions) {
+				frames.push({ timestamp: frame.timestamp, key: !!options.keyFrame });
+				super.encode(frame, options);
+			}
+		},
+	});
+	const capture = new Capture({ source: input.track });
+	const reader = new Effect();
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO });
+	const encoder = new Encoder("video", {
+		broadcast: {
+			video: () => ({
+				slot: new Signal(undefined),
+				config: new Signal(undefined),
+				stats: new Signal(undefined),
+				failure: new Signal(undefined),
+				track: new Signal(track),
+				join: new Signal(undefined),
+				close() {},
+			}),
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
+		capture,
+		config: { frameRate: 30 },
+	});
+	try {
+		await settle();
+		const fanout = capture.out.frames.peek();
+		fanout?.subscribe(reader);
+		const { controller } = input.inputs[0];
+		controller.enqueue(new Frame(600_000_000) as unknown as VideoFrame);
+		await clock.advance(Duration.millis(100));
+		expect(encoder.out.resolved.peek()).toBeDefined();
+		controller.enqueue(new Frame(600_100_000) as unknown as VideoFrame);
+		await clock.advance(Duration.micros(33_333));
+		expect(frames.at(-1)?.key).toBe(true);
+		frames.length = 0;
+		for (const stamp of [600_133_333, 0, 33_333]) {
+			controller.enqueue(new Frame(stamp) as unknown as VideoFrame);
+			await clock.advance(Duration.micros(33_333));
+		}
+		expect(capture.out.frames.peek()).toBe(fanout);
+		expect(frames.map((frame) => frame.key)).toEqual([false, true, false]);
+		expect(frames[2].timestamp - frames[1].timestamp).toBe(33_333);
+	} finally {
+		reader.close();
+		encoder.close();
+		capture.close();
+		track.close();
+	}
+});
 
 test("capture resamples live scale when frame dimensions stay unchanged", async () => {
 	using input = camera();

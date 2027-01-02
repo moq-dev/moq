@@ -403,6 +403,15 @@ mod unix {
 			}
 		}
 
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		fn min_rtt(&self) -> Option<Duration> {
+			let (info, len) = sys::tcp_info(self.borrow())?;
+			let offset = std::mem::offset_of!(sys::TcpInfo, min_rtt);
+			// Linux initializes the min filter to ~0U until the first RTT sample.
+			(sys::has_field(len, offset, size_of::<u32>()) && info.min_rtt != u32::MAX)
+				.then(|| Duration::from_micros(info.min_rtt.into()))
+		}
+
 		fn estimated_send_rate(&self) -> Option<u64> {
 			// Only Linux measures a delivery rate. macOS exposes a congestion window
 			// but no rate, and cwnd/rtt is a poor stand-in, so report nothing there
@@ -525,11 +534,23 @@ mod unix {
 	/// would read a plausible-looking wrong number rather than fail.
 	#[cfg(test)]
 	mod tests {
+		#[cfg(target_os = "linux")]
+		#[test]
+		#[cfg_attr(miri, ignore = "requires TCP_INFO")]
+		fn loopback_tcp_min_rtt() {
+			use crate::SocketStats;
+			let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+			let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+			let stats = super::TcpStats::new(&client).unwrap();
+			assert!(stats.min_rtt().is_some());
+		}
+
 		/// Offsets from `linux/tcp.h`.
 		#[cfg(any(target_os = "linux", target_os = "android"))]
 		#[test]
 		fn linux_tcp_info_layout() {
 			assert_eq!(std::mem::offset_of!(super::sys::TcpInfo, rtt), 68);
+			assert_eq!(std::mem::offset_of!(super::sys::TcpInfo, min_rtt), 148);
 			assert_eq!(std::mem::offset_of!(super::sys::TcpInfo, delivery_rate), 160);
 			assert_eq!(std::mem::offset_of!(super::sys::TcpInfo, bytes_received), 128);
 			assert_eq!(std::mem::offset_of!(super::sys::TcpInfo, bytes_sent), 200);

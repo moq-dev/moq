@@ -20,7 +20,7 @@ use moq_mux::sync::Producer as Presentation;
 use crate::Config;
 use crate::output::{Event, Output, Played, Playing, Sink};
 use crate::playback::{Half, Join, Kind, Playback, Running, Switch, Track};
-use crate::select::{Bandwidth, Candidate as VideoCandidate, arrange, turned_away};
+use crate::select::{Backoff, Bandwidth, Candidate as VideoCandidate, arrange, turned_away};
 use crate::timeline::Playhead;
 use crate::video::{Decoder, Video, VideoQueue};
 use crate::window::{self, Windowed};
@@ -202,6 +202,11 @@ impl<O: Output> Media<O> {
 		// picture playing rather than frozen.
 		let mut video: Half<Showing, Opening<'_, VideoReady<O::Decoder>>> = Half::default();
 		let mut audio: Half<Listening, Opening<'_, AudioReady>> = Half::default();
+		let mut backoff = Backoff::default();
+		// Whether the catalog dropped a cooldown since selection last could act on it.
+		let mut reevaluate = false;
+		// When selection last acted on `backoff`, so a cooldown ending while it cannot is not lost.
+		let mut evaluated = kio::clock::now();
 		// Numbers each task, so the end of one a replacement stopped re-arms nothing.
 		let mut spawned = 0u64;
 		// Held by the video task playing, and taken by its replacement only once the task it
@@ -312,6 +317,11 @@ impl<O: Output> Media<O> {
 			// may have ended and the task set emptied: both branches disarmed, with
 			// a replacement still on offer.
 			if playback.pending(&video, &audio).is_none() {
+				let evaluate_at = match reevaluate {
+					true => Some(evaluated),
+					false => backoff.deadline(evaluated),
+				}
+				.filter(|_| video.enabled() && video.steerable() && playback.latest().is_some());
 				// Watched apart from the halves, which the branches below borrow, and only while
 				// nothing replaces what plays: a switch under way keeps the watch for once it settles.
 				let video_outranked = video_outcome.watch(&video);
@@ -407,6 +417,26 @@ impl<O: Output> Media<O> {
 								video.repick();
 							}
 							Some(ready) => {
+								let bandwidth_upgrade = video.switching() == Some(Switch::Bandwidth)
+									&& playback.latest().and_then(|snapshot| {
+										snapshot.video.renditions.get(&ready.name).and_then(|config| config.bitrate)
+									})
+									.zip(video.running().and_then(|running| {
+										playback.latest().and_then(|snapshot| {
+											snapshot
+												.video
+												.renditions
+												.get(&running.data.demand.name)
+												.and_then(|config| config.bitrate)
+										})
+									}))
+									.is_some_and(|(target, running)| target > running);
+								let promoted_name = ready.name.clone();
+								let outgoing = video
+									.running()
+									.map(|running| running.data.demand.name.clone())
+									.filter(|outgoing| *outgoing != promoted_name);
+								let steered_away = video.switching() == Some(Switch::Bandwidth);
 								spawned += 1;
 								let task = spawned;
 								let control = crate::video::Control::new(ready.end);
@@ -436,6 +466,7 @@ impl<O: Output> Media<O> {
 								demand.hold(&self.config, ready.delay);
 								// A snapshot that arrived while it opened kept the opening but may have raised its delay.
 								demand.hold(&self.config, playback.latest().and_then(|snapshot| snapshot.video.renditions.get(&demand.name)).and_then(|config| config.delay));
+								let promoted_track = ready.reference.clone();
 								let (first, track, decoder) = (ready.first, ready.track, ready.decoder);
 								let clock = video_clock.clone();
 								let target = kio::Lock::new(ready.target);
@@ -456,6 +487,16 @@ impl<O: Output> Media<O> {
 								// Stops the rendition it replaces, which played until now.
 								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape, control };
 								playback.started(&mut video, Running { task, track: ready.reference, data: showing });
+								if let Some(outgoing) = outgoing {
+									match steered_away {
+										true => backoff.leave(&outgoing),
+										false => backoff.unmark(&outgoing),
+									}
+									backoff.unmark(&promoted_name);
+								}
+								if bandwidth_upgrade {
+									backoff.promoted_track(promoted_name, promoted_track, kio::clock::now());
+								}
 								video_outcome = Outcome { outranked, ..Default::default() };
 								steered = None;
 							}
@@ -631,6 +672,9 @@ impl<O: Output> Media<O> {
 						}
 					}
 					() = kio::wait(|waiter| bandwidth.poll_changed(waiter)), if bandwidth.watching() => {}
+					() = async {
+						kio::clock::sleep_until(evaluate_at.expect("evaluation timer guard")).await
+					}, if evaluate_at.is_some() => {}
 					next = async {
 						self.inputs.wait(|inputs| if inputs.viewport != viewport { Poll::Ready(()) } else { Poll::Pending }).await.viewport
 					} => {
@@ -675,6 +719,10 @@ impl<O: Output> Media<O> {
 						};
 						match snapshot.map(|timed| timed.value) {
 							Some(mut snapshot) => {
+								let pruned = backoff.retain_tracks(snapshot.video.renditions.iter().map(|(name, config)| {
+									(name.clone(), Track::of(&source, config, name))
+								}));
+								reevaluate |= pruned;
 								let catalog = published.insert(Arc::new(snapshot.clone()));
 								if !offline {
 									self.output.send(Event::Catalog(catalog.clone()));
@@ -853,33 +901,121 @@ impl<O: Output> Media<O> {
 				// without another notification from the connection.
 				let previous = budget;
 				budget = bandwidth.budget(audio_rate);
-				if budget != previous && video.enabled() {
+				let steerable = video.steerable();
+				let evaluate = video.enabled()
+					&& (budget != previous
+						|| reevaluate || backoff.deadline(evaluated).is_some_and(|at| at <= kio::clock::now()));
+				if evaluate {
+					// A dip counts even while a turn keeps selection from acting on it.
+					let now = kio::clock::now();
+					for (name, config) in &snapshot.video.renditions {
+						backoff.observe_headroom(
+							name,
+							now,
+							budget.is_some_and(|budget| {
+								config.bitrate.is_some_and(|bitrate| budget.fits(bitrate, false))
+							}),
+						);
+					}
+				}
+				if evaluate && steerable {
 					let available = available(&snapshot.video, &source, &playback, self.position(), video_reached);
 					let running = video.running().map(|running| running.track.clone());
-					let best = arrange(
+					let now = kio::clock::now();
+					reevaluate = false;
+					evaluated = now;
+					let running_bitrate = video.running().and_then(|running| {
+						snapshot
+							.video
+							.renditions
+							.get(&running.data.demand.name)
+							.and_then(|config| config.bitrate)
+					});
+					let mut ranked = arrange(
 						&snapshot.video,
 						available,
 						self.inputs.read().viewport,
 						false,
 						budget,
 						running.as_ref(),
-					)
-					.into_iter()
-					.next()
-					.map(|(.., track)| track);
+					);
+					if let Some(running) = running_bitrate {
+						ranked.retain(|(name, config, _)| {
+							config.bitrate.is_none_or(|bitrate| {
+								bitrate <= running
+									|| budget
+										.is_none_or(|budget| backoff.permits(name, now, budget.fits(bitrate, false)))
+							})
+						});
+					}
+					let best = ranked.into_iter().next();
+					let best_track = best.as_ref().map(|(.., track)| track);
+					let best_bitrate = best.as_ref().and_then(|(_, config, _)| config.bitrate);
+					let running_name = video.running().map(|running| running.data.demand.name.as_str());
+					if let Some(name) = running_name {
+						// A switch for the budget that a turn or the catalog replaced left the rendition
+						// playing, so its mark is void.
+						if video.switching() != Some(Switch::Bandwidth) {
+							backoff.hold(name);
+						}
+						backoff.observe_stable(name, now);
+						match best_bitrate
+							.zip(running_bitrate)
+							.is_some_and(|(best, running)| best < running)
+						{
+							true => backoff.descend(name, now),
+							false => backoff.hold(name),
+						}
+					}
 					match video.switching() {
 						// Back within what the rendition playing needs before its replacement was ready.
-						Some(Switch::Bandwidth) if best == running => {
+						Some(Switch::Bandwidth) if best_track == running.as_ref() => {
+							let target = video.opening().and_then(|opening| {
+								opening
+									.candidates
+									.lock()
+									.unwrap()
+									.first()
+									.and_then(|(name, config, _)| {
+										(config
+											.bitrate
+											.zip(running_bitrate)
+											.is_some_and(|(target, running)| target > running))
+										.then(|| (name.clone(), config.bitrate))
+									})
+							});
+							if let Some((name, Some(_))) = target
+								&& let Some(config) = snapshot.video.renditions.get(&name)
+							{
+								backoff.fail_track(name.clone(), Track::of(&source, config, &name));
+							}
 							video.give_up();
 							steered = None;
 						}
 						// Picked again under the new budget: a pick that tries the same renditions in
 						// the same order keeps the opening it has.
-						Some(Switch::Bandwidth | Switch::Move | Switch::Upgrade) => video.repick(),
+						Some(Switch::Bandwidth) => {
+							let target = video
+								.opening()
+								.and_then(|opening| opening.candidates.lock().unwrap().first().cloned());
+							if let Some((name, config, track)) = target
+								&& config.bitrate.is_some_and(|bitrate| {
+									running_bitrate.is_some_and(|running| bitrate > running)
+										&& best_bitrate.is_some_and(|best| bitrate > best)
+								}) {
+								backoff.fail_track(name, track);
+							}
+							video.repick();
+						}
+						Some(Switch::Move | Switch::Upgrade) => video.repick(),
 						// The first pick ranks by the budget too.
 						None if running.is_none() && video.opening().is_some() => video.repick(),
-						None if video.settled() && best.is_some() && best != running && best != steered => {
-							steered.clone_from(&best);
+						None if video.settled()
+							&& best_track.is_some()
+							&& best_track != running.as_ref()
+							&& best_track != steered.as_ref() =>
+						{
+							steered.clone_from(&best_track.cloned());
 							video.outbid();
 						}
 						_ => {}
@@ -935,6 +1071,23 @@ impl<O: Output> Media<O> {
 					let available = available(&snapshot.video, &source, &playback, self.position(), video_reached);
 					let playing = video.running().map(|running| &running.track);
 					let mut candidates = arrange(&snapshot.video, available, orientation, turning, budget, playing);
+					if video.switching() == Some(Switch::Bandwidth)
+						&& let Some(running) = video.running()
+						&& let Some(running_bitrate) = snapshot
+							.video
+							.renditions
+							.get(&running.data.demand.name)
+							.and_then(|config| config.bitrate)
+					{
+						let now = kio::clock::now();
+						candidates.retain(|(name, config, _)| {
+							config.bitrate.is_none_or(|bitrate| {
+								bitrate <= running_bitrate
+									|| budget
+										.is_none_or(|budget| backoff.permits(name, now, budget.fits(bitrate, false)))
+							})
+						});
+					}
 					if playing.is_none() {
 						video_outcome.restrict(&mut candidates);
 					}

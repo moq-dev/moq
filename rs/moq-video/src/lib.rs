@@ -12,10 +12,7 @@
 			any(feature = "nvidia", feature = "v4l2", feature = "render", feature = "vulkan-video")
 		)
 	),
-	expect(
-		clippy::undocumented_unsafe_blocks,
-		reason = "legacy backlog ratcheted by sh/rs/undocumented-unsafe.allow"
-	)
+	expect(clippy::undocumented_unsafe_blocks, reason = "legacy backlog")
 )]
 
 //! Native video capture, encoding, and publishing for Media over QUIC.

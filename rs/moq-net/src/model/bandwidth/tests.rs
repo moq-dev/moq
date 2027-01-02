@@ -499,21 +499,21 @@ fn zero_ceiling_releases_share_and_probe_target() {
 	let (_sibling_broadcast, sibling) = track(VIDEO);
 	let _sibling_sub = sibling.subscribe(None);
 	let sibling = allocator.reserve(&sibling.demand(), bps(4_000_000));
-	assert_eq!(sibling.rate(), Some(bps(1_000_000)));
-	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(12_000_000)));
+	assert_eq!(sibling.rate(), Some(bps(800_000)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(15_000_000)));
 
 	retired.update(Rate::ZERO);
 	assert_eq!(retired.rate(), Some(Rate::ZERO));
-	assert_eq!(replacement.rate(), Some(bps(1_500_000)));
-	assert_eq!(sibling.rate(), Some(bps(1_500_000)));
-	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(8_000_000)));
+	assert_eq!(replacement.rate(), Some(bps(1_200_000)));
+	assert_eq!(sibling.rate(), Some(bps(1_200_000)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(10_000_000)));
 	retired.update(Rate::ZERO);
 	assert!(target.poll_changed(&waiter).is_pending());
 
 	// The registration remains usable, so an encoder may resume in place.
 	retired.update(bps(4_000_000));
-	assert_eq!(sibling.rate(), Some(bps(1_000_000)));
-	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(12_000_000)));
+	assert_eq!(sibling.rate(), Some(bps(800_000)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(15_000_000)));
 	assert!(encoder.demand().is_wanted());
 }
 
@@ -579,6 +579,57 @@ async fn closed_is_distinct_from_unavailable() {
 	assert!(consumer.changed().await.is_err());
 }
 
+/// The probe must buy back exactly the headroom withheld before dividing the uplink.
+#[test]
+fn probed_budget_funds_audio_first_and_recovers_every_ceiling() {
+	let estimate = Producer::new();
+	let allocator = Allocator::new(estimate.consume());
+	let mut target = allocator.target();
+	let (_audio_broadcast, audio) = track(AUDIO);
+	let (_video_broadcast, video) = track(VIDEO);
+	let _audio_sub = audio.subscribe(None);
+	let _video_sub = video.subscribe(None);
+	let sound = allocator.reserve(&audio.demand(), bps(51_000));
+	let picture = allocator.reserve(&video.demand(), bps(3_978_545));
+	let nested = Allocator::new(picture.consume());
+	let child = nested.reserve(&video.demand(), bps(4_000_000));
+
+	estimate.set(Some(bps(700_000))).unwrap();
+	assert_eq!(sound.rate(), Some(bps(51_000)));
+	assert_eq!(picture.rate(), Some(bps(509_000)));
+	assert_eq!(child.rate(), picture.rate());
+
+	let full = bps(5_036_932);
+	assert_eq!(target.poll_changed(&kio::Waiter::noop()), Poll::Ready(full));
+	estimate.set(Some(full)).unwrap();
+	assert_eq!(sound.rate(), Some(bps(51_000)));
+	assert_eq!(picture.rate(), Some(bps(3_978_545)));
+}
+
+proptest::proptest! {
+	/// The target is the smallest transport rate funding the reservation, or
+	/// the largest representable rate if even that falls short.
+	#[test]
+	fn probe_target_is_minimal_or_saturated(ceiling: u64) {
+		let estimate = Producer::new();
+		let allocator = Allocator::new(estimate.consume());
+		let (_broadcast, video) = track(VIDEO);
+		let reservation = allocator.reserve(&video.demand(), bps(ceiling));
+		let mut probe = allocator.target();
+		let Poll::Ready(target) = probe.poll_changed(&kio::Waiter::noop()) else {
+			panic!("missing initial probe target");
+		};
+		let rate = target.as_bps();
+		estimate.set(Some(target)).unwrap();
+		let capacity = u64::MAX - u64::MAX.div_ceil(5);
+		proptest::prop_assert_eq!(reservation.rate(), Some(bps(ceiling.min(capacity))));
+		if rate > 0 {
+			estimate.set(Some(bps(rate - 1))).unwrap();
+			proptest::prop_assert!(reservation.rate().unwrap() < bps(ceiling));
+		}
+	}
+}
+
 /// The target sums every reservation, demanded or not, and follows each one
 /// being added, moved, released, or pruned with its track, waking the session
 /// that follows it.
@@ -594,25 +645,25 @@ fn the_target_sums_every_reservation() {
 	let _sub = watched.subscribe(None);
 	let watched = allocator.reserve(&watched.demand(), bps(4_000_000));
 	assert!(woken.woken(), "a reservation must wake the session");
-	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(4_000_000)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(5_000_000)));
 
 	// Nobody watches this one, which is exactly the rung that must still be funded.
 	let (_idle_broadcast, idle_track) = track(VIDEO);
 	let idle = allocator.reserve(&idle_track.demand(), bps(1_000_000));
-	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(5_000_000)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(6_250_000)));
 
 	idle.update(bps(2_000_000));
-	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(6_000_000)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(7_500_000)));
 
 	drop(watched);
-	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(2_000_000)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(2_500_000)));
 
 	// A closed track's claim leaves with the next registration, even while its
 	// reservation is still held.
 	idle_track.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 	let (_other_broadcast, other) = track(VIDEO);
 	let _other = allocator.reserve(&other.demand(), bps(500_000));
-	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(500_000)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(625_000)));
 	drop(idle);
 	assert!(
 		target.poll_changed(&waiter).is_pending(),
@@ -621,7 +672,7 @@ fn the_target_sums_every_reservation() {
 }
 
 /// A reservation is probed while a session follows its allocator's target, and a
-/// reader parked on an unchanged slice is woken when that flips.
+/// parked reader sees the new budget even without a new estimate.
 #[test]
 fn a_following_session_marks_reservations_probed() {
 	let estimate = Producer::new();
@@ -638,7 +689,7 @@ fn a_following_session_marks_reservations_probed() {
 
 	let target = allocator.target();
 	assert!(woken.woken(), "a session starting to probe must wake the reader");
-	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(2_000_000)));
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(1_600_000)));
 	assert!(grant.probed());
 	assert!(grant.poll_changed(&waiter).is_pending());
 
@@ -650,7 +701,7 @@ fn a_following_session_marks_reservations_probed() {
 	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(2_000_000)));
 	assert!(!grant.probed());
 	allocator.set_target(None);
-	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(2_000_000)));
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(1_600_000)));
 	assert!(grant.probed());
 
 	drop(target);
@@ -668,13 +719,16 @@ fn an_override_replaces_the_sum() {
 
 	let (_broadcast, producer) = track(VIDEO);
 	let _reserved = allocator.reserve(&producer.demand(), bps(4_000_000));
-	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(4_000_000)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(5_000_000)));
 
 	allocator.clone().set_target(Some(Rate::ZERO));
 	assert_eq!(target.poll_changed(&waiter), Poll::Ready(Rate::ZERO));
 
+	allocator.set_target(Some(bps(7_000_001)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(7_000_001)));
+
 	allocator.set_target(None);
-	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(4_000_000)));
+	assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(5_000_000)));
 }
 
 /// Several broadcasts on one connection each read their own slice of the receive
@@ -683,6 +737,7 @@ fn an_override_replaces_the_sum() {
 fn viewers_split_the_estimate_max_min_fair() {
 	let estimate = Producer::new();
 	let viewers = Viewers::new(estimate.weak());
+	let _target = viewers.target();
 	let small = viewers.watch(bps(1_000_000)).unwrap();
 	let large = viewers.watch(bps(8_000_000)).unwrap();
 	assert_eq!(small.rate(), None, "no estimate yet: hold the selection");
@@ -901,16 +956,16 @@ async fn lowest_wakes_on_another_tracks_first_and_last_reader() {
 	assert!(grant.poll_changed(&waiter).is_pending());
 	let half_sub = watched_by(&half, primary.audience);
 	assert!(woken.woken());
-	assert_eq!(grant.changed().await.unwrap(), Some(bps(2_000_000)));
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(1_600_000)));
 	assert!(grant.probed());
 
 	// The viewer joins canvas before leaving half, then switches back the same way.
 	let canvas_sub = watched_by(&canvas, primary.audience);
 	assert!(grant.poll_changed(&waiter).is_pending());
 	drop(half_sub);
-	assert_eq!(grant.changed().await.unwrap(), Some(bps(4_000_000)));
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(3_200_000)));
 	let half_sub = watched_by(&half, primary.audience);
-	assert_eq!(grant.changed().await.unwrap(), Some(bps(2_000_000)));
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(1_600_000)));
 	drop(canvas_sub);
 	assert!(grant.poll_changed(&waiter).is_pending());
 
@@ -918,7 +973,7 @@ async fn lowest_wakes_on_another_tracks_first_and_last_reader() {
 	assert_eq!(grant.changed().await.unwrap(), None);
 	assert!(!grant.probed());
 	primary.estimate.set(Some(bps(4_000_000))).unwrap();
-	assert_eq!(grant.changed().await.unwrap(), Some(bps(2_000_000)));
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(1_600_000)));
 
 	let (woken, waiter) = Woken::new();
 	assert!(grant.poll_changed(&waiter).is_pending());
@@ -1128,7 +1183,10 @@ proptest::proptest! {
 			.filter(|&&(_, half, canvas, _)| if readers { canvas } else { !serving || half })
 			.filter_map(|&(rate, half, _, probes)| {
 				// Half was registered first, leaving canvas the odd bit.
-				rate.map(|rate| (if half { rate.div_ceil(2) } else { rate }, probes))
+				rate.map(|rate| {
+					let budget = if probes { rate - rate.div_ceil(5) } else { rate };
+					(if half { budget.div_ceil(2) } else { budget }, probes)
+				})
 			});
 		let expected = selected.clone().map(|(rate, _)| bps(rate)).min();
 		proptest::prop_assert_eq!(reservation.rate(), expected);
@@ -1141,6 +1199,7 @@ struct Sharing {
 	estimate: Producer,
 	audience: track::Audience,
 	adoption: Adoption,
+	_target: Option<Target>,
 }
 
 impl Sharing {
@@ -1149,13 +1208,18 @@ impl Sharing {
 	}
 
 	fn opened_by(side: Side, allocator: &Allocator, estimate: Option<Rate>) -> Self {
+		Self::session(side, allocator, estimate, false)
+	}
+
+	fn session(side: Side, allocator: &Allocator, estimate: Option<Rate>, probes: bool) -> Self {
 		let allocator = allocator.adopt(side);
-		let producer = Producer::new();
+		let producer = Producer::for_session(probes);
 		producer.set(estimate).unwrap();
 		Self {
 			estimate: producer,
 			audience: allocator.audience().expect("one registry"),
 			adoption: allocator.adoption().expect("no estimate of its own"),
+			_target: probes.then(|| allocator.target()),
 		}
 	}
 
@@ -1276,6 +1340,40 @@ fn sharing_sessions_divide_one_estimate() {
 		.for_each(|session| session.turn(&kio::Waiter::noop()));
 	assert_eq!(low_reservation.rate(), Some(bps(1_000_000)));
 	assert_eq!(high_reservation.rate(), Some(bps(2_000_000)));
+}
+
+/// A QUIC viewer cannot probe a TCP relay's path. Changing the selected session
+/// must wake a parked sender even if both report exactly the same raw rate.
+#[test]
+fn shared_headroom_follows_the_selected_transport() {
+	let allocator = Allocator::unlimited();
+	let (_broadcast, video) = track(VIDEO);
+	let reservation = allocator.reserve(&video.demand(), bps(4_000_000));
+	let mut grant = reservation.consume();
+	let estimate = Some(bps(4_500_000));
+	let mut viewer = Sharing::session(Side::Accepted, &allocator, estimate, true);
+	let _local = watched_by(&video, viewer.audience);
+	viewer.turn(&kio::Waiter::noop());
+	let (woken, waiter) = Woken::new();
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(3_600_000)));
+	assert!(grant.probed());
+
+	// A dialed relay wins by side. An accepted TCP viewer wins the tie on usable budget.
+	for side in [Side::Dialed, Side::Accepted] {
+		let mut tcp = Sharing::opened_by(side, &allocator, estimate);
+		let remote = watched_by(&video, tcp.audience);
+		assert!(grant.poll_changed(&waiter).is_pending());
+		woken.take();
+		tcp.turn(&kio::Waiter::noop());
+		assert!(woken.take());
+		assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(4_000_000)));
+		assert!(!grant.probed());
+
+		drop(remote);
+		tcp.turn(&kio::Waiter::noop());
+		assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(3_600_000)));
+		assert!(grant.probed());
+	}
 }
 
 /// Nothing but events: a session parked on its turn wakes as a reservation, its reader or the

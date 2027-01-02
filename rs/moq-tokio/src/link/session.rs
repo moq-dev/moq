@@ -300,6 +300,10 @@ impl<A: Metrics, B: Metrics> Metrics for Measured<A, B> {
 		each!(Self, self, metrics => metrics.rtt())
 	}
 
+	fn min_rtt(&self) -> Option<std::time::Duration> {
+		each!(Self, self, metrics => metrics.min_rtt())
+	}
+
 	fn estimated_send_rate(&self) -> Option<kixel_net::Rate> {
 		each!(Self, self, metrics => metrics.estimated_send_rate())
 	}

@@ -134,8 +134,9 @@ export type SyncInput = {
 	 * larger of the lookahead and {@link SyncInput.stretch}. Always
 	 * finite, so worst case the audio ring drops its oldest samples rather than exhausting memory.
 	 * With a nonzero lookahead, the first video
-	 * frame is a poster until every enabled media track holds the resolved delay; `lookahead` is
-	 * the most held ahead, not the amount required to start. Cold subscriptions then join
+	 * frame is a poster until every enabled media track holds the resolved delay or cannot
+	 * buffer more (the track ended or both live video queues filled). `lookahead` limits
+	 * how much extra media to hold ahead. Cold subscriptions then join
 	 * `delay + lookahead` behind the newest frame and ask for their groups oldest first, where live
 	 * playback joins `delay` behind it and asks newest first to skip a backlog after a stall.
 	 * Buffered video switches seek to the playhead when the replacement track is timed.
@@ -249,7 +250,7 @@ export type SyncOutput = {
 /**
  * What a track holds from the opening of its timeline, and how long its output takes to sound the
  * opening once released, which counts toward the delay and holds the opening's turn back as long.
- * `complete` once the publisher finished the track, so nothing extends it and it is ready however short.
+ * `complete` when no more can buffer before playback, so the span is ready however short.
  * @internal
  */
 export type Span = { start: Duration; end: Duration; lead?: Duration; complete?: boolean };

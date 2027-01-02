@@ -1529,7 +1529,7 @@ test("frame sources retain their dimensions and nominal frame rate", async () =>
 // A viewer released before `enabled` keeps selecting a disabled rendition, so the last picture it
 // decodes has to be black rather than a frozen frame. The rendition stays in the catalog with its last
 // config, even once the capture is released.
-test("disabling encodes one black keyframe and keeps the rendition with enabled: false", async () => {
+test.each(["sent", "dropped", "switch"])("disable reserves the black keyframe timestamp (%s)", async (mode) => {
 	const encoded: { timestamp: number; keyFrame: boolean; black: boolean }[] = [];
 
 	class RecordingVideoFrame {
@@ -1568,6 +1568,7 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 
 		// Emits the newest frame, and reports the configured codec as Chrome does.
 		async flush(): Promise<void> {
+			if (mode === "dropped" && encoded.at(-1)?.black) return;
 			const chunk = { type: "key", timestamp: this.#last, ...ANNEX_B };
 			this.#output(chunk as never, { decoderConfig: { codec: this.#codec } } as never);
 		}
@@ -1652,6 +1653,11 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		}
 		expect(encoded.filter((frame) => frame.black)).toEqual([]);
 
+		if (mode === "switch") {
+			// Disable before the new camera delivers its opening picture.
+			capture.out.frames.set(new Distributor<VideoFrame>());
+			await settle();
+		}
 		enabled.set(false);
 		await settle();
 		expect(encoded.filter((frame) => frame.black)).toEqual([
@@ -1661,6 +1667,10 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 
 		// Muting releases the capture; the rendition keeps advertising what it last published.
 		source.set(undefined);
+		if (mode === "switch") {
+			capture.out.frames.peek().close();
+			capture.out.frames.set(fanout);
+		}
 		await settle();
 		const disabled = encoder.out.catalog.peek();
 		expect(disabled?.enabled).toBe(false);
@@ -1676,6 +1686,9 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		await settle();
 		expect(encoder.out.catalog.peek()?.enabled).toBeUndefined();
 		expect(encoded.filter((frame) => frame.black)).toHaveLength(1);
+		controller.enqueue(new Frame(0) as unknown as VideoFrame);
+		await clock.advance(PROBE);
+		expect(encoded.at(-1)?.timestamp).toBeGreaterThan(99_333);
 	} finally {
 		encoder.close();
 		fanout.close();
@@ -2026,11 +2039,11 @@ test("camera reopen and device switch keep HD and SD groups monotonic", async ()
 		name: Moq.Path.from("camera-switch.hang"),
 		thumbnail: false,
 	});
-	const hd = new Encoder("hd", { broadcast, capture: capture as never, config: { frameRate: 1_000_000 } });
+	const hd = new Encoder("hd", { broadcast, capture: capture as never, config: { frameRate: 30 } });
 	const sd = new Encoder("sd", {
 		broadcast,
 		capture: capture as never,
-		config: { maxScale: 0.25, frameRate: 1_000_000 },
+		config: { maxScale: 0.25, frameRate: 15 },
 	});
 	let current = first;
 	let hdViewer: Moq.Track.Subscriber | undefined;
@@ -2052,9 +2065,15 @@ test("camera reopen and device switch keep HD and SD groups monotonic", async ()
 		expect(firstHdFrame && Moq.Varint.decode(firstHdFrame.payload)[0]).toBe(10_000_000);
 		expect(firstSdFrame && Moq.Varint.decode(firstSdFrame.payload)[0]).toBe(10_000_000);
 
+		// Only HD admits the final picture. Both must still map the new camera onto one timeline.
+		first.push(10_020_000);
+		await clock.advance(PROBE);
+		expect(hd.out.stats.peek().frames).toBe(2);
+		expect(sd.out.stats.peek().frames).toBe(1);
+
 		// Reopen the same camera, then switch devices. Each replacement starts its own source clock
 		// below the old one, which used to wedge both renditions on their reused track identities.
-		for (const timestamp of [1_000, 2_000]) {
+		for (const [index, timestamp] of [1_000, 2_000].entries()) {
 			const next = manualRecordingFanout();
 			if (timestamp === 1_000) {
 				frames.set(undefined);
@@ -2069,6 +2088,15 @@ test("camera reopen and device switch keep HD and SD groups monotonic", async ()
 			next.push(timestamp);
 			await clock.advance(PROBE);
 			current = next;
+			expect(RecordingVideoEncoder.keys).toHaveLength(4 + index * 2);
+			const cloned = FakeVideoFrame.all.length;
+			next.push(timestamp + 1_000); // Paced out, so no restamped wrapper.
+			await clock.advance(PROBE);
+			expect(FakeVideoFrame.all).toHaveLength(cloned);
+			next.push(timestamp + 33_334);
+			await clock.advance(PROBE);
+			expect(hd.out.stats.peek().frames).toBe(4 + index * 2);
+			expect(sd.out.stats.peek().frames).toBe(3 + index * 2);
 			const hdGroup = await hdViewer.recvGroup();
 			const sdGroup = await sdViewer.recvGroup();
 			if (!hdGroup || !sdGroup) throw new Error("expected a replacement group");
@@ -2100,11 +2128,11 @@ test("camera reopen and device switch keep HD and SD groups monotonic", async ()
 	}
 });
 
-test("a restarted keyframe in one millisecond advances the track tick", async () => {
+test.each([1_000, 90_000])("a restarted keyframe advances the track at %i Hz in whole microseconds", async (scale) => {
 	using _recording = await installRecording();
 	const first = manualRecordingFanout();
 	const frames = new Signal(first.fanout);
-	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MILLI });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale(scale) });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -2128,7 +2156,7 @@ test("a restarted keyframe in one millisecond advances the track tick", async ()
 			out: { join: new Signal(undefined) },
 		} as never,
 		capture: capture as never,
-		config: { frameRate: 1_000_000 },
+		config: { frameRate: 30 },
 	});
 	const viewer = track.subscribe({ ranges: [{}] });
 	let current = first;
@@ -2141,6 +2169,8 @@ test("a restarted keyframe in one millisecond advances the track tick", async ()
 		const openingFrame = await opening.readFrame();
 		expect(openingFrame && Moq.Varint.decode(openingFrame.payload)[0]).toBe(10_000_000);
 
+		first.push(10_033_333);
+		await clock.advance(PROBE);
 		const next = manualRecordingFanout();
 		frames.set(next.fanout);
 		current.fanout.close();
@@ -2149,6 +2179,8 @@ test("a restarted keyframe in one millisecond advances the track tick", async ()
 		next.push(9_999_999);
 		await clock.advance(PROBE);
 		current = next;
+		expect(RecordingVideoEncoder.keys).toHaveLength(2);
+		expect(Number.isInteger(RecordingVideoEncoder.keys[1] * 1000)).toBe(true);
 
 		let replacementStart = 0n;
 		let replacementTimestamp = 0;
@@ -2717,6 +2749,35 @@ test("cut forces a keyframe on the next frame, coalescing requests without spaci
 		await send(400);
 	});
 	expect(keys).toEqual([0, 200, 300]);
+});
+
+test("an in-place camera clock reset starts a new keyframe and keeps cadence", async () => {
+	const keys = await recordKeyframes({}, async ({ encoder, send }) => {
+		encoder.config.set({ frameRate: 30 });
+		await settle();
+		await send(10_000);
+		await send(10_033);
+		await send(0);
+		await send(33);
+		expect(encoder.out.stats.peek().frames).toBe(4);
+		expect(encoder.out.error.peek()).toBeUndefined();
+	});
+	expect(keys).toHaveLength(2);
+	expect(keys[1]).toBeGreaterThan(10_033);
+});
+
+test("a paced-out camera frame cannot move the next clock epoch", async () => {
+	const reset = (dropped: boolean) =>
+		recordKeyframes({}, async ({ encoder, send }) => {
+			encoder.config.set({ frameRate: 30 });
+			await settle();
+			await send(10_000);
+			if (dropped) await send(10_010);
+			await send(0);
+		});
+	const uninterrupted = await reset(false);
+	expect(uninterrupted).toHaveLength(2);
+	expect(await reset(true)).toEqual(uninterrupted);
 });
 
 test("a repeated capture timestamp is dropped rather than failing the track", async () => {

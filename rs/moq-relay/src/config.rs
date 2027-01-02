@@ -424,6 +424,8 @@ impl Config {
 		hooks
 			.sockets
 			.settle(&self.handoff, &mut self.runtime, hooks.listen_cids.is_some())?;
+		self.settle_workers();
+		self.check_runtime(hooks.sockets.has_workers())?;
 		if hooks.listen_cids.is_some() && self.listen.routing.lb.id.is_some() {
 			anyhow::bail!(
 				"with_listen_cids cannot be combined with listen.lb.id, which encodes its own connection IDs"
@@ -450,8 +452,6 @@ impl Config {
 			.validate()
 			.context("invalid [connect.websocket]")?;
 		self.auth.validate_root()?;
-		self.settle_workers();
-		self.check_runtime(hooks.sockets.has_workers())?;
 		self.check_dial_bind()?;
 		self.check_handoff()?;
 		let stats = if let Some(registry) = hooks.stats {
@@ -553,6 +553,10 @@ impl Config {
 		// Only certificates are shared. Each listener owns its client trust policy.
 		let https = &mut self.web.https;
 		if https.listen.is_some() && hooks.resolver.is_none() && https.cert.is_empty() && https.key.is_empty() {
+			anyhow::ensure!(
+				self.listen.config.is_enabled(),
+				"web.https needs --web-https-cert and --web-https-key when listen.enabled = false"
+			);
 			let files = !tls.cert.is_empty() || !tls.key.is_empty();
 			if !files && tls.identity.is_none() && tls.resolver.is_none() && !tls.generate.is_empty() {
 				// Generated here so both listeners serve one certificate; loading each would make two.
@@ -573,6 +577,9 @@ impl Config {
 
 	/// Whether a listener serves the `listen.tls` identity: QUIC, or TCP with TLS.
 	pub(crate) fn serves_tls(&self) -> bool {
+		if !self.listen.config.is_enabled() {
+			return false;
+		}
 		let tcp = &self.listen.config.tcp;
 		self.runtime.workers().is_some()
 			|| self.listen.config.serves_quic()
@@ -594,6 +601,10 @@ impl Config {
 	/// `supplied` says that an embedder bound the workers' sockets.
 	fn check_runtime(&self, supplied: bool) -> anyhow::Result<()> {
 		let workers = self.runtime.workers().is_some();
+		anyhow::ensure!(
+			self.listen.config.is_enabled() || !workers,
+			"QUIC workers (runtime.workers) require listen.enabled"
+		);
 		anyhow::ensure!(
 			!self.runtime.pin.unwrap_or_default() || workers,
 			"runtime.pin requires QUIC workers (runtime.workers)"
@@ -651,11 +662,12 @@ impl Config {
 			return Ok(());
 		}
 		anyhow::ensure!(cfg!(target_os = "linux"), "handoff.socket is Linux-only");
-		// Without a tokio QUIC listener to dial from, static and API peers share one dial
-		// socket of their own, which on a fixed port is bound at startup and not handed on:
-		// a successor could not bind it beside the relay it replaces.
+		// Unpinned static or API peers can bind a shared socket that a
+		// successor cannot take over. Pinned peers dial from ephemeral ports.
 		anyhow::ensure!(
-			self.dials_from_listener() || !self.cluster.dials_statics() || self.connect.resolve().bind.port() == 0,
+			self.dials_from_listener()
+				|| (!self.cluster.shares_socket() && self.cluster.api.url.is_none())
+				|| self.connect.resolve().bind.port() == 0,
 			"handoff.socket cannot hand on the cluster's dial socket: give --connect-bind port 0"
 		);
 		// Its socket is bound outside the handed-on groups, so a successor could not

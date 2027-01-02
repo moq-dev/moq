@@ -32,6 +32,14 @@ version = "0.0.0"
 dependencies = [
  "flate2",
  "klaw",
+ "rattle-test-support",
+]
+
+[[package]]
+name = "rattle-test-support"
+version = "0.0.0"
+dependencies = [
+ "flate2",
 ]
 
 [[package]]

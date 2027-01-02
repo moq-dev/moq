@@ -519,7 +519,7 @@ impl Web {
 	/// Includes the WebSocket polyfill catch-all (`/{*path}`, when
 	/// `config.ws`), but NOT the
 	/// landing-page fallback (that is global, so [`serve`](Self::serve) sets it
-	/// once across the merged router). GET CORS is applied to the complete router by [`Self::serve`],
+	/// once across the merged router). [`Self::serve`] allows cross-origin GET and HEAD on the complete router,
 	/// including any routes the embedder merges in without their own policy.
 	pub fn routes(&self) -> Router {
 		// These responses depend on the caller's grant, including when auth or
@@ -614,10 +614,7 @@ impl Web {
 			tls_stream,
 			..
 		} = self.bind()?;
-		let app = app
-			.fallback(serve_landing)
-			.layer(axum::middleware::from_fn(get_cors))
-			.into_make_service_with_connect_info::<net::SocketAddr>();
+		let app = with_cors(app.fallback(serve_landing)).into_make_service_with_connect_info::<net::SocketAddr>();
 		let ws = config.resolved_ws();
 		// Connections still classifying outlive this future, and must not keep the
 		// RTMP consumer waiting once it returns.
@@ -682,7 +679,15 @@ impl Web {
 	}
 }
 
-// Public GET routes are readable cross-origin. Preserve an embedder's own
+// Axum adds Allow to a 405 after running the route's layers. Wrap the
+// whole router so the preflight sees the actual methods for this path.
+fn with_cors(app: Router) -> Router {
+	Router::new()
+		.fallback_service(app)
+		.layer(axum::middleware::from_fn(get_cors))
+}
+
+// Public GET and HEAD routes are readable cross-origin. Preserve an embedder's own
 // response policy and leave every other method to its router.
 async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
 	let method = request.method().clone();
@@ -696,7 +701,14 @@ async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next)
 		.cloned();
 	let mut response = next.run(request).await;
 	if method == Method::OPTIONS
-		&& requested == Some(http::HeaderValue::from_static("GET"))
+		&& let Some(requested) = requested
+		&& matches!(requested.as_bytes(), b"GET" | b"HEAD")
+		&& response
+			.headers()
+			.get_all(http::header::ALLOW)
+			.iter()
+			.filter_map(|value| value.to_str().ok())
+			.any(|value| value.split(',').any(|allowed| allowed.trim() == requested))
 		&& response.status() == StatusCode::METHOD_NOT_ALLOWED
 		&& !response
 			.headers()
@@ -707,17 +719,16 @@ async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next)
 			http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
 			http::HeaderValue::from_static("*"),
 		);
-		response.headers_mut().insert(
-			http::header::ACCESS_CONTROL_ALLOW_METHODS,
-			http::HeaderValue::from_static("GET"),
-		);
+		response
+			.headers_mut()
+			.insert(http::header::ACCESS_CONTROL_ALLOW_METHODS, requested);
 		if let Some(headers) = requested_headers {
 			response
 				.headers_mut()
 				.insert(http::header::ACCESS_CONTROL_ALLOW_HEADERS, headers);
 		}
 	}
-	if method == Method::GET
+	if matches!(method, Method::GET | Method::HEAD)
 		&& !response
 			.headers()
 			.contains_key(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
@@ -1613,6 +1624,42 @@ mod tests {
 	mod caps;
 	use super::*;
 	use moq_net::frame::Frame;
+
+	#[tokio::test]
+	async fn cors_checks_the_route_for_read_preflights() {
+		use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_METHOD};
+		let mut router = with_cors(
+			Router::new()
+				.route("/read", get(|| async {}))
+				.route("/write", axum::routing::post(|| async {})),
+		);
+		for method in ["GET", "HEAD"] {
+			let request = http::Request::options("/write")
+				.header(ACCESS_CONTROL_REQUEST_METHOD, method)
+				.body(Body::empty())
+				.unwrap();
+			let response = router.call(request).await.unwrap();
+			assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+			assert!(!response.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+			let request = http::Request::options("/read")
+				.header(ACCESS_CONTROL_REQUEST_METHOD, method)
+				.body(Body::empty())
+				.unwrap();
+			let response = router.call(request).await.unwrap();
+			assert_eq!(response.status(), StatusCode::OK);
+			assert_eq!(response.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+		}
+	}
+
+	#[tokio::test]
+	async fn cors_allows_head() {
+		let mut router = with_cors(Router::new().route("/", get(|| async {})));
+		let response = router
+			.call(http::Request::head("/").body(Body::empty()).unwrap())
+			.await
+			.unwrap();
+		assert_eq!(response.headers()[http::header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+	}
 
 	#[tokio::test]
 	async fn explicit_websocket_setting_requires_a_web_listener() {

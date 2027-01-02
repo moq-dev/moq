@@ -1,0 +1,10 @@
+# Shared dev-dependency of the standalone Rust harnesses.
+[package]
+name = "rattle-test-support"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+version = "0.0.0"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

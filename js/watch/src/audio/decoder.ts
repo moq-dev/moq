@@ -1,5 +1,5 @@
 import * as Browser from "@moq/browser";
-import { Duration, Instant, now, type Wall } from "@moq/clock";
+import { Duration, Instant, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
@@ -7,7 +7,7 @@ import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type 
 import { hosted } from "../assets.ts";
 import { resolveContainer } from "../container.ts";
 import { arrivedAt, type Correction, type Counter, type Key, type Received, Tally } from "../feedback.ts";
-import { audioStalled, type Cause } from "../flow.ts";
+import { audioStalled, type Cause, PlaybackHealth } from "../flow.ts";
 import {
 	type Exhausted,
 	type Failure,
@@ -40,9 +40,6 @@ type FrameRead = Extract<Container.Read, { kind: "frame" }>;
 
 // Ranges this close are adjacent: the tolerance for float precision.
 const ADJACENT = Duration.millis(1);
-
-// Allow isolated glitches, but require five seconds of usable PCM before another restart.
-const HEALTHY = Duration.secs(5);
 
 type Queued = {
 	// In microseconds.
@@ -205,6 +202,7 @@ type Attempt = {
 type CodecControl = {
 	current?: AudioDecoder;
 	restarted?: Error;
+	health?: PlaybackHealth;
 	open: (initial?: boolean) => AudioDecoder | undefined;
 	fail: (decoder: AudioDecoder, error: unknown) => void;
 	wake?: () => void;
@@ -1040,7 +1038,6 @@ export class Decoder {
 		// History already arrives in key order. A short opening must reach the ring
 		// even when the rest of the window is silence.
 		const order = attempt.refill ? new Order<FrameRead>(undefined) : this.#order(attempt);
-		let recoveredAt: Instant | undefined;
 		const fail = (decoder: AudioDecoder, err: unknown) => {
 			if (effect.abort.aborted || codec.current !== decoder) return;
 			const error = err instanceof Error ? err : new Error(String(err));
@@ -1061,7 +1058,7 @@ export class Decoder {
 				return;
 			}
 			codec.restarted = error;
-			recoveredAt = undefined;
+			codec.health = undefined;
 			this.#count(key, { errors: 1 }, (stats) => ({ errors: stats.errors + 1 }));
 			console.warn("audio decoder failed, restarting at the next packet", config.codec, error);
 		};
@@ -1084,10 +1081,10 @@ export class Decoder {
 						if (landed !== undefined) {
 							written = Math.max(written ?? landed, landed);
 							if (codec.restarted && codec.current === decoder) {
-								recoveredAt ??= now();
-								if (now().since(recoveredAt).ge(HEALTHY)) {
+								codec.health ??= new PlaybackHealth();
+								if (codec.health.advance(landed)) {
 									codec.restarted = undefined;
-									recoveredAt = undefined;
+									codec.health = undefined;
 								}
 							}
 						}
@@ -1248,6 +1245,7 @@ export class Decoder {
 
 	// A reset discards queued codec output, so release its accounting without clearing retained PCM.
 	#reprime(attempt: Attempt, codec: CodecControl, config: AudioDecoderConfig, order: Order<FrameRead>): void {
+		codec.health = undefined;
 		const decoder = codec.current;
 		if (!decoder) return;
 		try {

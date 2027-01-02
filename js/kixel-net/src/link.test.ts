@@ -312,12 +312,12 @@ describe("PROBE", () => {
 		const { link, relay } = await linked();
 		const probing = await link.probe(100);
 		const { reader, writer } = await relay.stream(StreamType.Probe);
-		expect((await reader.message())?.rest()).toEqual(varints(100, 0));
-		await writer?.write(varints(2, 90, 20));
+		expect((await reader.message())?.rest()).toEqual(varints(100, 0, 0));
+		await writer?.write(varints(3, 90, 20, 1));
 		await probing.report.changed();
-		expect(probing.report.peek()).toEqual({ bitrate: 90, rtt: Duration.millis(20) });
+		expect(probing.report.peek()).toEqual({ bitrate: 90, rtt: Duration.millis(20), minRtt: Duration.ZERO });
 		probing.target(120);
-		expect((await reader.message())?.rest()).toEqual(varints(120, 0));
+		expect((await reader.message())?.rest()).toEqual(varints(120, 0, 0));
 		// A newer one takes over.
 		await link.probe();
 		expect(await reader.message()).toBeUndefined();

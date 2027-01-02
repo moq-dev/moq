@@ -678,6 +678,182 @@ describe("Source viewer ceiling", () => {
 		}
 	});
 
+	it("backs off aborted automatic upgrades and wakes at the inclusive ceiling", async () => {
+		const rate = new Signal<number | undefined>(3_000_000);
+		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+
+			// The lower estimate aborts the pending upgrade, and the next exact-ceiling spike is held.
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			rate.set(5_000_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1_999));
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1));
+			await waitFor(source.out.track, (value) => value === "1080p");
+
+			// A second abort doubles the cooldown rather than returning to the initial delay.
+			source.opening("1080p");
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			rate.set(5_000_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(3_999));
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1));
+			await waitFor(source.out.track, (value) => value === "1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("requires continuous headroom when recovery starts after the cooldown", async () => {
+		const rate = new Signal<number | undefined>(3_000_000);
+		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			await clock.advance(Duration.secs(3));
+			rate.set(5_000_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1_999));
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.millis(1));
+			await waitFor(source.out.track, (value) => value === "1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("backs off a rapid post-promotion down-switch", async () => {
+		const rate = new Signal<number | undefined>(3_000_000);
+		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+			source.promoted("1080p");
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+			await clock.advance(Duration.secs(2));
+			await waitFor(source.out.track, (value) => value === "1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("keeps the rendition on screen when a down-switch is cancelled", async () => {
+		const rate = new Signal<number | undefined>(3_000_000);
+		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+			source.promoted("1080p");
+
+			// Dips shorter than a handoff, within the stability window and long after it.
+			for (const pause of [Duration.secs(3), Duration.secs(60)]) {
+				await clock.advance(pause);
+				for (let dip = 0; dip < 3; dip++) {
+					rate.set(3_900_000);
+					await waitFor(source.out.track, (value) => value === "720p");
+					source.opening("720p");
+					rate.set(5_000_000);
+					await waitFor(source.out.track, (value) => value === "1080p");
+					source.opening("1080p");
+				}
+			}
+
+			// Nothing was charged, so a completed down-switch recovers at once.
+			rate.set(3_900_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("does not charge the rendition a target replaced for a later bandwidth drop", async () => {
+		const rate = new Signal<number | undefined>(3_000_000);
+		const target = new Signal<Target | undefined>(undefined);
+		const source = new Source({ broadcast: mockBroadcast(ladder()), rate, target });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+			source.promoted("1080p");
+
+			// The viewer pins 720p, whose opening a cleared pin and a bandwidth drop then replace.
+			target.set({ name: "720p" });
+			await waitFor(source.out.track, (value) => value === "720p");
+			target.set(undefined);
+			await yieldNow();
+			rate.set(1_000_000);
+			await waitFor(source.out.track, (value) => value === "360p");
+			source.promoted("360p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("backs off a promoted rung after a stepped bandwidth drop", async () => {
+		const rate = new Signal<number | undefined>(1_000_000);
+		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "360p");
+			source.promoted("360p");
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.opening("720p");
+			source.promoted("720p");
+
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			rate.set(1_000_000);
+			await waitFor(source.out.track, (value) => value === "360p");
+			source.promoted("360p");
+
+			rate.set(3_000_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("360p");
+			await clock.advance(Duration.secs(2));
+			await waitFor(source.out.track, (value) => value === "720p");
+		} finally {
+			source.close();
+		}
+	});
+
 	it("keeps an explicit target bitrate cap strict without rate hysteresis", async () => {
 		const renditions = ladder();
 		const target = new Signal<Target | undefined>(undefined);
@@ -700,6 +876,108 @@ describe("Source viewer ceiling", () => {
 			target.set({ bitrate: (renditions["720p"].bitrate ?? 0) - 1 });
 			await waitFor(source.out.track, (value) => value === "360p");
 			expect(source.out.track.peek()).toBe("360p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("keeps cooldowns across an unchanged catalog update and bypasses them for a target", async () => {
+		const renditions = ladder();
+		const mutable = mutableBroadcast(renditions);
+		const rate = new Signal<number | undefined>(3_000_000);
+		const target = new Signal<Target | undefined>(undefined);
+		const source = new Source({ broadcast: mutable.broadcast, rate, target });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			mutable.catalog.set({ video: { renditions: { ...renditions } } });
+			rate.set(5_000_000);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+			target.set({ name: "1080p" });
+			await waitFor(source.out.track, (value) => value === "1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("bypasses cooldowns when a target object is edited in place", async () => {
+		const renditions = ladder();
+		const target = new Signal<Target | undefined>({});
+		const rate = new Signal<number | undefined>(3_000_000);
+		const source = new Source({ broadcast: mockBroadcast(renditions), rate, target });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+
+			target.mutate((value) => {
+				if (value) value.name = "1080p";
+			});
+			await waitFor(source.out.track, (value) => value === "1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("clears cooldowns when the active publisher changes under one reader", async () => {
+		const renditions = ladder();
+		const mutable = mutableBroadcast(renditions);
+		const rate = new Signal<number | undefined>(3_000_000);
+		const source = new Source({ broadcast: mutable.broadcast, rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+			rate.set(3_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+
+			mutable.active.set({ closed: new Signal(undefined) } as unknown as Moq.Broadcast.Consumer);
+			await yieldNow();
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("does not charge a catalog bitrate change as an aborted upgrade", async () => {
+		const renditions = ladder();
+		const mutable = mutableBroadcast(renditions);
+		const rate = new Signal<number | undefined>(3_000_000);
+		const source = new Source({ broadcast: mutable.broadcast, rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			source.promoted("720p");
+			rate.set(5_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			source.opening("1080p");
+
+			// A higher declared bitrate makes the current rendition unaffordable without changing the
+			// receive rate. This catalog-driven descent must not enter ABR backoff.
+			mutable.catalog.set({
+				video: {
+					renditions: {
+						...renditions,
+						"1080p": Catalog.VideoConfigSchema.parse({ ...renditions["1080p"], bitrate: 6_000_000 }),
+					},
+				},
+			});
+			await waitFor(source.out.track, (value) => value === "720p");
+
+			mutable.catalog.set({ video: { renditions } });
+			await waitFor(source.out.track, (value) => value === "1080p");
 		} finally {
 			source.close();
 		}

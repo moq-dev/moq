@@ -22,7 +22,11 @@ import { hardwareReliable, pixelAlignment } from "../support/video.ts";
 import type { Capture } from "./capture.ts";
 import { H264, type Probe, probeConfig, probeEncoder } from "./probe.ts";
 import { Bucket, type EncodeOptions, Quantizer, type Scale, WINDOW } from "./quantizer.ts";
-import { normalizeSource, type Source } from "./types.ts";
+import { epochs, normalizeSource, type Source } from "./types.ts";
+
+// Renditions can pace or drop different pictures. A replacement source must start past
+// every rendition's last admitted picture and the markers closing their old groups.
+const fanoutFloors = new WeakMap<object, { micros: number }>();
 
 // The keyframe interval when the config sets none.
 const DEFAULT_JOIN = Duration.secs(2);
@@ -283,7 +287,7 @@ export class Encoder {
 	// leaves it disabled, which is accurate: no frames are coming.
 	#paused = false;
 
-	// The capture clock can restart when a camera is reopened or replaced. Keep the last published
+	// The capture clock can restart when a camera is reopened or replaced. Keep the last submitted
 	// timestamp per track so each new encode run maps its source epoch strictly after the content the
 	// track already holds.
 	#timeline?: { track: Moq.Track.Producer; last?: number };
@@ -549,7 +553,7 @@ export class Encoder {
 			producer.reset();
 			quantizer?.control.reset();
 			overrun.level = 0;
-			discardBefore = lastEncoded;
+			discardBefore = timeline.last;
 			// Kept until a frame is admitted, so a zero grant restarts on a keyframe once one returns.
 			this.#cut = true;
 		};
@@ -706,40 +710,44 @@ export class Encoder {
 			effect.run((effect) => {
 				const fanout = effect.get(capture.out.frames);
 				if (!fanout) return;
-				if (seenFanout !== undefined && seenFanout !== fanout) {
-					// A capture replacement is a source discontinuity on this reused track. The
-					// first picture must open a fresh group after the timestamp mapper floors it.
+				// A new source epoch has its own pacing cursor. Keep the track-wide high
+				// water mark for discarding old codec output and mapping the next epoch.
+				let epoch: object | undefined;
+				let offset: number | undefined;
+				const restart = () => {
+					discardBefore = timeline.last;
 					producer.discontinuity();
 					this.#cut = true;
 					lastKeyframe = undefined;
+					lastEncoded = undefined;
+					offset = undefined;
+				};
+				const floor = () => {
+					const largest = track.largest()?.group;
+					const scale = track.timescale;
+					// Round down exactly before advancing one whole WebCodecs microsecond.
+					const marker =
+						largest === undefined || !scale ? -1 : Number((largest * 1_000_000n) / BigInt(scale));
+					return Math.max(timeline.last ?? -1, marker);
+				};
+				const shared = fanoutFloors.get(fanout) ?? { micros: -1 };
+				fanoutFloors.set(fanout, shared);
+				if (seenFanout !== undefined && seenFanout !== fanout) {
+					restart();
+					// Each switching rendition contributes its discontinuity marker synchronously,
+					// before any reader can resolve the first picture from the replacement.
+					shared.micros = Math.max(shared.micros, floor());
 				}
 				seenFanout = fanout;
-				let offset: number | undefined;
-				const normalize = (input: VideoFrame): VideoFrame => {
+				const mapTimestamp = (input: number): number => {
+					// Some cameras restart their clocks without replacing the capture stream.
+					// Equal timestamps are duplicates and still go through pacing below.
+					if (offset !== undefined && lastEncoded !== undefined && input + offset < lastEncoded) restart();
 					if (offset === undefined) {
-						const largest = track.largest()?.group;
-						const scale = track.timescale;
-						const floor =
-							largest === undefined || scale === undefined || scale === null
-								? undefined
-								: (Number(largest) * 1_000_000) / scale;
-						const last = Math.max(
-							timeline.last ?? Number.NEGATIVE_INFINITY,
-							floor ?? Number.NEGATIVE_INFINITY,
-						);
-						offset = Number.isFinite(last) && input.timestamp <= last ? last + 1 - input.timestamp : 0;
+						const last = Math.max(shared.micros, floor());
+						offset = Math.max(0, last + 1 - input);
 					}
-					const timestamp = input.timestamp + offset;
-					timeline.last = Math.max(timeline.last ?? timestamp, timestamp);
-					if (timestamp === input.timestamp) return input;
-					try {
-						const frame = new VideoFrame(input, { timestamp });
-						input.close();
-						return frame;
-					} catch (error) {
-						input.close();
-						throw error;
-					}
+					return input + offset;
 				};
 
 				// Our own stream off the shared capture, so the preview or another rendition reading
@@ -752,7 +760,7 @@ export class Encoder {
 					// A capture replacement invalidates output queued before the last submitted
 					// picture. The replacement mapper starts after that boundary, so it remains
 					// publishable while an old codec callback cannot splice into the new group.
-					if (capture.out.frames.peek() !== fanout) discardBefore = lastEncoded;
+					if (capture.out.frames.peek() !== fanout) discardBefore = timeline.last;
 					reader.cancel().catch(() => {});
 				});
 
@@ -765,12 +773,15 @@ export class Encoder {
 						// Ours now: every path below has to close it.
 						try {
 							if (!accepting || effect.abort.aborted) break;
-							frame = normalize(frame);
 							if (retiring) continue;
+							const current = epochs.get(frame);
+							if (current !== epoch && offset !== undefined) restart();
+							epoch = current;
+							const timestamp = mapTimestamp(frame.timestamp);
 							const live = this.#live.peek();
 							const bitrate = live?.rate ?? budget;
 							const granted = live !== undefined && bitrate < live.config.bitrate;
-							overrun.drain(frame.timestamp, 1);
+							overrun.drain(timestamp, 1);
 							// Nothing encoded without a grant counts against the next one.
 							if (!granted || !paying) overrun.level = 0;
 							// A larger grant pays the same bits off sooner, while a smaller one isn't charged for
@@ -789,7 +800,7 @@ export class Encoder {
 							if (
 								held ||
 								encoder.encodeQueueSize > 0 ||
-								quantizer?.control.admit(frame.timestamp, bitrate) === false
+								quantizer?.control.admit(timestamp, bitrate) === false
 							) {
 								this.#out.stats.update((stats) => ({ ...stats, skipped: stats.skipped + 1 }));
 								continue;
@@ -802,18 +813,20 @@ export class Encoder {
 							// Allow half an interval of slack so jittery capture timestamps don't drop
 							// a frame we meant to keep.
 							const targetFrameRate = config?.frameRate;
-							// A repeated timestamp would present with the frame before it, which no reordering
-							// declared allows; a backward one still fails the track at output.
-							if (frame.timestamp === lastEncoded) continue;
-							if (targetFrameRate && lastEncoded !== undefined) {
-								const minGap = 1_000_000 / targetFrameRate;
-								if (frame.timestamp - lastEncoded < minGap - minGap / 2) continue;
+							if (lastEncoded !== undefined) {
+								if (timestamp === lastEncoded) continue;
+								if (targetFrameRate && timestamp - lastEncoded < 500_000 / targetFrameRate) continue;
 							}
-							lastEncoded = frame.timestamp;
 
 							// Refused with the config (see #runDimensions), so an encoder already running stops
 							// rather than keyframing every frame.
 							if (config?.join?.isZero()) continue;
+							// Only admitted pictures need a restamped wrapper. The finally below
+							// owns the original on construction failure and the wrapper on success.
+							if (timestamp !== frame.timestamp) {
+								frame = new VideoFrame(value, { timestamp });
+								value.close();
+							}
 							const interval = keyframeInterval(config?.join, join.peek()).asMicros();
 
 							// Force a keyframe if this is the first frame (no group yet), the GOP elapsed, the
@@ -845,6 +858,8 @@ export class Encoder {
 							// A grant that waits for the keyframe doesn't hold the frames before it.
 							paying = granted ? configured?.bitrate : undefined;
 							encode(frame, keyFrame, bitrate);
+							lastEncoded = timestamp;
+							timeline.last = timestamp;
 							if (since === undefined) this.#applied.set(configured?.bitrate);
 						} catch (error) {
 							this.#abort(error, track);
@@ -867,15 +882,16 @@ export class Encoder {
 					!closing &&
 					!this.in.enabled.peek() &&
 					config &&
-					lastEncoded !== undefined &&
+					timeline.last !== undefined &&
 					encoder.state === "configured" &&
 					track.closed.peek() === undefined
 				) {
 					// One frame interval after the last picture, in whole microseconds like any VideoFrame.
 					const interval = 1_000_000 / (config.framerate ?? 30);
-					const frame = black(config, Math.round(lastEncoded + interval));
+					const frame = black(config, Math.round(timeline.last + interval));
 					try {
 						encode(frame, true);
+						timeline.last = frame.timestamp;
 					} finally {
 						frame.close();
 					}

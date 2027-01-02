@@ -14,7 +14,18 @@ pub struct Inflater {
 
 impl Inflater {
 	pub fn new() -> Self {
-		Self { state: Decompress::new(false), len: 0 }
+		Self {
+			state: Decompress::new(false),
+			len: 0,
+		}
+	}
+
+	/// The MoQ host sends an empty frame without deflating it.
+	pub fn next_or_empty(&mut self, bytes: &[u8], size: u32, is_last: bool) -> Option<Vec<u8>> {
+		if bytes.is_empty() && size == 0 {
+			return Some(Vec::new());
+		}
+		self.next(bytes, size, is_last)
 	}
 
 	/// What `bytes` of a frame inflate to, which has `size` once all of it is, and ends here if this `is_last`. `None` if it

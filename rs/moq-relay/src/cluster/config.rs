@@ -169,6 +169,15 @@ impl Config {
 			|| self.api.url.is_some()
 	}
 
+	/// Only unpinned static peers use the shared socket at startup. An API
+	/// can supply its first such peer later.
+	pub(crate) fn shares_socket(&self) -> bool {
+		let own = self.node.as_deref().map(PeerKey::canonicalize);
+		self.connect
+			.iter()
+			.any(|peer| peer.fingerprints().is_none() && own.as_ref() != Some(&PeerKey::canonicalize(peer.url())))
+	}
+
 	/// Refuse a peer without a full URL, and a setting that only a dialed peer or API reads, set
 	/// with none to read it.
 	pub(crate) fn check_dials(&self) -> anyhow::Result<()> {

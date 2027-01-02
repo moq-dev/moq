@@ -72,29 +72,24 @@ def scopes():
     found = {}
     for path, modules in DOMAINS.items():
         text = (ROOT / path).read_text()
-        if path == "sh/dispatch.d/proofs.sh":
-            script = 'module() { printf "%s\\t%s\\n" "$1" "$2"; }; source "$1"'
+        if path in ("sh/dispatch.d/proofs.sh", "sh/dispatch.d/rattle.sh"):
+            script = r"""
+                module() {
+                    printf '%s\t%s\n' "$1" "$2"
+                    for arg; do
+                        if [[ $arg == full=* ]]; then printf '%s\t%s\n' "$1" "${arg#full=}"; fi
+                    done
+                }
+                source "$1"
+            """
             listed = subprocess.run(["bash", "-euc", script, "_", path], cwd=ROOT, check=True, capture_output=True)
             for line in listed.stdout.decode().splitlines():
                 name, scope = line.split("\t")
-                found[name] = [scope]
-            assert found.keys() >= modules.keys(), path
+                if name != "rattle_miri":
+                    found.setdefault(name, []).append(scope)
+            assert found.keys() >= modules.keys() - {"rattle_miri"}, path
             continue
         for name in modules:
-            if name == "rattle_miri":
-                continue
-            if name == "rattle":
-                match = re.search(r"^rattle_scope='([^']*)'", text, re.M)
-                assert match, name
-                paths = [match.group(1) + ")"]
-                for ported in (ROOT / "rattle").glob("*/ported.txt"):
-                    paths.extend(
-                        re.escape(line.split(maxsplit=1)[1]) + "$"
-                        for line in ported.read_text().splitlines()
-                        if line.strip()
-                    )
-                found[name] = [paths[0] + "|" + "|".join(paths[1:])]
-                continue
             match = re.search(rf"^module {name} '([^']*)'((?:[^\n]*\\\n)*[^\n]*)", text, re.M)
             assert match, name
             found[name] = [match.group(1)]
@@ -160,14 +155,19 @@ class QuestTasksTest(unittest.TestCase):
 
     def test_each_miri_task_reads_its_harness(self):
         # Exactly the crates whose change dispatch runs it for, so no cached pass covers a harness that did not run.
-        def harnesses(*crates):
-            command = ["bash", "sh/rattle-rust.sh", "miri", "--list", *crates]
+        def harnesses(*crates, miri=False):
+            command = ["bash", "sh/rattle-rust.sh", *(["miri"] if miri else []), "--list", *crates]
             return subprocess.run(command, cwd=ROOT, check=True, capture_output=True, text=True).stdout.split()
 
         tasks = MODULES["rattle_miri"]
         self.assertCountEqual([f"rattle_miri_{harness}" for harness in harnesses()], tasks)
         crates = sorted(path.parent.name for path in (ROOT / "rattle").glob("*/snek.toml"))
         reached = {crate: {f"rattle_miri_{harness}" for harness in harnesses(crate)} for crate in crates}
+        self.assertEqual(harnesses(), harnesses(miri=True))
+        self.assertEqual(harnesses("moq_host"), ["moq_host"])
+        for ported in (ROOT / "rattle").glob("*/ported.txt"):
+            # Reaching a port must run the agreement tests against the Rust that ships.
+            self.assertIn("rattle_miri_parity", reached[ported.parent.name])
         self.assertEqual(reached["kio"], set(tasks))
         self.assertEqual(reached["lite08_cases"], {"rattle_miri_lite08_cases"})
         for crate in crates:
@@ -178,6 +178,15 @@ class QuestTasksTest(unittest.TestCase):
             with self.subTest(task=task):
                 harness = task.removeprefix("rattle_miri_")
                 self.assertEqual(self.tests[task]["run"], f"bash sh/local.sh just rattle-rust miri {harness}")
+                self.assertEqual(harnesses(harness, miri=True), [harness])
+                manifest = f"rattle/{harness}/Cargo.toml"
+                self.assertTrue(self.covers("rattle", manifest))
+                deps = tomllib.loads((ROOT / manifest).read_text()).get("dev-dependencies", {})
+                self.assertEqual(self.covers(task, "rattle/test-support/src/lib.rs"), "rattle-test-support" in deps)
+                for test in (ROOT / manifest).parent.glob("tests/*.rs"):
+                    for fixture in re.findall(r'fixture!\("([^"]+)"\)', test.read_text()):
+                        self.assertTrue(self.covers(task, fixture), fixture)
+                        self.assertTrue(self.covers("rattle", fixture), fixture)
                 # What selects every harness. The dev shell's derivation leaves out the nightly the flake pins.
                 inputs = self.tests[task]["paths"] + self.tests[task]["inputs"]
                 self.assertLessEqual({"snek.toml", "sh/rattle-rust.sh", "flake.nix", "flake.lock"}, set(inputs))

@@ -602,10 +602,20 @@ impl SigningKey {
 		Ok(&self.encode)
 	}
 
-	/// Derive a key with an authorization scope attached.
+	/// Derive a key with a scope no wider than its current one.
 	pub fn with_scope(mut self, scope: crate::Scope) -> crate::Result<Self> {
 		crate::path::signable(&scope.root)?;
 		scope.validate()?;
+		if let Some(parent) = self.scope()
+			&& !parent.covers(
+				&scope.root,
+				&scope.publish,
+				&scope.subscribe,
+				&scope.push,
+				&scope.listen,
+			) {
+			return Err(crate::Error::ScopeExceeded);
+		}
 		self.jwk.scope = Some(scope);
 		Ok(self)
 	}

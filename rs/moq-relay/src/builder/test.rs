@@ -107,7 +107,10 @@ fn a_hook_without_its_listener_is_refused() {
 			relay.with_listen_client_auth(ClientAuth::Any { require: true })
 		}),
 	];
+	let mut headless = Config::default();
+	headless.listen.config.enabled = Some(false);
 	for (name, set) in listen {
+		refused(set(headless.clone().into()), &[name, "--listen"]);
 		let mut config = Config::default();
 		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.listen.config.tcp.tls = Some(false);
@@ -117,6 +120,19 @@ fn a_hook_without_its_listener_is_refused() {
 		set(config.into()).resolve().unwrap();
 		set(quic().into()).resolve().unwrap();
 	}
+
+	let cids = moq_tokio::quic::Cids::new(|_, _| Arc::new(moq_tokio::quic::RandomConnectionIdGenerator::default()));
+	refused(
+		Relay::builder(headless.clone()).with_listen_cids(cids.clone()),
+		&["with_listen_cids"],
+	);
+	#[cfg(target_os = "linux")]
+	refused(
+		Relay::builder(headless)
+			.with_quic_worker_sockets(vec![udp()])
+			.with_listen_cids(cids),
+		&["runtime.workers", "listen.enabled"],
+	);
 
 	let provider = moq_tokio::crypto::provider();
 	refused(
@@ -397,6 +413,21 @@ fn worker_sockets_set_the_worker_count() {
 		relay(Workers::Auto, 2).with_listen_cids(cids()).with_quic_socket(udp()),
 		&["with_quic_socket", "with_quic_worker_sockets"],
 	);
+}
+
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn headless_https_can_use_a_resolver() {
+	let mut config = Config::default();
+	config.listen.config.enabled = Some(false);
+	config.web.https.listen = Some("127.0.0.1:0".parse().unwrap());
+	let relay = Relay::builder(config)
+		.with_https_resolver(Arc::new(NoCertificate))
+		.load()
+		.await
+		.unwrap();
+	assert!(relay.web_addrs().https.is_some());
+	assert!(relay.quic_addr().is_none());
 }
 
 #[cfg(feature = "web")]

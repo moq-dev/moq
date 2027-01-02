@@ -93,8 +93,8 @@ BUILD_TARGET="$HOST_TARGET"
 [[ "$HOST_TARGET" == "x86_64-pc-windows-msvc" ]] && BUILD_TARGET=x86_64-pc-windows-gnu
 echo "go stage: building moq-ffi for $BUILD_TARGET..." >&2
 # The shared default build (.cargo/config.toml), whose `openh264` the tests rely on.
-# Cargo resolves the alias, and a relative CARGO_TARGET_DIR, from the working
-# directory, so the build and the metadata below both run in the workspace.
+# Cargo resolves a relative CARGO_TARGET_DIR from the working directory, so the
+# build and the metadata below both run in the workspace.
 cd "$WORKSPACE_DIR"
 BUILD_ARGS=()
 [[ "$BUILD_TARGET" != "$HOST_TARGET" ]] && BUILD_ARGS+=(--target "$BUILD_TARGET")
@@ -114,7 +114,7 @@ if [[ "$BUILD_TARGET" == "x86_64-pc-windows-gnu" ]]; then
     export CC_x86_64_pc_windows_gnu="$MINGW_CC"
     export CXX_x86_64_pc_windows_gnu="${MINGW_CC/gcc/g++}"
 fi
-cargo build-ffi ${CARGO_PROFILE[@]+"${CARGO_PROFILE[@]}"} ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} >&2
+bash "$WORKSPACE_DIR/sh/build-ffi.sh" ${CARGO_PROFILE[@]+"${CARGO_PROFILE[@]}"} ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} >&2
 
 TARGET_BASE=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE_DIR/Cargo.toml" --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')

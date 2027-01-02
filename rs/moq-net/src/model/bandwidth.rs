@@ -8,9 +8,8 @@
 //! an [Allocator] rather than each targeting the whole thing. How a sender then
 //! *follows* its share is shared media policy: see `moq_mux::rate`.
 //!
-//! The same reservations set the connection's probe target: their ceilings summed,
-//! which the session hands to its transport's [`Probe`](crate::transport::Probe) so
-//! the estimate can rise to fund them.
+//! The session asks its transport's [`Probe`](crate::transport::Probe) for enough
+//! bandwidth to fund all reservations plus room for overhead and bursts.
 //!
 //! The receive direction mirrors it: [Viewers] divides the receive estimate among the
 //! broadcasts watched over one connection, and their ceilings summed are the PROBE
@@ -36,9 +35,12 @@ pub use kixel_net::{
 	bandwidth::{Cap, Limit},
 };
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct State {
 	bitrate: Option<Rate>,
+	/// A session without a probe sender cannot use another session's probes.
+	/// On equal estimates prefer the one that can spend the full budget.
+	unprobed: bool,
 }
 
 /// Produces bandwidth estimates, notifying consumers when the value changes.
@@ -52,6 +54,16 @@ impl Producer {
 	pub fn new() -> Self {
 		Self {
 			state: kio::Producer::default(),
+		}
+	}
+
+	/// Keep the transport's capability with its estimate across adoption.
+	pub(crate) fn for_session(probes: bool) -> Self {
+		Self {
+			state: kio::Producer::new(State {
+				bitrate: None,
+				unprobed: !probes,
+			}),
 		}
 	}
 
@@ -164,16 +176,19 @@ impl Weak {
 /// Every sender on a connection reads the same estimate, so N senders each
 /// targeting all of it oversubscribe the uplink N times over. Register a track
 /// here and it gets a [`Consumer`] reporting only its own slice, so the slices
-/// sum to the estimate instead of each matching it.
+/// fit within the estimate. While the session supplying the estimate probes, the
+/// allocator divides 80% of the estimate, leaving room for overhead and bursts.
+/// Without probing it divides the full estimate, since sending less could keep
+/// an application-limited estimate from ever rising.
 ///
 /// Advisory, not enforced. A track that ignores its slice, or can't follow it at
 /// all (PCM audio has a fixed bitrate), still sends what it sends; the transport
 /// sheds the excess by dropping groups. Rate estimation isn't exact enough
 /// for the difference to be worth policing.
 ///
-/// The reservations also set the session's probe target: the sum of every live
-/// reservation's ceiling, demanded or not, so a sender that stopped for lack of
-/// bandwidth keeps asking the connection for its room. A session probes for its own
+/// The default probe target is the sum of all live ceilings divided by 0.8,
+/// rounded up so every track can reach its ceiling. Idle tracks count too, so a
+/// stopped sender can recover. A session probes for its own
 /// allocator, so take it from [`Session::allocator`](crate::Session::allocator) rather
 /// than building one: an allocator from [`new`](Self::new) divides an estimate but
 /// probes for nothing.
@@ -238,12 +253,12 @@ struct Adopters {
 	estimate: Producer,
 	/// Each counted session's estimate, ordered so the one to divide is last. A dialed session
 	/// without one still outranks the accepted ones, so the senders hold.
-	rates: kio::Lock<BTreeSet<(Side, Option<Rate>, track::Audience)>>,
+	rates: kio::Lock<BTreeSet<(Side, State, track::Audience)>>,
 }
 
 impl Adopters {
 	/// Move `session`'s estimate from `last` to `rate`, either `None` while it does not count.
-	fn set(&self, (side, audience): (Side, track::Audience), last: Option<Option<Rate>>, rate: Option<Option<Rate>>) {
+	fn set(&self, (side, audience): (Side, track::Audience), last: Option<State>, rate: Option<State>) {
 		let mut rates = self.rates.lock();
 		if let Some(last) = last {
 			rates.remove(&(side, last, audience));
@@ -253,7 +268,12 @@ impl Adopters {
 		}
 		// Under the lock, so concurrent updates publish in the order they land. Nothing closes
 		// the producer while `self` holds it.
-		let _ = self.estimate.set(rates.last().and_then(|(_, rate, _)| *rate));
+		let best = rates.last().map(|(_, state, _)| *state).unwrap_or_default();
+		if let Ok(mut state) = self.estimate.state.write()
+			&& *state != best
+		{
+			*state = best;
+		}
 	}
 }
 
@@ -276,9 +296,9 @@ pub(crate) struct Adoption {
 	counts: bool,
 	/// The session's estimate, if its transport has one, held only while it counts: holding it
 	/// is what keeps the session sampling its transport.
-	source: Option<Consumer>,
+	source: Option<kio::Consumer<State>>,
 	/// What `adopters` counts for this session, if it does.
-	rate: Option<Option<Rate>>,
+	rate: Option<State>,
 }
 
 impl Adoption {
@@ -295,14 +315,16 @@ impl Adoption {
 			self.source = None;
 			self.set(None);
 		} else if self.source.is_none() {
-			self.source = estimate.map(Producer::consume);
+			self.source = estimate.map(|producer| producer.state.consume());
 		}
 	}
 
 	/// Count what the session last sampled.
 	pub(crate) fn publish(&mut self) {
 		if self.counts {
-			self.set(Some(self.source.as_ref().and_then(Consumer::peek)));
+			self.set(Some(
+				self.source.as_ref().map(|source| *source.read()).unwrap_or_default(),
+			));
 		}
 	}
 
@@ -330,10 +352,10 @@ impl Adoption {
 			.any(|track| track.poll_state_in(Some(self.session.1), waiter) == track::DemandState::Active)
 	}
 
-	fn set(&mut self, rate: Option<Option<Rate>>) {
+	fn set(&mut self, rate: Option<State>) {
 		let last = std::mem::replace(&mut self.rate, rate);
 		if last != rate {
-			tracing::trace!(session = ?self.session, rate = ?rate.flatten(), "adopted send estimate");
+			tracing::trace!(session = ?self.session, ?rate, "adopted send estimate");
 			self.adopters.set(self.session, last, rate);
 		}
 	}
@@ -390,7 +412,9 @@ impl Divider {
 		let Ok(mut registry) = self.registry.write() else {
 			unreachable!("the divider holds its own registry producer")
 		};
-		registry.fits(target.map_or(0, |target| u128::from(target.as_bps())))?;
+		registry
+			.direction
+			.fits(target.map_or(0, |target| u128::from(target.as_bps())))?;
 		if registry.target != target {
 			registry.target = target;
 		}
@@ -461,7 +485,7 @@ impl Divider {
 			for id in closed {
 				registry.remove(id);
 			}
-			registry.fits(registry.reserved + u128::from(max.as_bps()))?;
+			registry.direction.fits(registry.reserved + u128::from(max.as_bps()))?;
 
 			let id = registry.next_id;
 			registry.next_id += 1;
@@ -597,7 +621,8 @@ impl Allocator {
 		})
 	}
 
-	/// Probe up to `target` instead of the sum of the reservations, or `None` to follow them again.
+	/// Probe up to `target` as given, or pass `None` to follow the reservations again.
+	/// A zero target also restores the full estimate for division among the tracks.
 	///
 	/// The override covers these reservations only: `Some(Rate::ZERO)` stops probing for
 	/// them, but a session still probes up to the PROBE target its peer sends, since it
@@ -803,7 +828,7 @@ impl Claim {
 		let registry = &mut *registry;
 		if let Some(entry) = registry.entries.get_mut(&self.share.id) {
 			let reserved = registry.reserved - u128::from(entry.max.as_bps()) + u128::from(max.as_bps());
-			within(registry.limit, reserved)?;
+			registry.direction.fits(reserved)?;
 			registry.reserved = reserved;
 			registry.generation += 1;
 			entry.max = max;
@@ -1019,7 +1044,7 @@ impl Default for Viewers {
 	fn default() -> Self {
 		let registry = Divider::unlimited();
 		if let Ok(mut state) = registry.registry.write() {
-			state.limit = Some(Self::MAX_TARGET);
+			state.direction = Direction::Receive;
 		}
 		Self {
 			registry,
@@ -1075,7 +1100,25 @@ impl Viewer {
 	}
 }
 
-/// Every track registered with one [`Allocator`].
+/// Only a receive target goes on the wire. Viewers already account for headroom
+/// when choosing their ceilings and renditions.
+#[derive(Default, PartialEq, Eq)]
+enum Direction {
+	#[default]
+	Send,
+	Receive,
+}
+
+impl Direction {
+	fn fits(&self, total: u128) -> Result<()> {
+		if *self == Self::Receive && total > u128::from(Viewers::MAX_TARGET.as_bps()) {
+			return Err(Error::BoundsExceeded(BoundsExceeded));
+		}
+		Ok(())
+	}
+}
+
+/// Every claim registered with one [`Allocator`] or [`Viewers`].
 #[derive(Default)]
 struct Registry {
 	/// Keyed by registration order, which a [`Plan`] keeps as its tie-break.
@@ -1086,8 +1129,7 @@ struct Registry {
 	reserved: u128,
 	/// The application's override of `reserved` as the probe target.
 	target: Option<Rate>,
-	/// The most `reserved` and `target` may each be, or `None` for no limit.
-	limit: Option<Rate>,
+	direction: Direction,
 	/// How many sessions probe for these reservations, each through its [`Target`].
 	probes: usize,
 	/// The audience whose subscriptions gate the claims, once a session serves them, or
@@ -1109,23 +1151,29 @@ impl Registry {
 		}
 	}
 
-	/// Refuse `total` when it is above the registry's limit.
-	fn fits(&self, total: u128) -> Result<()> {
-		within(self.limit, total)
-	}
-
-	/// What the session probes up to.
+	/// Round up so dividing the resulting estimate funds every ceiling.
 	fn target(&self) -> Rate {
-		self.target
-			.unwrap_or_else(|| Rate::from_bps(u64::try_from(self.reserved).unwrap_or(u64::MAX)))
+		self.target.unwrap_or_else(|| {
+			let target = match self.direction {
+				Direction::Send => self.reserved.saturating_mul(5).div_ceil(4),
+				Direction::Receive => self.reserved,
+			};
+			Rate::from_bps(u64::try_from(target).unwrap_or(u64::MAX))
+		})
 	}
-}
 
-/// Refuse `total` when it is above `limit`.
-fn within(limit: Option<Rate>, total: u128) -> Result<()> {
-	match limit {
-		Some(limit) if total > u128::from(limit.as_bps()) => Err(Error::BoundsExceeded(BoundsExceeded)),
-		_ => Ok(()),
+	fn probed(&self) -> bool {
+		self.probes > 0 && self.target() > Rate::ZERO
+	}
+
+	/// Only a probing transport can raise an application-limited estimate.
+	fn budget(&self, sample: State) -> Rate {
+		let estimate = sample.bitrate.unwrap_or(Rate::ZERO);
+		if self.direction == Direction::Send && !sample.unprobed && self.probed() {
+			Rate::from_bps((u128::from(estimate.as_bps()) * 4 / 5) as u64)
+		} else {
+			estimate
+		}
 	}
 }
 
@@ -1208,7 +1256,8 @@ impl Share {
 	fn grant(&self) -> Option<Rate> {
 		// Without an estimate there is nothing to divide, and whether the track is read only
 		// matters to a combined reservation, so skip planning (and watching every track's demand).
-		let estimate = self.estimate.peek()?;
+		let estimate = self.estimate.sample();
+		estimate.bitrate?;
 		self.grants
 			.slice(&self.registry, estimate, self.id)
 			.map(|slice| slice.rate)
@@ -1217,13 +1266,11 @@ impl Share {
 	/// This share's slice right now and whether its connection reads the track, `None` once
 	/// its track closed.
 	fn reading(&self) -> Option<Reading> {
-		let estimate = self.estimate.peek();
+		let estimate = self.estimate.sample();
 		// Divided over nothing without an estimate, which still says whether the track is read.
-		let slice = self
-			.grants
-			.slice(&self.registry, estimate.unwrap_or(Rate::ZERO), self.id)?;
+		let slice = self.grants.slice(&self.registry, estimate, self.id)?;
 		Some(Reading {
-			rate: estimate.map(|_| slice.rate),
+			rate: estimate.bitrate.map(|_| slice.rate),
 			read: slice.read,
 			serving: slice.serving,
 		})
@@ -1247,8 +1294,12 @@ impl Share {
 	/// A zero target stops probing for these claims, though the session may still probe
 	/// for its peer's target.
 	fn probed(&self) -> bool {
-		let registry = self.registry.read();
-		registry.probes > 0 && registry.target() > Rate::ZERO
+		if let Inner::Whole(state) = &self.estimate.inner
+			&& state.read().unprobed
+		{
+			return false;
+		}
+		self.registry.read().probed()
 	}
 
 	/// Arm `waiter` for everything that could move this share's slice or whether a session
@@ -1346,13 +1397,18 @@ struct Grants {
 
 impl Grants {
 	/// `id`'s slice of `estimate`, dividing it again only when something it depends on moved.
-	fn slice(&self, registry: &kio::Consumer<Registry>, estimate: Rate, id: u64) -> Option<Slice> {
+	fn slice(&self, registry: &kio::Consumer<Registry>, estimate: State, id: u64) -> Option<Slice> {
 		let mut plan = self.plan.lock();
 		// Read before the tracks are, so a move while they are read invalidates this plan.
 		let epoch = self.watch.epoch.load(Ordering::SeqCst);
-		let generation = registry.read().generation;
+		let registry = registry.read();
+		let generation = registry.generation;
+		// Cache the usable budget so probe and override changes re-divide even
+		// when the raw estimate stays put, without re-sorting the claims.
+		let estimate = registry.budget(estimate);
 		match plan.as_mut() {
 			Some(current) if current.generation == generation && current.epoch == epoch => {
+				drop(registry);
 				if current.estimate != estimate {
 					current.divide(estimate);
 				}
@@ -1438,10 +1494,9 @@ struct Plan {
 impl Plan {
 	/// Read every entry and its track's demand, watching each for the next move, and
 	/// divide `estimate` among them.
-	fn new(registry: &kio::Consumer<Registry>, watch: &Arc<Watch>, estimate: Rate, epoch: u64) -> Self {
+	fn new(registry: kio::Ref<'_, Registry>, watch: &Arc<Watch>, estimate: Rate, epoch: u64) -> Self {
 		// Snapshot the registry so the tracks can be read without holding its lock.
 		let (generation, audience, claims) = {
-			let registry = registry.read();
 			let claims: Vec<(Want, Option<track::Demand>)> = registry
 				.entries
 				.iter()
@@ -1456,6 +1511,7 @@ impl Plan {
 				.collect();
 			(registry.generation, registry.audience, claims)
 		};
+		drop(registry);
 
 		let waiter = kio::Waiter::new(Waker::from(watch.clone()));
 		let entries = claims
@@ -1627,8 +1683,13 @@ impl Consumer {
 
 	/// Get the current bandwidth estimate synchronously.
 	pub fn peek(&self) -> Option<Rate> {
-		match &self.inner {
-			Inner::Whole(state) => state.read().bitrate,
+		self.sample().bitrate
+	}
+
+	/// Read the estimate and its transport capability in one snapshot.
+	fn sample(&self) -> State {
+		let bitrate = match &self.inner {
+			Inner::Whole(state) => return *state.read(),
 			Inner::Share(share) => share.grant(),
 			Inner::Lowest(shares) => {
 				let mut lowest = Lowest::default();
@@ -1638,6 +1699,10 @@ impl Consumer {
 				lowest.rate()
 			}
 			Inner::Unavailable => None,
+		};
+		State {
+			bitrate,
+			unprobed: false,
 		}
 	}
 

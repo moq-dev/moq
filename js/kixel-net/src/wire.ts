@@ -384,6 +384,8 @@ export interface Probe {
 	bitrate?: number;
 	/** The smoothed round trip. */
 	rtt?: Duration;
+	/** The minimum measured round trip over the last 60 seconds. */
+	minRtt?: Duration;
 }
 
 /** A varint as a number, which past 2^53 is one no measurement tells apart from it. */
@@ -394,12 +396,24 @@ function saturate(value: bigint): number {
 export function decodeProbe(body: Decoder): Probe {
 	const bitrate = saturate(body.varint());
 	const rtt = saturate(body.varint());
+	const minRtt = body.varint();
 	body.finish();
-	return { bitrate: bitrate || undefined, rtt: rtt ? Duration.millis(rtt) : undefined };
+	return {
+		bitrate: bitrate || undefined,
+		rtt: rtt ? Duration.millis(rtt) : undefined,
+		minRtt: minRtt ? Duration.millis(saturate(minRtt - 1n)) : undefined,
+	};
 }
 
-export function encodeProbe(probe: { bitrate: number }): Uint8Array {
-	return message(new Encoder().varint(probe.bitrate).varint(0));
+export function encodeProbe(probe: Probe): Uint8Array {
+	const rtt = probe.rtt ? Math.max(1, Math.floor(probe.rtt.asMillis())) : 0;
+	const minRtt = probe.minRtt ? BigInt(Math.floor(probe.minRtt.asMillis())) + 1n : 0n;
+	return message(
+		new Encoder()
+			.varint(probe.bitrate ?? 0)
+			.varint(rtt)
+			.varint(minRtt),
+	);
 }
 
 /** GOAWAY: the sender closes the link soon. */

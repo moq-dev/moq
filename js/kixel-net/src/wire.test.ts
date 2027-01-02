@@ -133,9 +133,18 @@ test("AUTH and its replies", () => {
 });
 
 test("PROBE and GOAWAY", () => {
-	expect(encodeProbe({ bitrate: 100 })).toEqual(bytes(2, 100, 0));
-	expect(decodeProbe(body(100, 20))).toEqual({ bitrate: 100, rtt: Duration.millis(20) });
-	expect(decodeProbe(body(0, 0))).toEqual({});
+	expect(encodeProbe({ bitrate: 100 })).toEqual(bytes(3, 100, 0, 0));
+	for (const [minRtt, wire] of [
+		[undefined, 0],
+		[Duration.ZERO, 1],
+		[Duration.millis(15), 16],
+	] as const) {
+		const report = { bitrate: 100, rtt: Duration.millis(20), minRtt };
+		expect(encodeProbe(report)).toEqual(bytes(3, 100, 20, wire));
+		expect(decodeProbe(body(100, 20, wire))).toEqual(report);
+	}
+	expect(decodeProbe(body(0, 0, 0))).toEqual({});
+	violates(() => decodeProbe(body(100, 20)));
 	expect(encodeGoaway()).toEqual(bytes(2, 0, 0));
 	expect(encodeGoaway(Duration.millis(4))).toEqual(bytes(2, 0, 5));
 	expect(decodeGoaway(body(1, "u", 5))).toEqual({ uri: "u", timeout: Duration.millis(4) });

@@ -18,8 +18,10 @@ const PUBLISHER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv
 const ESTIMATE: Rate = Rate::from_mbps(2);
 /// Each track's ceiling, above the estimate so the division alone sets each slice.
 const CEILING: Rate = Rate::from_mbps(4);
-/// Each of two demanded tracks' even split of [`ESTIMATE`].
-const HALF: Rate = Rate::from_mbps(1);
+/// KBR probes, leaving 20% of the estimate for overhead and bursts.
+const BUDGET: Rate = Rate::from_kbps(1_600);
+/// Each of two demanded tracks' even split of [`BUDGET`].
+const HALF: Rate = Rate::from_kbps(800);
 
 #[test]
 fn a_local_reader_claims_no_bandwidth() {
@@ -100,14 +102,14 @@ async fn run(version: Version) {
 	);
 	assert_eq!(
 		watched_share.rate(),
-		Some(ESTIMATE),
+		Some(BUDGET),
 		"{version}: the recorder claims nothing from the other track"
 	);
 
 	// A viewer on the relay reads the watched track over the connection, and takes it all.
 	let remote = relay.consume().request("live", None).await.unwrap();
 	let _viewer = remote.track("watched").unwrap().subscribe(None).await.unwrap();
-	settle(watched_share.consume(), ESTIMATE).await;
+	settle(watched_share.consume(), BUDGET).await;
 	assert_eq!(
 		recorded_share.rate(),
 		Some(HALF),

@@ -9,8 +9,15 @@ Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment
 
 ## \[listen]
 
+The public QUIC listener defaults to `listen.bind = "[::]:443"`. To serve only TCP or Unix sockets, set their binds and omit `listen.bind`.
+
+For a relay that only dials peers or accepts them on `cluster.listen`, set `listen.enabled = false` (`--listen-enabled=false` or `MOQ_LISTEN_ENABLED=false`). This disables public QUIC, TCP and Unix sockets. Omit public binds, TLS and routing settings. Leave `runtime.workers` on `"auto"` or `"shared"`. LAN discovery needs a public QUIC port.
+
+Cluster and web listeners remain independent. Supply their own certificates for cluster mTLS or HTTPS. A cluster listener still uses `listen.version`, `listen.timeout` and the optional `listen.reset.secret`.
+
 ```toml
 [listen]
+enabled = true
 bind = "[::]:443"                    # QUIC (UDP). Omit for a stream-only relay.
 # version = ["moq-lite-07"]          # Restrict accepted protocol versions.
 timeout = "30s"                      # Handshake + auth deadline, also closing HTTP connections that make no progress ("none" waits forever).

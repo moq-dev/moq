@@ -81,7 +81,7 @@ impl Server {
 	/// Share `allocator`'s reservations with every session this server accepts.
 	///
 	/// The accepting mirror of [`Client::with_allocator`](crate::Client::with_allocator):
-	/// each session probes for what the reservations add up to, and its
+	/// each session probes for the reservations plus headroom, and its
 	/// [`Session::allocator`](crate::Session::allocator) reserves into the same registry.
 	/// An [`unlimited`](crate::bandwidth::Allocator::unlimited) one follows the best of the
 	/// sessions reading its reserved tracks. Without one, each session starts an empty
