@@ -299,7 +299,7 @@ impl Connection {
 
 	/// Minimum QX_PING round trip over the last 60 seconds, once a probe is answered.
 	pub fn min_rtt(&self) -> Option<Duration> {
-		self.timer.rtt_window.min_rtt()
+		self.timer.rtt_window.min_rtt_at(self.timer.last_seen())
 	}
 
 	/// Process one record's frames, or one frame on draft-00
@@ -450,6 +450,7 @@ impl Connection {
 			return;
 		}
 		let due = self.timer.poll(now);
+		self.timer.rtt_window.expire(now);
 		if due.handshake {
 			debug!("qmux handshake timed out");
 			self.lost(ConnectionError::HandshakeTimeout);

@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
+import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { explore } from "../../common/bfs.ts";
 import { afterDial } from "../../net/src/connection/goaway.ts";
 import { SessionCode, SessionError } from "../../net/src/error.ts";
 import { choose as audio } from "./audio/selection.ts";
-import { audioStalled, hasTail, status, videoBuffering, videoEnabled } from "./flow.ts";
+import { audioStalled, hasTail, PlaybackHealth, status, videoBuffering, videoEnabled } from "./flow.ts";
 import { playerState } from "./state.ts";
 import { isWaiting } from "./ui/status.ts";
 import { enabledRenditions, choose as video } from "./video/selection.ts";
@@ -173,4 +175,43 @@ test("catalog replacement, explicit overrides and rate changes select only enabl
 			).toBe(s.pin && !s.muted ? "fr" : "en");
 		},
 	});
+});
+
+test("PlaybackHealth(30) rejects multi-second stalls and clears observed cadence on reset", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	try {
+		for (const stepMs of [2_500, 4_900]) {
+			const health = new PlaybackHealth(30);
+			expect(health.advance(0)).toBe(false);
+			await clock.advance(Duration.millis(stepMs));
+			expect(health.advance(stepMs * 1000)).toBe(false);
+			await clock.advance(Duration.millis(stepMs));
+			expect(health.advance(2 * stepMs * 1000)).toBe(false);
+		}
+
+		// A stall reset must clear #observed so the stalled step cannot widen the next cadence window.
+		const health = new PlaybackHealth(30);
+		expect(health.advance(0)).toBe(false);
+		await clock.advance(Duration.millis(33));
+		expect(health.advance(33_000)).toBe(false);
+		// 3s stall triggers a reset at 3.033s.
+		await clock.advance(Duration.millis(3_000));
+		expect(health.advance(3_033_000)).toBe(false);
+		// If #observed still held 3s, 2.5s steps after reset would appear valid and recover at 8.033s.
+		await clock.advance(Duration.millis(2_500));
+		expect(health.advance(5_533_000)).toBe(false);
+		await clock.advance(Duration.millis(2_500));
+		expect(health.advance(8_033_000)).toBe(false);
+
+		// Undeclared ~1 fps video with slight timestamp jitter (1.001 s) still recovers after 5 s.
+		const slow = new PlaybackHealth("auto");
+		expect(slow.advance(0)).toBe(false);
+		for (let i = 1; i <= 5; i++) {
+			await clock.advance(Duration.millis(1_001));
+			expect(slow.advance(i * 1_001_000)).toBe(i === 5);
+		}
+	} finally {
+		installed.close();
+	}
 });

@@ -81,7 +81,26 @@ impl Backoff {
 			track: None,
 		});
 		entry.promoted_at = Some(now);
+		entry.headroom_since = None;
 		entry.descending = false;
+	}
+
+	fn is_protected(entry: &BackoffEntry, now: kio::clock::Instant, active: bool) -> bool {
+		active
+			|| entry
+				.promoted_at
+				.is_some_and(|at| entry.descending || now.saturating_duration_since(at) < BACKOFF_STABLE)
+	}
+
+	fn reset_entry(&mut self, name: &str) {
+		let Some(entry) = self.entries.get_mut(name) else {
+			return;
+		};
+		entry.failures = 0;
+		entry.headroom_since = None;
+		if entry.promoted_at.is_none() {
+			self.entries.remove(name);
+		}
 	}
 
 	pub(crate) fn promoted_track(&mut self, name: impl Into<String>, track: Track, now: kio::clock::Instant) {
@@ -115,8 +134,14 @@ impl Backoff {
 	}
 
 	/// Update continuous headroom for a failed rendition, clearing it on any dip.
-	/// Returns whether the exponent reset window has elapsed and removed the entry.
-	pub(crate) fn observe_headroom(&mut self, name: &str, now: kio::clock::Instant, headroom: bool) -> bool {
+	/// Returns whether the exponent reset window has elapsed and cleared its failures.
+	pub(crate) fn observe_headroom(
+		&mut self,
+		name: &str,
+		now: kio::clock::Instant,
+		headroom: bool,
+		active: bool,
+	) -> bool {
 		let Some(entry) = self.entries.get_mut(name) else {
 			return false;
 		};
@@ -127,16 +152,24 @@ impl Backoff {
 			entry.headroom_since = None;
 			return false;
 		}
+		if entry
+			.promoted_at
+			.is_some_and(|at| entry.descending || now.saturating_duration_since(at) < BACKOFF_STABLE)
+		{
+			return false;
+		}
 		let since = *entry.headroom_since.get_or_insert(now);
-		if now.saturating_duration_since(since) >= Self::duration(entry.failures).saturating_add(BACKOFF_RESET) {
-			self.entries.remove(name);
+		let should_reset = !Self::is_protected(entry, now, active)
+			&& now.saturating_duration_since(since) >= Self::duration(entry.failures).saturating_add(BACKOFF_RESET);
+		if should_reset {
+			self.reset_entry(name);
 			return true;
 		}
 		false
 	}
 
 	/// Whether a candidate may be retried. `headroom` must use the inclusive, margin-adjusted fit.
-	pub(crate) fn permits(&mut self, name: &str, now: kio::clock::Instant, headroom: bool) -> bool {
+	pub(crate) fn permits(&mut self, name: &str, now: kio::clock::Instant, headroom: bool, active: bool) -> bool {
 		let Some(entry) = self.entries.get_mut(name) else {
 			return true;
 		};
@@ -151,12 +184,15 @@ impl Backoff {
 		}
 		let since = *entry.headroom_since.get_or_insert(now);
 		let cooldown = Self::duration(entry.failures);
-		if now.saturating_duration_since(since) >= cooldown.saturating_add(BACKOFF_RESET) {
-			self.entries.remove(name);
+		let should_reset = !Self::is_protected(entry, now, active)
+			&& now.saturating_duration_since(since) >= cooldown.saturating_add(BACKOFF_RESET);
+		let ready = now.saturating_duration_since(since) >= cooldown;
+		if should_reset {
+			self.reset_entry(name);
 			return true;
 		}
 		// One retry per failure after continuous headroom for the current cooldown.
-		now.saturating_duration_since(since) >= cooldown
+		ready
 	}
 
 	/// Bandwidth is replacing the rendition playing, charged by [`Backoff::leave`] only once it does.
@@ -201,6 +237,7 @@ impl Backoff {
 	pub(crate) fn deadline(&self, evaluated: kio::clock::Instant) -> Option<kio::clock::Instant> {
 		self.entries
 			.values()
+			.filter(|entry| entry.failures > 0)
 			.flat_map(|entry| {
 				[
 					entry
@@ -439,21 +476,21 @@ mod tests {
 		let now = kio::clock::Instant::ZERO;
 		let mut backoff = Backoff::default();
 		backoff.fail("720p");
-		assert!(!backoff.permits("720p", now, true));
-		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(2)), true));
+		assert!(!backoff.permits("720p", now, true, false));
+		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(2)), true, false));
 		backoff.fail("720p");
-		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(2)), true));
-		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(4)), true));
-		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(6)), true));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(2)), true, false));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(4)), true, false));
+		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(6)), true, false));
 		backoff.fail("720p");
-		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(6)), true));
-		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(8)), false));
-		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(10)), true));
-		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(18)), true));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(6)), true, false));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(8)), false, false));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(10)), true, false));
+		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(18)), true, false));
 		backoff.fail("720p");
-		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(18)), true));
-		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(32)), true));
-		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(34)), true));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(18)), true, false));
+		assert!(!backoff.permits("720p", now.saturating_add(Duration::from_secs(32)), true, false));
+		assert!(backoff.permits("720p", now.saturating_add(Duration::from_secs(34)), true, false));
 	}
 
 	#[test]
@@ -463,10 +500,10 @@ mod tests {
 		backoff.fail("720p");
 		backoff.promoted("720p", now);
 		backoff.observe_stable("720p", now.saturating_add(BACKOFF_STABLE));
-		assert!(backoff.permits("720p", now, true));
+		assert!(backoff.permits("720p", now, true, false));
 		backoff.fail("1080p");
 		backoff.retain_tracks([("720p".to_owned(), Track::named("720p"))]);
-		assert!(backoff.permits("1080p", now, true));
+		assert!(backoff.permits("1080p", now, true, false));
 	}
 
 	#[test]
@@ -482,12 +519,12 @@ mod tests {
 		backoff.hold("1080p");
 		// It never left the screen, so playing past the window still clears its failures.
 		backoff.observe_stable("1080p", at(6));
-		assert!(backoff.permits("1080p", at(6), true));
+		assert!(backoff.permits("1080p", at(6), true, false));
 
 		backoff.promoted("1080p", at(10));
 		backoff.descend("1080p", at(13));
 		backoff.leave("1080p");
-		assert!(!backoff.permits("1080p", at(13), true));
+		assert!(!backoff.permits("1080p", at(13), true, false));
 	}
 
 	#[test]
@@ -496,12 +533,35 @@ mod tests {
 		let at = |secs| now.saturating_add(Duration::from_secs(secs));
 		let mut backoff = Backoff::default();
 		backoff.fail("1080p");
-		assert!(!backoff.observe_headroom("1080p", now, true));
+		assert!(!backoff.observe_headroom("1080p", now, true, false));
 		assert_eq!(backoff.deadline(now), Some(at(2)));
 		assert_eq!(backoff.deadline(at(1)), Some(at(2)));
 		// Evaluated at the deadline, only the exponent reset is left.
 		assert_eq!(backoff.deadline(at(2)), Some(at(14)));
 		assert_eq!(backoff.deadline(at(14)), None);
+	}
+
+	#[test]
+	fn promoted_preserves_rapid_downswitch_past_backoff_reset() {
+		let now = kio::clock::Instant::ZERO;
+		let at = |secs| now.saturating_add(Duration::from_secs(secs));
+		let mut backoff = Backoff::default();
+		backoff.fail("1080p");
+		assert!(!backoff.observe_headroom("1080p", now, true, false));
+		assert!(backoff.permits("1080p", at(2), true, false));
+		// While actively opening past BACKOFF_RESET, failures must not reset.
+		assert!(!backoff.observe_headroom("1080p", at(15), true, true));
+		assert!(backoff.permits("1080p", at(15), true, true));
+		// Promoted at t=13s (just before cooldown + BACKOFF_RESET = 14s).
+		backoff.promoted("1080p", at(13));
+		// At t=14s, promoted < BACKOFF_STABLE (6s), so headroom checks must not wipe promoted_at or failures.
+		assert!(!backoff.observe_headroom("1080p", at(14), true, false));
+		backoff.descend("1080p", at(15));
+		backoff.leave("1080p");
+		// Rapid down-switch must escalate failures to 2 (4s cooldown), not be ignored or reset to 1.
+		assert!(!backoff.permits("1080p", at(15), true, false));
+		assert!(!backoff.permits("1080p", at(18), true, false));
+		assert!(backoff.permits("1080p", at(19), true, false));
 	}
 
 	/// A landscape program ranked first, beside a lower-ranked portrait one and a square one.

@@ -1085,3 +1085,44 @@ test("closing capture while parked closes the source frame that resolved meanwhi
 
 	expect(open()).toEqual([]);
 });
+
+test("closes the source frame when timestamp restamping throws", async () => {
+	using input = frameSource();
+	clock.jump(Duration.secs(1));
+	const restampError = new Error("restamp failed");
+	using _globals = stubGlobals({
+		VideoFrame: class ThrowingRestampFrame extends Frame {
+			constructor(source: Frame | number, init?: { timestamp: number }) {
+				if (source instanceof Frame && init !== undefined) throw restampError;
+				super(source, init);
+			}
+		},
+	});
+	const capture = new Capture({ source: input.source });
+	const effect = new Effect();
+
+	try {
+		const fanout = capture.out.frames.peek() ?? (await capture.out.frames.changed());
+		if (!fanout) throw new Error("no fanout");
+		const reader = fanout.subscribe(effect).getReader();
+
+		input.push(1_000_000);
+		const first = (await clock.drive(reader.read())).value;
+		first?.close();
+
+		// A duplicate timestamp forces restamping (`timestamp !== frame.timestamp`), which throws.
+		input.push(1_000_000);
+		const error = await clock.drive(
+			reader.read().then(
+				() => undefined,
+				(err) => err,
+			),
+		);
+		expect(error).toBe(restampError);
+	} finally {
+		effect.close();
+		capture.close();
+	}
+
+	expect(open()).toEqual([]);
+});

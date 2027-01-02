@@ -3,11 +3,11 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import * as Msf from "@moq/msf";
 import type * as Moq from "@moq/net";
-import { Errors as NetError, Path, Track } from "@moq/net";
+import { Errors as NetError, Path, Time, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Readonlys, Signal, type SignalInputs } from "@moq/signals";
 import { status } from "./flow.ts";
 import { type FromBroadcast, type FromConnection, type FromOrigin, resolveFrom } from "./from.ts";
-import { historyWindow, ticksAt } from "./media.ts";
+import { historyWindow } from "./media.ts";
 import type { Origin, Sync } from "./sync.ts";
 
 type ReferencedRendition = {
@@ -349,8 +349,9 @@ export type BroadcastOutput = {
 // into "connecting" or "offline".
 type Progress = Exclude<Status, "connecting" | "offline"> | "absent";
 
-// A catalog read: the catalog, and the timeline origin it was read at when that matters.
-type Read = { catalog: Catalog.Root; origin?: Origin };
+// A catalog read: the catalog, the timeline origin it was read at when that matters, whether it
+// already reads the track's live edge, and its group key in track ticks for history reads.
+type Read = { catalog: Catalog.Root; origin?: Origin; edge?: boolean; group?: bigint };
 type Reads = AsyncGenerator<Read, void, undefined>;
 
 // One catalog encoding, read oldest first from a subscription: each snapshot and when it takes effect.
@@ -449,13 +450,56 @@ async function* readHistory(
 			return;
 		}
 		const at = Duration.micros(snapshot.at.asMicros());
-		window.open(ticksAt(at, timescale));
+		// Key the group directly from the snapshot's full-precision timestamp in track ticks so
+		// non-millisecond timescales (e.g. 90 kHz) never drift across Duration's nanosecond rounding.
+		const group = BigInt(Time.floorAt(snapshot.at, timescale));
+		window.open(group);
 		// The opening snapshot names what to subscribe at the origin, so it applies at once, as does one
 		// the clock already skipped past.
 		if (applied) await paced((wait) => sync.waitForWindow(at, wait));
 		if (signal.aborted) return;
 		applied = true;
-		yield { catalog: snapshot.value, origin };
+		yield { catalog: snapshot.value, origin, group };
+	}
+}
+
+// Probe whether a history snapshot at `group` ticks is at the track's live edge via a live
+// subscription's `answered()`, reading no group or frame. Both hang (`Catalog.SNAPSHOT` uses
+// `snapshotOnly: true`, ignoring any later delta frames in a group) and MSF carry one catalog per
+// group keyed by its start in ticks, so comparing `group` against `answered.group` is exact.
+// (`broadcast.meta()` does not expose `answered()`, so this subscribes on `track` and closes at once.)
+//
+// - `undefined` (empty track): no newer snapshot exists, so the snapshot already held is at the edge.
+// - `Position`: at the edge iff `group >= answered.group`.
+// - rejection (refused, aborted, or closed before answered): return `false` so playback never jumps
+//   to live without a vouched edge answer.
+async function probeAtEdge(
+	signal: AbortSignal,
+	track: Moq.Track.Consumer,
+	format: "hang" | "msf",
+	group: bigint,
+): Promise<boolean> {
+	if (signal.aborted) return false;
+	const subscription =
+		format === "hang"
+			? Catalog.SNAPSHOT.subscription
+			: {
+					ranges: (Track.Subscription.default().ranges ?? []).map((range) => ({
+						...range,
+						priority: Catalog.PRIORITY.catalog,
+					})),
+				};
+	const sub = track.subscribe(subscription);
+	const close = () => sub.close();
+	signal.addEventListener("abort", close, { once: true });
+	try {
+		const answered = await sub.answered();
+		return answered === undefined || group >= answered.group;
+	} catch {
+		return false;
+	} finally {
+		signal.removeEventListener("abort", close);
+		close();
 	}
 }
 
@@ -469,7 +513,7 @@ async function* readLatest(scope: Effect, track: Moq.Track.Consumer, origin?: Or
 	for (;;) {
 		const latest = await consumer.latest();
 		if (!latest) return;
-		yield { catalog: latest.value, origin };
+		yield { catalog: latest.value, origin, edge: true };
 	}
 }
 
@@ -502,7 +546,7 @@ async function* readMsf(scope: Effect, track: Moq.Track.Consumer, name: Path.Val
 		// A group that fails is that group's gap: the next one carries a whole catalog.
 		const frame = await group.readFrame().catch(() => undefined);
 		group.close();
-		if (frame) yield { catalog: await decodeMsf(frame.payload, name), origin };
+		if (frame) yield { catalog: await decodeMsf(frame.payload, name), origin, edge: true };
 	}
 }
 
@@ -571,6 +615,8 @@ export class BroadcastReader {
 	readonly #progress = new Signal<Progress>("absent");
 	// Whether the publisher finished the catalog, which it does only when it ends the broadcast.
 	readonly #finished = new Signal(false);
+	// Whether the last applied catalog snapshot already reached the track's live edge.
+	readonly #atEdge = new Signal(false);
 	readonly #manual = new Signal(false);
 
 	// A failed catalog request ends the read.
@@ -621,6 +667,8 @@ export class BroadcastReader {
 	readonly drained: Getter<boolean>;
 	/** Whether no later catalog is on its way: the publisher finished it, or the caller supplies it. @internal */
 	readonly settled: Getter<boolean>;
+	/** Whether the catalog read reached the track's live edge with no later published snapshot pending. @internal */
+	readonly atEdge: Getter<boolean> = this.#atEdge;
 
 	#signals: Effect;
 
@@ -923,6 +971,7 @@ export class BroadcastReader {
 				console.error("rejecting catalog", name, err);
 			}
 			this.#raw.set(accepted, true);
+			this.#atEdge.set(true);
 			// A catalog that does not vary along the timeline holds at every origin.
 			effect.run((inner) => {
 				const sync = inner.get(this.#in.sync);
@@ -932,6 +981,7 @@ export class BroadcastReader {
 			effect.cleanup(() => {
 				this.#raw.set(undefined, true);
 				this.#place(undefined);
+				this.#atEdge.set(false);
 			});
 			this.#progress.set(status);
 			return;
@@ -948,6 +998,7 @@ export class BroadcastReader {
 			this.#raw.set(undefined);
 			this.#place(undefined);
 			this.#finished.set(false);
+			this.#atEdge.set(false);
 		});
 
 		// The hang catalog is one snapshot per group, read via @moq/json compressed or not; MSF stays on
@@ -961,14 +1012,20 @@ export class BroadcastReader {
 		effect.run((scope) => {
 			const sync = scope.get(this.#in.sync);
 			if (!sync) {
-				scope.cleanup(() => this.#finished.set(false));
+				scope.cleanup(() => {
+					this.#finished.set(false);
+					this.#atEdge.set(false);
+				});
 				this.#readCatalog(scope, name, format, latest(scope));
 				return;
 			}
 			const origin = scope.get(sync.origin);
 			if (origin.pending) return;
 			const dvr = scope.get(sync.mode) === "dvr";
-			scope.cleanup(() => this.#finished.set(false));
+			scope.cleanup(() => {
+				this.#finished.set(false);
+				this.#atEdge.set(false);
+			});
 			const reads = dvr
 				? readHistory(scope, track, {
 						sync,
@@ -978,7 +1035,10 @@ export class BroadcastReader {
 						latest: () => latest(scope, origin),
 					})
 				: latest(scope, origin);
-			this.#readCatalog(scope, name, format, reads);
+			const probeEdge = dvr
+				? (signal: AbortSignal, group: bigint) => probeAtEdge(signal, track, format, group)
+				: undefined;
+			this.#readCatalog(scope, name, format, reads, probeEdge);
 		});
 	}
 
@@ -990,8 +1050,16 @@ export class BroadcastReader {
 
 	// Apply each catalog `reads` yields until it ends or `scope` reruns, which leaves its catalog to the
 	// read replacing it.
-	#readCatalog(scope: Effect, name: Path.Valid, format: CatalogFormat, reads: Reads): void {
+	#readCatalog(
+		scope: Effect,
+		name: Path.Valid,
+		format: CatalogFormat,
+		reads: Reads,
+		probeEdge?: (signal: AbortSignal, group: bigint) => Promise<boolean>,
+	): void {
 		const abort = scope.abort;
+		let edgeProbe: AbortController | undefined;
+		scope.cleanup(() => edgeProbe?.abort());
 		scope.spawn(async () => {
 			let status: Progress = "absent";
 			let received = false;
@@ -1010,12 +1078,30 @@ export class BroadcastReader {
 					}
 					received = true;
 					const update = next.catalog;
+					edgeProbe?.abort();
+					edgeProbe = undefined;
 
 					console.debug("received catalog", format, this.#in.name.peek(), update);
 
+					const nextStatus = catalogStatus(name, update);
 					this.#raw.set(Catalog.checkResolvable(Catalog.checkRenditions(update), name), true);
 					if (next.origin) this.#place(next.origin);
-					this.#progress.set(catalogStatus(name, update));
+					this.#atEdge.set(next.edge ?? false);
+					this.#progress.set(nextStatus);
+					if (nextStatus === "unsupported" && !next.edge && next.group !== undefined && probeEdge) {
+						const group = next.group;
+						const probe = new AbortController();
+						edgeProbe = probe;
+						const onAbort = () => probe.abort();
+						abort.addEventListener("abort", onAbort, { once: true });
+						void probeEdge(probe.signal, group)
+							.then((atEdge) => {
+								if (probe.signal.aborted || edgeProbe !== probe) return;
+								if (atEdge) this.#atEdge.set(true);
+							})
+							.catch(() => {})
+							.finally(() => abort.removeEventListener("abort", onAbort));
+					}
 				}
 			} catch (err) {
 				// The broadcast leaving, or the session carrying it, is no fault of the catalog.
@@ -1036,9 +1122,12 @@ export class BroadcastReader {
 					}
 				}
 			} finally {
+				edgeProbe?.abort();
+				edgeProbe = undefined;
 				if (!finished && !abort.aborted) {
 					this.#raw.set(undefined);
 					this.#place(undefined);
+					this.#atEdge.set(false);
 					this.#progress.set(status);
 				}
 			}

@@ -462,7 +462,14 @@ async fn a_pending_broadcast_holds_back_no_lower_rendition() {
 	let source = moq_mux::Source::new(origin.consume(), room.broadcast().consume());
 	let candidates = || vec![candidate("high", Some("./other")), candidate("low", None)];
 
-	let opened = open_first(&source, "audio", candidates(), |_, name, _, _| async move { Ok(name) }).await;
+	let opened = open_first(
+		&source,
+		"audio",
+		candidates(),
+		Arc::new(Mutex::new(Vec::new())),
+		|_, name, _, _| async move { Ok(name) },
+	)
+	.await;
 	assert_eq!(opened.ready.as_deref(), Some("low"));
 	let outranked = opened.outranked.expect("the pending rendition outranks the fallback");
 
@@ -471,12 +478,18 @@ async fn a_pending_broadcast_holds_back_no_lower_rendition() {
 	let opening = tokio::spawn({
 		let source = source.clone();
 		async move {
-			open_first(&source, "audio", candidates(), |_, name, _, _| async move {
-				if name == "low" {
-					std::future::pending::<()>().await;
-				}
-				Ok(name)
-			})
+			open_first(
+				&source,
+				"audio",
+				candidates(),
+				Arc::new(Mutex::new(Vec::new())),
+				|_, name, _, _| async move {
+					if name == "low" {
+						std::future::pending::<()>().await;
+					}
+					Ok(name)
+				},
+			)
 			.await
 		}
 	});
@@ -506,16 +519,22 @@ async fn a_landed_broadcast_still_opening_holds_back_no_lower_rendition() {
 		let source = source.clone();
 		let release = release.consume();
 		async move {
-			open_first(&source, "audio", candidates, |_, name, _, _| {
-				let release = release.clone();
-				async move {
-					match name.as_str() {
-						"high" => std::future::pending::<()>().await,
-						_ => release.closed().await,
+			open_first(
+				&source,
+				"audio",
+				candidates,
+				Arc::new(Mutex::new(Vec::new())),
+				|_, name, _, _| {
+					let release = release.clone();
+					async move {
+						match name.as_str() {
+							"high" => std::future::pending::<()>().await,
+							_ => release.closed().await,
+						}
+						Ok(name)
 					}
-					Ok(name)
-				}
-			})
+				},
+			)
 			.await
 		}
 	});

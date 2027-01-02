@@ -1182,6 +1182,126 @@ async fn a_congestion_descent_does_not_backoff_the_intermediate_rung() {
 	presenter.abort();
 }
 
+/// A slow retry still opening past BACKOFF_RESET keeps its failure count and doubles on abort.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_retry_past_backoff_reset_still_doubles_cooldown() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+	let mut sd = video(&route, &catalog, "sd", 360, Some(500_000));
+	let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let writer = tokio::spawn({
+		let gate = gate.clone();
+		async move {
+			let start = Instant::now();
+			for index in 0u64..=u64::MAX {
+				kio::clock::sleep_until(start.saturating_add(FRAME_DURATION * index as u32)).await;
+				sd.write(picture(index)).unwrap();
+				if gate.load(std::sync::atomic::Ordering::Relaxed) && index.is_multiple_of(GOP) {
+					hd.write(picture(index)).unwrap();
+				}
+			}
+		}
+	});
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("sd")).await;
+
+	// First abort -> failures = 1 (2s cooldown).
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(FRAME_DURATION).await;
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	kio::clock::sleep(FRAME_DURATION).await;
+
+	// Regain headroom, wait past cooldown (2s) + BACKOFF_RESET (12s) while hd stays stalled opening.
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(Duration::from_secs(15)).await;
+	assert!(playing("sd")(&player));
+
+	// Second abort must double the cooldown to 4s instead of resetting back to 2s.
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	kio::clock::sleep(FRAME_DURATION).await;
+	gate.store(true, std::sync::atomic::Ordering::Relaxed);
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	assert!(playing("sd")(&player));
+	until(&mut player, playing("hd")).await;
+
+	writer.abort();
+	presenter.abort();
+}
+
+/// Aborting a multi-candidate upgrade after the top candidate was rejected charges the active one.
+#[tokio::test(start_paused = true)]
+async fn aborting_a_multi_candidate_upgrade_charges_the_active_candidate() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, mut catalog) = publish(&origin);
+	let mut mid = video(&route, &catalog, "mid", 720, Some(2_000_000));
+	let mut low = video(&route, &catalog, "low", 360, Some(500_000));
+	// Top candidate fails decoder open immediately so open_first moves on to `mid`.
+	let mut unsupported = VideoConfig::new(VideoCodec::Unknown("unsupported".into()));
+	unsupported.coded_width = Some(1920);
+	unsupported.coded_height = Some(1080);
+	unsupported.bitrate = Some(4_000_000);
+	catalog
+		.mutate(
+			|c| {
+				c.video.insert("high", unsupported).unwrap();
+			},
+			None,
+		)
+		.unwrap();
+
+	let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let writer = tokio::spawn({
+		let gate = gate.clone();
+		async move {
+			let start = Instant::now();
+			for index in 0u64..=u64::MAX {
+				kio::clock::sleep_until(start.saturating_add(FRAME_DURATION * index as u32)).await;
+				low.write(picture(index)).unwrap();
+				if gate.load(std::sync::atomic::Ordering::Relaxed) && index.is_multiple_of(GOP) {
+					mid.write(picture(index)).unwrap();
+				}
+			}
+		}
+	});
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let (mut player, driver) = Player::start(
+		origin.consume(),
+		moq_net::Path::new("room").unwrap(),
+		granted(&estimate),
+		VideoAttempts::default(),
+	)
+	.unwrap();
+	tokio::spawn(driver.run());
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("low")).await;
+
+	// Upgrade sees [high, mid]: `high` is rejected immediately, leaving `mid` actively opening.
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(FRAME_DURATION).await;
+	// Drop budget to abort the upgrade while stuck on `mid`.
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	kio::clock::sleep(FRAME_DURATION).await;
+	assert!(playing("low")(&player));
+
+	// Restore budget to fund `mid` (not `high`) and let `mid` produce frames: `mid` must wait its 2s cooldown.
+	gate.store(true, std::sync::atomic::Ordering::Relaxed);
+	estimate.set(Some(Rate::from_mbps(3))).unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(playing("low")(&player));
+	until(&mut player, playing("mid")).await;
+
+	writer.abort();
+	presenter.abort();
+}
+
 /// Repicking from an unavailable top rung fails that rung and holds it back on recovery.
 #[tokio::test(start_paused = true)]
 async fn a_repicked_bandwidth_upgrade_backs_off_the_top_rung() {

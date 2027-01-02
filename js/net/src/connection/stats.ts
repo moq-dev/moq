@@ -151,6 +151,25 @@ const windows = new WeakMap<WebTransportLike, RttWindow>();
 // Transports whose `getStats()` is a stub that measures nothing.
 const stubs = new WeakSet<WebTransportLike>();
 
+function validRtt(rtt: number | undefined): rtt is number {
+	return typeof rtt === "number" && Number.isFinite(rtt) && rtt >= 0;
+}
+
+function observeRtt(quic: WebTransportLike, stats: TransportStats): TransportStats {
+	if (!validRtt(stats.smoothedRtt)) {
+		if (stats.smoothedRtt === undefined) return stats;
+		const { smoothedRtt: _, ...rest } = stats;
+		return rest;
+	}
+	let window = windows.get(quic);
+	if (!window) {
+		window = new RttWindow();
+		windows.set(quic, window);
+	}
+	const windowedRtt = window.observe(Duration.millis(stats.smoothedRtt));
+	return { ...stats, windowedRtt };
+}
+
 /**
  * Decide at setup whether `quic`'s `getStats()` measures anything. Safari's is a stub
  * whose `smoothedRtt` and counters are always 0 and whose `estimatedSendRate` is null;
@@ -162,12 +181,15 @@ const stubs = new WeakSet<WebTransportLike>();
  * @internal
  */
 export async function inspect(quic: WebTransportLike): Promise<TransportStats | undefined> {
-	const getStats = statsOf(quic);
-	if (!getStats) return;
+	const getStats = (quic as { getStats?: () => Promise<TransportStats> }).getStats;
+	if (typeof getStats !== "function" || stubs.has(quic)) return;
 	try {
-		const stats = await getStats();
-		if (stats.smoothedRtt !== 0 || stats.estimatedSendRate != null) return stats;
-		stubs.add(quic);
+		const stats = await getStats.call(quic);
+		if (stats.smoothedRtt === 0 && stats.estimatedSendRate == null) {
+			stubs.add(quic);
+			return undefined;
+		}
+		return observeRtt(quic, stats);
 	} catch {
 		// A transport that can't answer now may later; `transportStats` handles the rejection.
 	}
@@ -182,17 +204,7 @@ export async function inspect(quic: WebTransportLike): Promise<TransportStats | 
 export function statsOf(quic: WebTransportLike): (() => Promise<TransportStats>) | undefined {
 	const getStats = (quic as { getStats?: () => Promise<TransportStats> }).getStats;
 	if (typeof getStats !== "function" || stubs.has(quic)) return undefined;
-	return async () => {
-		const stats = await getStats.call(quic);
-		if (stats.smoothedRtt == null) return stats;
-		let window = windows.get(quic);
-		if (!window) {
-			window = new RttWindow();
-			windows.set(quic, window);
-		}
-		const windowedRtt = window.observe(Duration.millis(stats.smoothedRtt));
-		return { ...stats, windowedRtt };
-	};
+	return async () => observeRtt(quic, await getStats.call(quic));
 }
 
 /**
@@ -209,7 +221,7 @@ export async function transportStats(
 		const stats = await (initial ?? statsOf(quic)?.());
 		if (!stats) return {};
 		return {
-			rtt: stats.smoothedRtt !== undefined ? Duration.millis(stats.smoothedRtt) : undefined,
+			rtt: validRtt(stats.smoothedRtt) ? Duration.millis(stats.smoothedRtt) : undefined,
 			minRtt: stats.windowedRtt,
 			estimatedSendRate: stats.estimatedSendRate ?? undefined,
 			creditStalls: stats.creditStalls,

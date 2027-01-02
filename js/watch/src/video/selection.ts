@@ -234,6 +234,47 @@ export function choose(
 }
 
 /**
+ * The renditions eligible under `target`'s orientation, preference, and picture caps, before
+ * bitrate selection. Matches the pre-bitrate stages of {@link choose}.
+ */
+export function eligible(
+	section: Catalog.Video | undefined,
+	available: Record<string, Catalog.VideoConfig>,
+	target: Target | undefined,
+): Record<string, Catalog.VideoConfig> {
+	if (target?.name && Object.hasOwn(available, target.name)) return { [target.name]: available[target.name] };
+	const pool = preferredRenditions(orientedRenditions(section, available, target));
+	return Object.fromEntries(capped(Object.entries(pool), target, section?.rotation));
+}
+
+function capped(
+	entries: [string, Catalog.VideoConfig][],
+	target: Target | undefined,
+	rotation: number | undefined,
+): [string, Catalog.VideoConfig][] {
+	if (entries.length <= 1) return entries;
+
+	const caps: RenditionFilter[] = [];
+	if (target?.pixels != null) {
+		caps.push(byPixels(target.pixels));
+	}
+	if (target?.width != null || target?.height != null) {
+		caps.push(byDimensions(target.width, target.height, rotation));
+	}
+
+	if (caps.length === 0) return entries;
+	const rankings = caps.map((cap) => cap(entries));
+	const sets = rankings.map((ranking) => new Set(ranking));
+	let kept = rankings[0].filter((name) => sets.every((set) => set.has(name)));
+	if (kept.length === 0) {
+		console.warn("conflicting rendition filters, using the first ranking's preferred rendition");
+		kept = [rankings[0][0]];
+	}
+	const names = new Set(kept);
+	return entries.filter(([name]) => names.has(name));
+}
+
+/**
  * Select the best rendition: the picture caps first, then the bitrate budget among what they keep.
  *
  * Each picture cap keeps the renditions that fit it (or its single fallback), and a rendition must
@@ -253,30 +294,10 @@ function select(
 	if (entries.length === 0) return undefined;
 	if (entries.length === 1) return entries[0][0];
 
-	const caps: RenditionFilter[] = [];
-	if (target?.pixels != null) {
-		caps.push(byPixels(target.pixels));
-	}
-	if (target?.width != null || target?.height != null) {
-		caps.push(byDimensions(target.width, target.height, rotation));
-	}
-
-	let eligible = entries;
-	if (caps.length > 0) {
-		const rankings = caps.map((cap) => cap(entries));
-		const sets = rankings.map((ranking) => new Set(ranking));
-		let kept = rankings[0].filter((name) => sets.every((set) => set.has(name)));
-		if (kept.length === 0) {
-			console.warn("conflicting rendition filters, using the first ranking's preferred rendition");
-			kept = [rankings[0][0]];
-		}
-		const names = new Set(kept);
-		eligible = entries.filter(([name]) => names.has(name));
-	}
-
+	const kept = capped(entries, target, rotation);
 	if (bitrate != null) {
-		return byBitrate(bitrate, observed)(eligible)[0];
+		return byBitrate(bitrate, observed)(kept)[0];
 	}
 	// No budget: the same rank as Rust's single-rendition egresses.
-	return Catalog.Video.ranked(Object.fromEntries(eligible))[0][0];
+	return Catalog.Video.ranked(Object.fromEntries(kept))[0][0];
 }

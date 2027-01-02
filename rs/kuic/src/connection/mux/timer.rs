@@ -268,4 +268,8 @@ impl Timer {
 	pub(super) fn rtt(&self) -> Option<Duration> {
 		self.rtt
 	}
+
+	pub(super) fn last_seen(&self) -> Instant {
+		self.last_recv.max(self.send_reset).max(self.last_ping)
+	}
 }

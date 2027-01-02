@@ -561,6 +561,7 @@ impl<O: Output> Media<O> {
 								};
 								let next = Opening {
 									candidates: Arc::new(Mutex::new(candidates)),
+									active: Arc::new(Mutex::new(Vec::new())),
 									future: Box::pin(std::future::ready(next)),
 								};
 								if audio.hand_over(next)
@@ -955,6 +956,7 @@ impl<O: Output> Media<O> {
 							budget.is_some_and(|budget| {
 								config.bitrate.is_some_and(|bitrate| budget.fits(bitrate, false))
 							}),
+							video.opening().is_some_and(|opening| opening.is_active(name)),
 						);
 					}
 				}
@@ -976,8 +978,14 @@ impl<O: Output> Media<O> {
 						ranked.retain(|(name, config, _)| {
 							config.bitrate.is_none_or(|bitrate| {
 								bitrate <= running
-									|| budget
-										.is_none_or(|budget| backoff.permits(name, now, budget.fits(bitrate, false)))
+									|| budget.is_none_or(|budget| {
+										backoff.permits(
+											name,
+											now,
+											budget.fits(bitrate, false),
+											video.opening().is_some_and(|opening| opening.is_active(name)),
+										)
+									})
 							})
 						});
 					}
@@ -1003,23 +1011,16 @@ impl<O: Output> Media<O> {
 						// Back within what the rendition playing needs before its replacement was ready.
 						Some(Switch::Bandwidth) if best_track == running.as_ref() => {
 							let target = video.opening().and_then(|opening| {
-								opening
-									.candidates
-									.lock()
-									.unwrap()
-									.first()
-									.and_then(|(name, config, _)| {
-										(config
-											.bitrate
-											.zip(running_bitrate)
-											.is_some_and(|(target, running)| target > running))
-										.then(|| (name.clone(), config.bitrate))
-									})
+								opening.active_candidate().and_then(|(name, config, track)| {
+									config
+										.bitrate
+										.zip(running_bitrate)
+										.is_some_and(|(target, running)| target > running)
+										.then_some((name, track))
+								})
 							});
-							if let Some((name, Some(_))) = target
-								&& let Some(config) = snapshot.video.renditions.get(&name)
-							{
-								backoff.fail_track(name.clone(), Track::of(&source, config, &name));
+							if let Some((name, track)) = target {
+								backoff.fail_track(name, track);
 							}
 							video.give_up();
 							steered = None;
@@ -1027,9 +1028,7 @@ impl<O: Output> Media<O> {
 						// Picked again under the new budget: a pick that tries the same renditions in
 						// the same order keeps the opening it has.
 						Some(Switch::Bandwidth) => {
-							let target = video
-								.opening()
-								.and_then(|opening| opening.candidates.lock().unwrap().first().cloned());
+							let target = video.opening().and_then(|opening| opening.active_candidate());
 							if let Some((name, config, track)) = target
 								&& config.bitrate.is_some_and(|bitrate| {
 									running_bitrate.is_some_and(|running| bitrate > running)
@@ -1115,8 +1114,14 @@ impl<O: Output> Media<O> {
 						candidates.retain(|(name, config, _)| {
 							config.bitrate.is_none_or(|bitrate| {
 								bitrate <= running_bitrate
-									|| budget
-										.is_none_or(|budget| backoff.permits(name, now, budget.fits(bitrate, false)))
+									|| budget.is_none_or(|budget| {
+										backoff.permits(
+											name,
+											now,
+											budget.fits(bitrate, false),
+											video.opening().is_some_and(|opening| opening.is_active(name)),
+										)
+									})
 							})
 						});
 					}
@@ -1135,15 +1140,18 @@ impl<O: Output> Media<O> {
 						.is_none_or(|opening| !same_renditions(&opening.candidates.lock().unwrap(), &candidates))
 					{
 						// Replaces one still opening, which the newer snapshot or viewport overrides.
+						let active = Arc::new(Mutex::new(Vec::new()));
 						let future = self.open_video(
 							&source,
 							snapshot.video.clone(),
 							candidates.clone(),
+							active.clone(),
 							previous_video.clone(),
 							video.join(),
 						);
 						video.open(Opening {
 							candidates: Arc::new(Mutex::new(candidates)),
+							active,
 							future: Box::pin(future),
 						});
 					}
@@ -1176,9 +1184,11 @@ impl<O: Output> Media<O> {
 					.opening()
 					.is_none_or(|opening| !same_renditions(&opening.candidates.lock().unwrap(), &candidates))
 				{
-					let future = self.open_audio(&source, candidates.clone(), audio.join());
+					let active = Arc::new(Mutex::new(Vec::new()));
+					let future = self.open_audio(&source, candidates.clone(), active.clone(), audio.join());
 					audio.open(Opening {
 						candidates: Arc::new(Mutex::new(candidates)),
+						active,
 						future: Box::pin(future),
 					});
 				}
@@ -1202,6 +1212,7 @@ impl<O: Output> Media<O> {
 		source: &moq_mux::Source,
 		video: hang::catalog::Video,
 		mut arranged: Vec<VideoCandidate>,
+		active: Order<hang::catalog::VideoConfig>,
 		previous: Option<(Track, kio::Lock<Target>)>,
 		join: Join,
 	) -> Opened<VideoReady<O::Decoder>> {
@@ -1214,6 +1225,7 @@ impl<O: Output> Media<O> {
 			source,
 			"video",
 			arranged,
+			active,
 			|binding, name, config, reference| async move {
 				let decoder = self.output.decoder(&config).await.map_err(Refusal::Skipped)?;
 				let format = catalog::hang::Wire::try_from(&config).map_err(|err| Refusal::Skipped(err.into()))?;
@@ -1298,6 +1310,7 @@ impl<O: Output> Media<O> {
 		&self,
 		source: &moq_mux::Source,
 		mut candidates: Vec<AudioCandidate>,
+		active: Order<hang::catalog::AudioConfig>,
 		join: Join,
 	) -> Opened<AudioReady> {
 		if self.position().is_none() {
@@ -1307,6 +1320,7 @@ impl<O: Output> Media<O> {
 			source,
 			"audio",
 			candidates,
+			active,
 			|binding, name, config, reference| async move {
 				let mut decode = moq_audio::decode::Options::new();
 				// A buffered join reaches back by `delay.max`, which counts the lookahead, so a burst
@@ -1374,6 +1388,7 @@ async fn open_first<C, T, F>(
 	source: &moq_mux::Source,
 	kind: &str,
 	candidates: Vec<(String, C, Track)>,
+	active: Order<C>,
 	mut open: impl FnMut(moq_mux::Binding, String, C, Track) -> F,
 ) -> Opened<T>
 where
@@ -1388,6 +1403,14 @@ where
 		Opening,
 		Rejected,
 	}
+
+	let sync_active = |bound: &[(String, C, Track, moq_mux::Binding, Attempt)]| {
+		*active.lock().unwrap() = bound
+			.iter()
+			.filter(|(.., attempt)| *attempt == Attempt::Opening)
+			.map(|(name, config, reference, ..)| (name.clone(), config.clone(), reference.clone()))
+			.collect();
+	};
 
 	let mut rejected = Vec::new();
 	let mut reject = |name: &str, refusal: Refusal| {
@@ -1435,6 +1458,7 @@ where
 				}
 			}
 		}
+		sync_active(&bound);
 		let above = best(&bound);
 		let watching = bound[..above].iter().any(|(.., attempt)| *attempt == Attempt::Waiting);
 		if attempts.is_empty() && !watching {
@@ -1458,6 +1482,7 @@ where
 		match finished {
 			None => {}
 			Some((index, Ok(ready))) => {
+				active.lock().unwrap().clear();
 				// Dropping the attempts still opening cancels them. A better one among them has
 				// landed, so it outranks what opened, and its upgrade tries it again at once.
 				let pending: HashMap<_, _> = bound
@@ -1475,6 +1500,7 @@ where
 				let (name, .., attempt) = &mut bound[index];
 				*attempt = Attempt::Rejected;
 				reject(name, refusal);
+				sync_active(&bound);
 			}
 		}
 	}
@@ -1523,7 +1549,26 @@ type Order<C> = Arc<Mutex<Vec<(String, C, Track)>>>;
 /// same keeps it rather than starting over.
 struct Opening<'a, T: Ready> {
 	candidates: Order<T::Config>,
+	/// Candidates currently in `Attempt::Opening`, in rank order.
+	active: Order<T::Config>,
 	future: std::pin::Pin<Box<dyn Future<Output = Opened<T>> + Send + 'a>>,
+}
+
+impl<T: Ready> Opening<'_, T>
+where
+	T::Config: Clone,
+{
+	fn active_candidate(&self) -> Option<(String, T::Config, Track)> {
+		self.active.lock().unwrap().first().cloned()
+	}
+
+	fn is_active(&self, name: &str) -> bool {
+		self.active
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|(candidate, ..)| candidate == name)
+	}
 }
 
 /// A rendition opened and ready to play.

@@ -44,6 +44,7 @@ impl<R: Route> Conn<R> {
 			self.spaces.data.pending.max_data = true;
 		}
 		self.bandwidth_probe.handle_timeout(now);
+		self.paths.for_each_mut(|p| p.data.rtt_window.expire(now));
 		// The idle timeout ends every path's timers, so it goes ahead of them
 		if self.timers.is_expired(Timer::Idle, now) {
 			self.timers.stop(Timer::Idle);
