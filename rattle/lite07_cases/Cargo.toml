@@ -1,7 +1,5 @@
 # The Rust that `snek` makes of this crate's proven MIR, between endpoints of the `moq-net` that ships. `sh/rattle-rust.sh` runs
-# them. Its own workspace, so that a build of the root's needs no `snek`.
-[workspace]
-
+# them. Member of `rattle/Cargo.toml`, separate from the root workspace so root builds need no `snek`.
 [package]
 name = "rattle-lite07-cases"
 edition = "2024"
@@ -22,7 +20,3 @@ bytes = "1"
 kio = { path = "../../rs/kio", features = ["sim"] }
 moq-net = { path = "../../rs/moq-net" }
 serde_json = "1"
-
-# Share the optimized compressor with moq_host.
-[profile.dev.package.zlib-rs]
-opt-level = 3

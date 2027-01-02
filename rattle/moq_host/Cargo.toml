@@ -1,7 +1,5 @@
 # The Rust that `snek` makes of the host's proven MIR.
-# Its own workspace, so that a build of the root's needs no `snek`.
-[workspace]
-
+# Member of `rattle/Cargo.toml`, separate from the root workspace so root builds need no `snek`.
 [package]
 name = "rattle-moq-host"
 edition = "2024"
@@ -25,11 +23,3 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 [target.'cfg(not(miri))'.dev-dependencies]
 kio = { path = "../../rs/kio", features = ["sim"] }
 moq-net = { path = "../../rs/moq-net" }
-
-# A test deflates tens of megabytes.
-[profile.dev.package.zlib-rs]
-opt-level = 3
-
-# Speed up repeated replays while retaining debug assertions and overflow checks.
-[profile.dev.package.rattle-moq-host]
-opt-level = 1

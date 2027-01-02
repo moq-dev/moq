@@ -38,10 +38,15 @@ pub fn emit() {
 	if matches!(env::var("OPT_LEVEL").unwrap().as_str(), "s" | "z") {
 		command.arg("--size");
 	}
-	let status = command.status().expect("can't run snek rs emit");
+	// Capture stdout so `snek rs emit`'s `wrote <OUT_DIR>/generated` status line does not
+	// leak checkout- or target-dir-specific paths into Cargo's build-script `output` file.
+	let output = command.output().expect("can't run snek rs emit");
 	assert!(
-		status.success(),
-		"snek rs emit failed with {status}. If the MIR is missing, run `snek fetch {name}`"
+		output.status.success(),
+		"snek rs emit failed with {}: {}{}. If the MIR is missing, run `snek fetch {name}`",
+		output.status,
+		String::from_utf8_lossy(&output.stdout),
+		String::from_utf8_lossy(&output.stderr),
 	);
 }
 

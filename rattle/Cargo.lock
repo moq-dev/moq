@@ -264,6 +264,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inventory"
+version = "0.3.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -305,6 +314,15 @@ dependencies = [
  "serde",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "klaw"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9146007611527ed370dc6240802550d460e25c578a1429c486668aba5eec57f"
+dependencies = [
+ "hashbrown",
 ]
 
 [[package]]
@@ -457,8 +475,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
 
 [[package]]
+name = "rattle-bridge-cases"
+version = "0.0.0"
+dependencies = [
+ "klaw",
+ "rattle-harness-build",
+]
+
+[[package]]
+name = "rattle-cache-cases"
+version = "0.0.0"
+dependencies = [
+ "klaw",
+ "rattle-harness-build",
+]
+
+[[package]]
 name = "rattle-harness-build"
 version = "0.0.0"
+
+[[package]]
+name = "rattle-ietf-cases"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "klaw",
+ "rattle-harness-build",
+ "rattle-test-support",
+]
 
 [[package]]
 name = "rattle-lite07-cases"
@@ -470,6 +514,51 @@ dependencies = [
  "rattle-harness-build",
  "rattle-test-support",
  "serde_json",
+]
+
+[[package]]
+name = "rattle-lite08-cases"
+version = "0.0.0"
+dependencies = [
+ "klaw",
+ "rattle-harness-build",
+]
+
+[[package]]
+name = "rattle-live-cases"
+version = "0.0.0"
+dependencies = [
+ "klaw",
+ "rattle-harness-build",
+ "swole",
+]
+
+[[package]]
+name = "rattle-moq-host"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "kio",
+ "moq-net",
+ "rattle-harness-build",
+ "rattle-test-support",
+]
+
+[[package]]
+name = "rattle-parity"
+version = "0.0.0"
+dependencies = [
+ "rangemap",
+ "rattle-harness-build",
+]
+
+[[package]]
+name = "rattle-route-cases"
+version = "0.0.0"
+dependencies = [
+ "klaw",
+ "rattle-harness-build",
 ]
 
 [[package]]
@@ -500,6 +589,12 @@ dependencies = [
  "linux-raw-sys",
  "windows-sys 0.101.0",
 ]
+
+[[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "scopeguard"
@@ -577,6 +672,25 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "swole"
+version = "0.6.1"
+source = "git+https://github.com/kixel-ai/swole?rev=a13da59cec92e62838ba4a423fc450dacda48017#a13da59cec92e62838ba4a423fc450dacda48017"
+dependencies = [
+ "inventory",
+ "swole-macros",
+]
+
+[[package]]
+name = "swole-macros"
+version = "0.6.1"
+source = "git+https://github.com/kixel-ai/swole?rev=a13da59cec92e62838ba4a423fc450dacda48017#a13da59cec92e62838ba4a423fc450dacda48017"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
 
 [[package]]
 name = "syn"

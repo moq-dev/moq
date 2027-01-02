@@ -1,0 +1,43 @@
+# Standalone Cargo workspace for the unpublished Rattle Rust harnesses and their shared helpers.
+# Separate from the root workspace so root builds need no `snek`, while keeping `rattle-harness-build`
+# and `rattle-test-support` inside the workspace so Cargo's unit metadata hashes stay checkout-independent
+# for cross-checkout `mbx` caching.
+[workspace]
+resolver = "3"
+members = [
+    "bridge_cases",
+    "cache_cases",
+    "harness-build",
+    "ietf_cases",
+    "lite07_cases",
+    "lite08_cases",
+    "live_cases",
+    "moq_host",
+    "parity",
+    "route_cases",
+    "test-support",
+]
+
+# It searches many histories, each a replay; a model hashes every state it visits.
+[profile.dev.package.klaw]
+opt-level = 3
+
+# A test deflates tens of megabytes; share the optimized compressor across harnesses.
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+# Speed up repeated replays while retaining debug assertions and overflow checks.
+[profile.dev.package.rattle-cache-cases]
+opt-level = 1
+
+[profile.dev.package.rattle-lite08-cases]
+opt-level = 1
+
+[profile.dev.package.rattle-live-cases]
+opt-level = 1
+
+[profile.dev.package.rattle-moq-host]
+opt-level = 1
+
+[profile.dev.package.rattle-route-cases]
+opt-level = 1
