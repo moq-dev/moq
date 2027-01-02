@@ -85,6 +85,11 @@ class QueryTests(unittest.TestCase):
         ):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         shutil.copytree(ROOT / "sh/dispatch.d", self.repo / "sh/dispatch.d")
+        (self.repo / "sh/rs").mkdir()
+        (self.repo / "sh/rs/select.sh").write_text(
+            '[[ "$1" == test-strict ]] || exit 2\n'
+            'if [[ "$2" == --all ]] || grep -q "^rs/moq-uring/" "$2"; then echo strict; fi\n'
+        )
         (self.repo / "sh/api-diff").mkdir()
         shutil.copy(ROOT / "sh/api-diff/additive.sh", self.repo / "sh/api-diff")
         shutil.copy(ROOT / "quest.toml", self.repo / "quest.toml")
@@ -113,6 +118,7 @@ class QueryTests(unittest.TestCase):
             "rm",
             "grep",
             "cat",
+            "cp",
             "sed",
             "tr",
             "xargs",
@@ -634,15 +640,11 @@ class QueryTests(unittest.TestCase):
             ),
             set(),
         )
-        # A file anywhere in the tree runs every phase again, even one that no
-        # pattern selects rs by: moq-net's tests run test/interop's scripts,
-        # which import js/. The second edit leaves the diff's paths as they
-        # were, so only the file's content changed.
+        # Neither new paths nor content edits outside the phase count.
         self.change("js/net/src/index.ts")
-        self.assertEqual(run(), rust_local)
         self.assertEqual(run(), set())
         self.change("js/net/src/index.ts")
-        self.assertEqual(run(), rust_local)
+        self.assertEqual(run(), set())
         # Unrelated env vars still invalidate the memo.
         self.assertEqual(run(RUSTFLAGS="-Dwarnings"), rust_local)
         self.assertEqual(run(RUSTFLAGS="-Dwarnings"), set())
@@ -650,9 +652,9 @@ class QueryTests(unittest.TestCase):
         self.change("rs/dep/src/lib.rs")
         self.assertEqual(run(), rust_local)
         self.assertEqual(run(CHECK_RERUN="1"), rust_local)
-        # CI_STRICT stays in the key, so `just ci` never reuses a non-strict
-        # `just check` pass and runs the strict-only modules too.
-        self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), rust_all)
+        # Only the lint reads CI_STRICT for this selection.
+        shared = {"rs test-changed", "rs lint-targets-changed"}
+        self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), rust_all - shared)
         # Matching CI_STRICT reuses the strict pass even when NEXTEST_PROFILE
         # (`default` vs `ci`) or action (`check` vs `ci`) differs, while other
         # nextest profiles (such as `sweep`) stay distinct and a tool upgrade
@@ -673,7 +675,72 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(run("ci", CI_STRICT="1"), {"rs test-changed"})
         self.assertEqual(run("ci", CI_STRICT="1"), set())
         self.assertEqual(run("ci", fail=True, CI_STRICT="1", CHECK_RERUN="1"), rust_all)
-        self.assertEqual(run(), rust_local)
+        self.assertEqual(run(), rust_local - {"rs lint-targets-changed"})
+
+    def test_rust_memos_follow_their_own_inputs(self):
+        self.env.pop("CI_STRICT")
+        self.env["CHECK_MODULES"] = "rs rs_lint_targets rs_doc rs_cross rs_send_depth rs_snippets rs_minimal"
+
+        def run(strict=True):
+            self.stub_ci()
+            result = subprocess.run(
+                ["bash", "sh/dispatch.sh", "ci" if strict else "check", "origin/main"],
+                cwd=self.repo,
+                env=dict(self.env, CI_STRICT="1") if strict else self.env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return set(re.findall(r"^==> (.+)$", result.stdout, re.M)) - set(
+                re.findall(r"(?:ci|check): (.+) passed on these same inputs", result.stdout)
+            )
+
+        self.change("rs/dep/src/lib.rs")
+        self.change("doc/guide.md")
+        phases = {"check " + name for name in self.env["CHECK_MODULES"].split()} | {"test rs"}
+        self.assertEqual(run(False), phases)
+        self.assertEqual(run(), {"check rs"})
+        self.change("js/net/src/index.ts")
+        self.assertEqual(run(), set())
+        (self.repo / "doc/guide.md").write_text("```rust\nbroken();\n```\n")
+        self.assertEqual(run(), {"check rs_snippets"})
+        self.change("sh/rs/reads.sh")
+        self.assertEqual(run(), phases)
+        self.git("add", ".")
+        (self.repo / "sh/rs/reads.sh").unlink()
+        self.assertEqual(run(), phases)
+        # An unstaged swap between a file and a directory still counts.
+        swapped = self.repo / "rs/dep/src/swapped"
+        self.change("rs/dep/src/swapped")
+        self.git("add", ".")
+        swapped.unlink()
+        self.change("rs/dep/src/swapped/inner.rs")
+        self.assertEqual(run(), phases)
+        self.git("add", ".")
+        shutil.rmtree(swapped)
+        self.change("rs/dep/src/swapped")
+        self.assertEqual(run(), phases)
+        self.assertEqual(run(), set())
+        # So does an edit in the second the index was written, with the size unchanged.
+        source, staged = self.repo / "rs/dep/src/lib.rs", 1_700_000_000
+        self.git("config", "core.trustctime", "false")
+        os.utime(source, (staged, staged))
+        self.git("add", ".")
+        os.utime(self.repo / ".git/index", (staged, staged))
+        self.assertEqual(run(), set())
+        source.write_text("x" * source.stat().st_size)
+        os.utime(source, (staged, staged))
+        self.assertEqual(run(), phases)
+        self.change("flake.nix")
+        self.assertEqual(run(), {"check rs", "check rs_cross", "check rs_send_depth"})
+        self.change("sh/checks.sh")
+        self.assertEqual(run(), {"check rs"})
+        # moq-uring needs strict mode, but its Bun tests are opt-in.
+        self.change("rs/moq-uring/tests/identity.rs")
+        self.assertEqual(run(False), phases)
+        self.assertEqual(run(), {"check rs", "test rs"})
+        self.change("js/net/src/index.ts")
+        self.assertEqual(run(), set())
 
     def test_strict_modules_skip_local_check_unless_named_or_strict(self):
         self.stub_ci()
@@ -1141,6 +1208,7 @@ esac
             ("test/smoke/runner.py", "tooling"),
         ):
             with self.subTest(path=path):
+                existed = (self.repo / path).exists()
                 self.change(path)
                 self.stub_ci()
                 python = self.bin / "python3"
@@ -1152,7 +1220,10 @@ esac
                     text=True,
                     capture_output=True,
                 )
-                (self.repo / path).unlink()
+                if existed:
+                    self.git("restore", "--", path)
+                else:
+                    (self.repo / path).unlink()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = (self.root / "calls").read_text().splitlines()
                 selected = {name for name, call in watched.items() if any(c.startswith(call) for c in calls)}

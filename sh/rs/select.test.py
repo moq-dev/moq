@@ -966,6 +966,14 @@ class SelectTest(unittest.TestCase):
                         scope,
                         f"{crate} reads {glob} at {source}, which sh/dispatch.d/rust.sh's rs scope misses{hint}",
                     )
+        # Test memos share strict and non-strict runs only when none of the
+        # selected crates read CI_STRICT.
+        script = (ROOT / "sh/rs/select.sh").read_text()
+        registered = re.search(r"if wants '\(([^']+)\)'; then echo strict;", script).group(1)
+        files = subprocess.check_output(
+            ["git", "grep", "--untracked", "-l", "CI_STRICT", "--", "rs/*.rs"], cwd=ROOT, text=True
+        )
+        self.assertEqual(set(registered.split("|")), {path.split("/")[1] for path in files.splitlines()})
         # The lister still finds the read behind moq-dev/moq#8459.
         self.assertIn(("rs/moq-relay", "test/**/*.toml"), [(crate, glob) for crate, glob, _ in reads])
 
