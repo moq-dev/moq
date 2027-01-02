@@ -17,17 +17,20 @@ export function fixture() {
 		using _installed = clock;
 		scope.dispose();
 		// Manual forbids overlapping advances, including one made by drive.
-		await advancing;
+		// The caller observes failures while live. An interrupt rejects during teardown.
+		await advancing?.catch(() => {});
 		await advance(Duration.ZERO);
 	});
 	/** Await `work`, never resuming a test that has ended: its next step would land in another test. */
 	async function during<T>(work: PromiseLike<T>): Promise<T> {
-		await Promise.allSettled([work]);
-		if (scope.disposed) await new Promise<never>(() => {});
-		return work;
+		try {
+			return await work;
+		} finally {
+			if (scope.disposed) await new Promise<never>(() => {});
+		}
 	}
 	function track<T>(work: Promise<T>): Promise<T> {
-		advancing = Promise.allSettled([work]);
+		advancing = work;
 		return during(work);
 	}
 	function drive<T>(limit: Duration, work: PromiseLike<T>): Promise<T> {

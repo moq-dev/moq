@@ -25,6 +25,8 @@ import type { Visible } from "./video/renderer.ts";
 
 const URL_ = new URL("https://localhost:4443/");
 const LAG = 4000;
+const QUANTUM = Duration.millis(QUANTUM_MS);
+const PACKET_TIME = Duration.millis(PACKET);
 /** What a player holds of media arriving in time: a frame of each, and a codec's or a refresh's worth. */
 const LIVE = 200;
 /** How long the packet levels of the fake codec go without repeating. */
@@ -42,6 +44,8 @@ type Sample = {
 };
 
 type Options = {
+	/** Open a new audio group for each packet. */
+	single?: boolean;
 	/** The catalog `delay` of the secondary rendition. */
 	declared?: number;
 	/** How far it actually trails. */
@@ -59,7 +63,7 @@ type Options = {
 };
 
 /** A live broadcast of video and `primary` audio, whose `secondary` audio carries the same media `lag` later. */
-function live({ declared = LAG, lag = LAG, missing, latency, audioOnly, delay, timeline }: Options = {}) {
+function live({ single, declared = LAG, lag = LAG, missing, latency, audioOnly, delay, timeline }: Options = {}) {
 	const { scope, clock, advance } = fixture();
 	const device = scope.use(browser(undefined));
 	const origin = new Origin.Producer();
@@ -123,12 +127,12 @@ function live({ declared = LAG, lag = LAG, missing, latency, audioOnly, delay, t
 	let muted = false;
 	// Send each packet as it arrives. Use the publisher's normal join interval locally and
 	// keep the link's 200 ms groups, where each group costs a stream.
-	const audioGroup = latency ? 200 : JOIN.asMillis();
+	const audioGroup = latency ? 200 : single ? PACKET : JOIN.asMillis();
 	const key = (pts: number) => pts % audioGroup === 0;
 	// Everything captured up to `to`.
+	const packet = new Uint8Array([0xf8]); // 20 ms Opus TOC
 	const write = (to: number) => {
 		for (; written <= to; written += PACKET) {
-			const packet = new Uint8Array([0xf8]); // 20 ms Opus TOC
 			if (!muted) audio.primary.encode(packet, Duration.millis(written), key(written));
 			const late = written - lag;
 			if (late >= 0 && !ended && !(missing && late >= missing[0] && late < missing[1]))
@@ -146,7 +150,7 @@ function live({ declared = LAG, lag = LAG, missing, latency, audioOnly, delay, t
 	const start = async (from: number) => {
 		while (at < from) {
 			write(at);
-			await clock.advance(Duration.millis(PACKET));
+			await clock.advance(PACKET_TIME);
 			at += PACKET;
 		}
 		let viewer = origin;
@@ -173,24 +177,40 @@ function live({ declared = LAG, lag = LAG, missing, latency, audioOnly, delay, t
 		return player;
 	};
 
+	// The display refreshes at 60 Hz. Still sample what is on screen every audio quantum.
+	let refresh = 0;
 	/** Play for `duration` ms, sampling each quantum. */
 	const play = async (duration: number) => {
 		const samples: Sample[] = [];
 		const end = at + duration;
 		for (; at < end; at += QUANTUM_MS) {
 			write(at);
-			const quantum = device.quantum() ?? new Float32Array(1);
-			const level = quantum.every((sample) => sample === quantum[0]) ? quantum[0] : 0;
+			const quantum = device.quantum();
+			let level = quantum?.[0] ?? 0;
+			let silent = level === 0;
+			if (quantum) {
+				for (let i = 1; i < quantum.length; i++) {
+					if (quantum[i] !== level) {
+						level = 0;
+						silent = false;
+						break;
+					}
+				}
+			}
+			if (at >= refresh) {
+				device.refresh();
+				refresh = (Math.floor((at * 60) / 1000) + 1) * (1000 / 60);
+			}
 			// The level repeats, so place it by the live edge, which nothing sounds ahead of.
-			const place = (level: number) => at - ((((at - level) % LEVELS) + LEVELS) % LEVELS);
+			const audio = level === 0 ? undefined : at - ((((at - mediaOf(level)) % LEVELS) + LEVELS) % LEVELS);
 			samples.push({
 				at,
 				delay: defined(player).sync.out.delay.peek().asMillis(),
-				audio: level === 0 ? undefined : place(mediaOf(level)),
-				silent: quantum.every((sample) => sample === 0),
-				video: device.refresh() && defined(device.painted).timestamp / 1000,
+				audio,
+				silent,
+				video: device.painted && device.painted.timestamp / 1000,
 			});
-			await advance(Duration.millis(QUANTUM_MS));
+			await advance(QUANTUM);
 		}
 		return samples;
 	};
@@ -246,29 +266,32 @@ test("a listed delay costs a viewer of the primary rendition nothing", async () 
 	expect(player.audio.out.stats.peek()?.skips).toBe(0);
 });
 
-test("switching live into a delayed rendition and back keeps audio with the picture", async () => {
-	const room = live();
-	const player = await room.start(6000);
-	const before = await room.play(2000);
+test.each([false, true])(
+	"switching live into a delayed rendition and back keeps audio with the picture (single packet groups: %p)",
+	async (single) => {
+		const room = live({ single });
+		const player = await room.start(6000);
+		const before = await room.play(2000);
 
-	room.target.set({ name: "secondary" });
-	const into = await room.play(LAG + 1000);
-	// The clock moves back at once, and what already played is waited out rather than played again.
-	expect(into[Math.ceil(PACKET / QUANTUM_MS)].delay).toBeGreaterThanOrEqual(LAG);
-	expect(silent(into)).toBeLessThan(LAG + 2 * PACKET);
-	const late = player.audio.out.stats.peek()?.late;
-	const held = await room.play(5000);
-	steady(held, trailing(LAG));
-	expect(player.audio.out.stats.peek()?.late).toBe(late);
+		room.target.set({ name: "secondary" });
+		const into = await room.play(LAG + 1000);
+		// The clock moves back at once, and what already played is waited out rather than played again.
+		expect(into[Math.ceil(PACKET / QUANTUM_MS)].delay).toBeGreaterThanOrEqual(LAG);
+		expect(silent(into)).toBeLessThan(LAG + 2 * PACKET);
+		const late = player.audio.out.stats.peek()?.late;
+		const held = await room.play(5000);
+		steady(held, trailing(LAG));
+		expect(player.audio.out.stats.peek()?.late).toBe(late);
 
-	room.target.set({ name: "primary" });
-	const back = await room.play(3000);
-	expect(silent(back)).toBeLessThan(LIVE);
-	const after = await room.play(5000);
-	steady(after, [0, LIVE]);
-	expect(player.sync.out.delay.peek().asMillis()).toBeLessThan(LIVE);
-	forward([...before, ...into, ...held, ...back, ...after]);
-});
+		room.target.set({ name: "primary" });
+		const back = await room.play(3000);
+		expect(silent(back)).toBeLessThan(LIVE);
+		const after = await room.play(5000);
+		steady(after, [0, LIVE]);
+		expect(player.sync.out.delay.peek().asMillis()).toBeLessThan(LIVE);
+		forward([...before, ...into, ...held, ...back, ...after]);
+	},
+);
 
 test("an audio-only viewer switches into a delayed rendition and back", async () => {
 	const room = live({ audioOnly: true });

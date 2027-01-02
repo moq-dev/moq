@@ -11923,6 +11923,17 @@ export class Ordered {
 		return this.#subscriber.isSkipped(start, end);
 	}
 
+	/** Whether a previously proven skip in the buffered span could have been forgotten. @internal */
+	skipsRemoved(seen: { revision: number }, start: bigint, end: bigint): boolean | undefined {
+		const source = hooks.skipSource(this.#subscriber);
+		// A resumed subscription combines several replaceable copies, with no shared revision.
+		if (!(source instanceof DropSet)) return undefined;
+		if (seen.revision === source.revision) return false;
+		const removed = source.removedSince(seen.revision);
+		seen.revision = source.revision;
+		return !removed || removed.some((run) => run.start < end && run.end > start);
+	}
+
 	/**
 	 * Limit subsequent reads to these groups and return this reader for chaining; see
 	 * {@link Subscriber.withRange}. An ordered read never goes back, so lowering the floor

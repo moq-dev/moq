@@ -45,6 +45,12 @@ function schedule(callback: Bun.TimerHandler, delay?: number, stack?: string, ..
 	return handle;
 }
 
+// Bun can schedule a real task directly. A Manual drain needs a task boundary, but
+// opening and closing two MessagePorts per turn dominates fine-grained simulations.
+guard.drain = (ready) => {
+	setImmediate(ready);
+};
+
 guard.schedule = schedule;
 globalThis.setTimeout = ((callback: Bun.TimerHandler, delay?: number, ...args: unknown[]) =>
 	schedule(callback, delay, guard.test && new Error("host timeout leaked").stack, ...args)) as typeof timeout;
