@@ -67,6 +67,92 @@ const video = (codec: string, broadcast?: string): Catalog.VideoConfig =>
 	({ codec, container: { kind: "legacy" }, broadcast }) as Catalog.VideoConfig;
 
 describe("unsupported catalog", () => {
+	for (const catalogFormat of ["manual", "hang"] as const) {
+		it(`tracks when every ${catalogFormat} catalog entry needs a newer draft`, async () => {
+			onTestFinished(new Manual().install().close);
+			const owner = new Origin.Producer();
+			const name = Path.from("room/live.hang");
+			const track = defined(publish(owner, name).createTrack(Catalog.TRACK));
+			const producer = new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false });
+			const source = new Broadcast({ origin: owner, name, catalogFormat });
+			const warning = spyOn(console, "warn").mockImplementation(() => {});
+			const update = async (catalog: Catalog.Root) => {
+				const applied = source.out.catalog.changed();
+				if (catalogFormat === "manual") source.catalog.set(catalog);
+				else producer.update(catalog, key());
+				await applied;
+				expect(source.out.error.peek()).toBeUndefined();
+				return source.out.status.peek();
+			};
+			const future = { ...video("vp8"), version: 6 };
+			const skipped = { video: { renditions: { future } } };
+			try {
+				expect(await update(skipped)).toBe("unsupported");
+				expect(videoRenditions(source)).toEqual([]);
+				expect(warning).toHaveBeenCalledTimes(1);
+
+				// A single readable entry in any section suffices, even before its broadcast is announced.
+				const audio = Catalog.AudioConfigSchema.parse({
+					codec: "opus",
+					sampleRate: 48000,
+					numberOfChannels: 2,
+				});
+				const text = Catalog.TextConfigSchema.parse({ format: "vtt" });
+				const image = Catalog.ThumbnailConfigSchema.parse({ mime: "image/jpeg", width: 1, height: 1 });
+				const other = { broadcast: Path.normalizeRelative("../other") };
+				const partial: Catalog.Root[] = [
+					{ video: { renditions: { future, local: video("vp8") } } },
+					{ ...skipped, audio: { renditions: { audio } } },
+					{ ...skipped, text: { renditions: { text } } },
+					{ ...skipped, thumbnail: { renditions: { image } } },
+					{ ...skipped, json: { tracks: { j: { mode: "snapshot", ...other } } } },
+					{ ...skipped, binary: { tracks: { b: { mode: "snapshot" } } } },
+					{ ...skipped, include: { other } },
+				];
+				for (const catalog of partial) {
+					warning.mockClear();
+					expect(await update(catalog)).toBe("live");
+					expect(warning).toHaveBeenCalledWith(
+						"catalog entries need moq-hang draft",
+						6,
+						"to read",
+						name,
+						expect.anything(),
+					);
+				}
+
+				expect(await update(skipped)).toBe("unsupported");
+				warning.mockClear();
+				expect(await update({})).toBe("live");
+				expect(warning).not.toHaveBeenCalled();
+			} finally {
+				source.close();
+				producer.finish();
+				owner.close();
+				warning.mockRestore();
+			}
+		});
+	}
+
+	it("tracks skipped entries when replacing already parsed manual catalogs", async () => {
+		onTestFinished(new Manual().install().close);
+		const skipped = Catalog.RootSchema.parse({ include: { next: { version: Catalog.VERSION + 1 } } });
+		const catalog = new Signal<Catalog.Root | undefined>(skipped);
+		const source = new Broadcast({ origin: undefined, catalogFormat: "manual", catalog });
+		try {
+			await source.out.catalog.changed();
+			expect(source.out.status.peek()).toBe("unsupported");
+			catalog.set(Catalog.RootSchema.parse({ include: {} }), true);
+			await yieldNow();
+			expect(source.out.status.peek()).toBe("live");
+			catalog.set(skipped, true);
+			await yieldNow();
+			expect(source.out.status.peek()).toBe("unsupported");
+		} finally {
+			source.close();
+		}
+	});
+
 	it("reports an inline catalog needing a newer player and clears on replacement or disable", async () => {
 		const logged = spyOn(console, "error").mockImplementation(() => {});
 		const catalog = new Signal<Catalog.Root | undefined>({ version: Catalog.VERSION + 1 });

@@ -58,7 +58,7 @@ export type PlayerControls = {
 	follow: Signal<boolean>;
 	/** Catalog format override, or automatic detection when absent. */
 	catalogFormat: Signal<CatalogFormat | undefined>;
-	/** Catalog supplied when the format is `manual`. */
+	/** Manual catalog. Use `catalog.set(parsed, true)` to notify even when only skipped entries change. */
 	catalog: Signal<Catalog.Root | undefined>;
 	/** Pause media and captions. */
 	paused: Signal<boolean>;

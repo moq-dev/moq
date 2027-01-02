@@ -1,7 +1,7 @@
 import { afterEach, expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
-import { Origin, Path } from "@moq/net";
+import { Origin, Path, Time } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { accept, connect } from "../../net/src/connection/index.ts";
 import * as Lite from "../../net/src/lite/index.ts";
@@ -42,6 +42,8 @@ type Options = {
 	recorded?: [number, number][];
 	/** End the archive after what it recorded. */
 	ended?: boolean;
+	/** A final catalog update at the end of the recorded media. */
+	lastCatalog?: Catalog.Root;
 	/** Publish no live broadcast. */
 	offline?: boolean;
 	/** Publish no archive, though the player names one. */
@@ -124,6 +126,8 @@ async function rewind(
 			archive?.write(from + shift, to + shift);
 			if (i < spans.length - 1) archive?.pause(to + shift);
 		}
+		if (options.lastCatalog)
+			archive?.catalog.update(options.lastCatalog, Time.Timestamp.fromMillis(defined(spans.at(-1))[1] + shift));
 		if (options.ended) archive?.finish();
 		const other =
 			options.other === undefined
@@ -294,6 +298,26 @@ test("returning to live from the archive joins the live edge once", async () => 
 		// Nothing of the live history shows while the seek settles.
 		expect(again.filter(({ publisher, timestamp }) => publisher === LIVE && timestamp < from - GOP)).toEqual([]);
 		expect(times(since(again, RECORDED, 0)).slice(0, 15)).toEqual(frames(GOP, GOP + 15 * FRAME));
+	});
+});
+
+test("a seek into an entirely skipped final archive catalog continues on live", async () => {
+	const next = { version: 6, ...Catalog.VideoConfigSchema.parse({ codec: "vp8" }) };
+	const lastCatalog = { video: { renditions: { next } } };
+	await rewind({ recorded: [[0, GOP]], lastCatalog, ended: true }, async ({ player, watch }) => {
+		const visits: [Path.Valid, string][] = [];
+		onTestFinished(
+			player.out.broadcast.subscribe((broadcast) => {
+				visits.push([broadcast.path.peek(), broadcast.out.status.peek()]);
+			}),
+		);
+		player.seek(Duration.millis(2 * GOP));
+		const { pictures } = await watch(SETTLE);
+		expect(visits).toEqual([
+			[ARCHIVE, "unsupported"],
+			[NAME, "live"],
+		]);
+		expect(pictures.at(-1)?.publisher).toBe(LIVE);
 	});
 });
 

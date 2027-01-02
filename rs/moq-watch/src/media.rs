@@ -254,6 +254,7 @@ impl<O: Output> Media<O> {
 		let mut offline = false;
 		// Re-report the published catalog on recovery, before selection filtered it.
 		let mut published = None;
+		let mut required_draft = None;
 
 		loop {
 			// Pausing or muting playable media doesn't exhaust our options. Once the
@@ -293,7 +294,13 @@ impl<O: Output> Media<O> {
 				// A broadcast paused, or muted with no video to show, plays nothing for want of
 				// trying.
 				if !playback.played && (!playback.offered || (video.enabled() && audio.enabled())) {
-					return Err(Unplayable("the catalog contains no playable audio or video renditions".into()).into());
+					let reason = match required_draft {
+						Some(version) => format!(
+							"all catalog entries were skipped (moq-hang draft {version} required to read them all)"
+						),
+						None => "the catalog contains no playable audio or video renditions".into(),
+					};
+					return Err(Unplayable(reason).into());
 				}
 				kio::wait(|waiter| tails.poll_all(waiter)).await;
 				self.output.send(Event::Offline { finished: true });
@@ -719,6 +726,14 @@ impl<O: Output> Media<O> {
 						};
 						match snapshot.map(|timed| timed.value) {
 							Some(mut snapshot) => {
+								// Warn while waiting for a readable update, before selection can hide entries.
+								if !playback.played {
+									let draft = skipped_draft(&snapshot);
+									if draft != required_draft && let Some(version) = draft {
+										tracing::warn!(path = %self.path, version, "all catalog entries need a newer moq-hang draft");
+									}
+									required_draft = draft;
+								}
 								let pruned = backoff.retain_tracks(snapshot.video.renditions.iter().map(|(name, config)| {
 									(name.clone(), Track::of(&source, config, name))
 								}));
@@ -1861,6 +1876,21 @@ impl Follow {
 			}
 		}
 	}
+}
+
+/// The draft needed to read the whole catalog, only when every entry was skipped.
+fn skipped_draft(catalog: &catalog::hang::Catalog) -> Option<u64> {
+	if catalog.video.is_empty()
+		&& catalog.audio.is_empty()
+		&& catalog.text.is_empty()
+		&& catalog.thumbnail.is_empty()
+		&& catalog.json.is_empty()
+		&& catalog.binary.is_empty()
+		&& catalog.include.is_empty()
+	{
+		return catalog.skipped.version();
+	}
+	None
 }
 
 /// A broadcast this build cannot play, which ends the player. A broadcast that

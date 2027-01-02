@@ -143,6 +143,7 @@ export function record(origin: Origin.Producer, options: RecordOptions = {}) {
 	};
 
 	return {
+		catalog,
 		/**
 		 * Start an ingest session at `at` ms with the media `kinds` it carries, finishing the previous one.
 		 * A `silent` one lists audio it never publishes.
