@@ -1,17 +1,22 @@
 import { describe, expect, it, onTestFinished, spyOn } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import * as Msf from "@moq/msf";
 import * as Moq from "@moq/net";
-import { Origin, Path } from "@moq/net";
+import { Origin, Path, Time } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { key } from "../../json/src/key.test-util.ts";
+import { accept, connect } from "../../net/src/connection/index.ts";
+import * as Ietf from "../../net/src/ietf/index.ts";
 import { hooks } from "../../net/src/internal.ts";
+import * as Lite from "../../net/src/lite/index.ts";
+import { createMockTransportPair, manual } from "../../net/src/mock.ts";
 import { wireOf } from "../../net/src/wire.ts";
 import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
+import { Sync } from "./sync.ts";
 import { Source as VideoSource } from "./video/source.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
@@ -1591,4 +1596,111 @@ it("subscribes a cross-broadcast MSF rendition on its namespace", async () => {
 		source.close();
 		owner.close();
 	}
+});
+
+describe("DVR history catalog", () => {
+	it("loads immediately when a cached moq-lite-07 bounded read answers largest: unknown", async () => {
+		const clock = manual();
+		onTestFinished(() => clock[Symbol.dispose]());
+		const relay = new Origin.Producer();
+		const name = Path.from("room/archive.hang");
+		const track = defined(
+			publish(relay, name).createTrack(Catalog.TRACK, { timescale: Time.Timescale.MILLI, maxAge: null }),
+		);
+		const producer = new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false });
+		producer.update({ video: { renditions: { hd: video("vp8") } } }, Time.Timestamp.fromMillis(0));
+		// Mark the server's track as a detached cached copy whose bounded SUBSCRIBE_START answers
+		// `largest: "unknown"`, without finishing the track.
+		hooks.receiveTrack(track);
+		hooks.cacheTrack(track);
+
+		const clientOrigin = new Origin.Producer();
+		const url = new URL("https://relay.example/room");
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		const sessions = await Promise.all([
+			connect({ url, transport: pair.client, consume: clientOrigin }),
+			accept({ transport: pair.server, url, publish: relay.consume() }),
+		]);
+		const sync = new Sync({ mode: "dvr" });
+		const source = new Broadcast({
+			origin: clientOrigin,
+			name,
+			enabled: true,
+			playout: { sync: new Signal(sync) },
+		});
+		try {
+			await waitFor(source.out.status, (value) => value === "live");
+			expect(videoRenditions(source)).toEqual(["hd"]);
+			expect(source.atEdge.peek()).toBe(false);
+		} finally {
+			source.close();
+			sync.close();
+			for (const session of sessions) session.abort();
+			pair.server.close();
+			clientOrigin.close();
+			producer.close();
+			relay.close();
+			await clock.advance(Duration.ZERO);
+		}
+	});
+
+	it("loads immediately on open moq-transport DVR reads behind the live edge and tracks atEdge for unsupported snapshots", async () => {
+		const clock = manual();
+		onTestFinished(() => clock[Symbol.dispose]());
+		const relay = new Origin.Producer();
+		const name = Path.from("room/archive.hang");
+		const track = defined(
+			publish(relay, name).createTrack(Catalog.TRACK, { timescale: Time.Timescale.MILLI, maxAge: null }),
+		);
+		const producer = new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false });
+		const future = { ...video("vp8"), version: 6 };
+		const skipped = { video: { renditions: { future } } };
+		// Two snapshots farther apart than the initial 1 s history window so a bounded read at 0
+		// stays in moq-transport's FETCH-only `#runHistory` path without calling `hooks.answerEdge`.
+		producer.update(skipped, Time.Timestamp.fromMillis(0));
+		producer.update({ video: { renditions: { hd: video("vp8") } } }, Time.Timestamp.fromMillis(5000));
+
+		const clientOrigin = new Origin.Producer();
+		const url = new URL("https://relay.example/room");
+		const pair = createMockTransportPair(Ietf.ALPN.DRAFT_18);
+		const sessions = await Promise.all([
+			connect({ url, transport: pair.client, consume: clientOrigin }),
+			accept({ transport: pair.server, url, publish: relay.consume() }),
+		]);
+		const warning = spyOn(console, "warn").mockImplementation(() => {});
+		const sync = new Sync({ mode: "dvr" });
+		const starved = new Signal(false);
+		const source = new Broadcast({
+			origin: clientOrigin,
+			name,
+			enabled: true,
+			playout: { sync: new Signal(sync), starved },
+		});
+		try {
+			// Bounded FETCH at 0 never resolves answered(), yet yields the unsupported snapshot at once
+			// with atEdge === false because a later readable snapshot exists at 5 s.
+			await waitFor(source.out.status, (value) => value === "unsupported");
+			expect(source.atEdge.peek()).toBe(false);
+			starved.set(true);
+			await waitFor(source.out.status, (value) => value === "live");
+			expect(videoRenditions(source)).toEqual(["hd"]);
+
+			// When a later unsupported snapshot IS the live edge, seeking past it sets atEdge === true.
+			producer.update(skipped, Time.Timestamp.fromMillis(8000));
+			starved.set(false);
+			sync.seek(Duration.secs(8));
+			await waitFor(source.out.status, (value) => value === "unsupported");
+			await waitFor(source.atEdge, (value) => value === true);
+		} finally {
+			source.close();
+			sync.close();
+			for (const session of sessions) session.abort();
+			pair.server.close();
+			clientOrigin.close();
+			producer.close();
+			relay.close();
+			warning.mockRestore();
+			await clock.advance(Duration.ZERO);
+		}
+	});
 });

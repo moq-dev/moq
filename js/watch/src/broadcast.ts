@@ -349,9 +349,9 @@ export type BroadcastOutput = {
 // into "connecting" or "offline".
 type Progress = Exclude<Status, "connecting" | "offline"> | "absent";
 
-// A catalog read: the catalog, the timeline origin it was read at when that matters, and whether
-// it already reached the track's live edge with no later published snapshot pending.
-type Read = { catalog: Catalog.Root; origin?: Origin; edge?: boolean };
+// A catalog read: the catalog, the timeline origin it was read at when that matters, whether it
+// already reads the track's live edge, and its media timestamp in microseconds for history reads.
+type Read = { catalog: Catalog.Root; origin?: Origin; edge?: boolean; at?: number };
 type Reads = AsyncGenerator<Read, void, undefined>;
 
 // One catalog encoding, read oldest first from a subscription: each snapshot and when it takes effect.
@@ -450,16 +450,59 @@ async function* readHistory(
 			return;
 		}
 		const at = Duration.micros(snapshot.at.asMicros());
-		const ticks = ticksAt(at, timescale);
-		window.open(ticks);
+		window.open(ticksAt(at, timescale));
 		// The opening snapshot names what to subscribe at the origin, so it applies at once, as does one
 		// the clock already skipped past.
 		if (applied) await paced((wait) => sync.waitForWindow(at, wait));
 		if (signal.aborted) return;
 		applied = true;
-		const answered = await window.sub.answered().catch(() => undefined);
-		if (signal.aborted) return;
-		yield { catalog: snapshot.value, origin, edge: answered === undefined || ticks >= answered.group };
+		yield { catalog: snapshot.value, origin, at: at.asMicros() };
+	}
+}
+
+// Read the track's latest catalog timestamp once over a live subscription (works across moq-lite
+// versions, cached copies without a vouched bounded edge, and moq-transport).
+async function latestTimestamp(
+	signal: AbortSignal,
+	track: Moq.Track.Consumer,
+	format: "hang" | "msf",
+): Promise<number | undefined> {
+	if (signal.aborted) return undefined;
+	const subscription =
+		format === "hang"
+			? Catalog.SNAPSHOT.subscription
+			: {
+					ranges: (Track.Subscription.default().ranges ?? []).map((range) => ({
+						...range,
+						priority: Catalog.PRIORITY.catalog,
+					})),
+				};
+	const sub = track.subscribe(subscription);
+	const close = () => sub.close();
+	signal.addEventListener("abort", close, { once: true });
+	try {
+		const ordered = sub.ordered();
+		for (;;) {
+			let group = await ordered.nextGroup();
+			if (!group) return undefined;
+			for (;;) {
+				let newer: Moq.Group.Consumer | undefined;
+				try {
+					newer = ordered.tryNextGroup();
+				} catch {
+					break;
+				}
+				if (!newer) break;
+				group.close();
+				group = newer;
+			}
+			const frame = await group.readFrame().catch(() => undefined);
+			group.close();
+			if (frame) return frame.timestamp.asMicros();
+		}
+	} finally {
+		signal.removeEventListener("abort", close);
+		close();
 	}
 }
 
@@ -995,7 +1038,8 @@ export class BroadcastReader {
 						latest: () => latest(scope, origin),
 					})
 				: latest(scope, origin);
-			this.#readCatalog(scope, name, format, reads);
+			const probeEdge = dvr ? (signal: AbortSignal) => latestTimestamp(signal, track, format) : undefined;
+			this.#readCatalog(scope, name, format, reads, probeEdge);
 		});
 	}
 
@@ -1007,8 +1051,16 @@ export class BroadcastReader {
 
 	// Apply each catalog `reads` yields until it ends or `scope` reruns, which leaves its catalog to the
 	// read replacing it.
-	#readCatalog(scope: Effect, name: Path.Valid, format: CatalogFormat, reads: Reads): void {
+	#readCatalog(
+		scope: Effect,
+		name: Path.Valid,
+		format: CatalogFormat,
+		reads: Reads,
+		probeEdge?: (signal: AbortSignal) => Promise<number | undefined>,
+	): void {
 		const abort = scope.abort;
+		let edgeProbe: AbortController | undefined;
+		scope.cleanup(() => edgeProbe?.abort());
 		scope.spawn(async () => {
 			let status: Progress = "absent";
 			let received = false;
@@ -1027,13 +1079,30 @@ export class BroadcastReader {
 					}
 					received = true;
 					const update = next.catalog;
+					edgeProbe?.abort();
+					edgeProbe = undefined;
 
 					console.debug("received catalog", format, this.#in.name.peek(), update);
 
+					const nextStatus = catalogStatus(name, update);
 					this.#raw.set(Catalog.checkResolvable(Catalog.checkRenditions(update), name), true);
 					if (next.origin) this.#place(next.origin);
 					this.#atEdge.set(next.edge ?? false);
-					this.#progress.set(catalogStatus(name, update));
+					this.#progress.set(nextStatus);
+					if (nextStatus === "unsupported" && !next.edge && next.at !== undefined && probeEdge) {
+						const at = next.at;
+						const probe = new AbortController();
+						edgeProbe = probe;
+						const onAbort = () => probe.abort();
+						abort.addEventListener("abort", onAbort, { once: true });
+						void probeEdge(probe.signal)
+							.then((newest) => {
+								if (probe.signal.aborted || edgeProbe !== probe) return;
+								if (newest === undefined || at >= newest) this.#atEdge.set(true);
+							})
+							.catch(() => {})
+							.finally(() => abort.removeEventListener("abort", onAbort));
+					}
 				}
 			} catch (err) {
 				// The broadcast leaving, or the session carrying it, is no fault of the catalog.
@@ -1054,6 +1123,8 @@ export class BroadcastReader {
 					}
 				}
 			} finally {
+				edgeProbe?.abort();
+				edgeProbe = undefined;
 				if (!finished && !abort.aborted) {
 					this.#raw.set(undefined);
 					this.#place(undefined);
