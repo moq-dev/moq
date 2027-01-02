@@ -320,16 +320,16 @@ fn route_messages_refuse_nonsense() {
 		// A route of no hops, of 33, through a marked relay, and with an unknown flag.
 		(7, &[0, 0, 128, 1]),
 		(7, &[33]),
-		(7, &[2, 1, 0, 6, 2, 1, 7, 0, 128, 9]),
-		(7, &[1, 1, 0, 6, 0b100, 128, 9]),
+		(7, &[2, 1, 0, 6, 2, 1, 7, 0, 128, 9, 0]),
+		(7, &[1, 1, 0, 6, 0b100, 128, 0, 0]),
 		// A self-route with nonzero RTT, and a claim crossing 33 links.
 		(7, &[1, 1, 0, 0, 0, 128, 0, 2]),
 		(2, &[0, 0, 0, 0, 0, 128, 0, 34, 1]),
 		// A claim with an unknown flag, of a path not normal, above the root, and by node 0.
-		(2, &[0, 0, 0, 0, 0b1000, 128, 0]),
-		(0, &[1, b'/', 1, b'i', 0, 0, 0, 0, 0, 128, 0]),
-		(0, &[1, b'a', 1, b'i', 0, 0, 0, 2, 0, 128, 0]),
-		(2, &[0, 0, 0, 0, 0, 128, 1, 0]),
+		(2, &[0, 0, 0, 0, 0b1000, 128, 0, 0, 0]),
+		(0, &[1, b'/', 1, b'i', 0, 0, 0, 0, 0, 128, 0, 0, 0]),
+		(0, &[1, b'a', 1, b'i', 0, 0, 0, 2, 0, 128, 0, 0, 0]),
+		(2, &[0, 0, 0, 0, 0, 128, 1, 0, 0, 0]),
 	];
 	for (typ, body) in refused {
 		assert!(decode::<Route>(&typed(typ, body)).is_err(), "{typ:#x} {body:?}");

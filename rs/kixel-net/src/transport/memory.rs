@@ -130,6 +130,8 @@ pub fn pair(config: Config) -> (Session, Session) {
 	let conn = Arc::new(Conn {
 		close: Default::default(),
 		incoming: [Incoming::default(), Incoming::default()],
+		#[cfg(test)]
+		wire: super::Wire::without_bytes(),
 		config,
 	});
 
@@ -208,6 +210,8 @@ fn closed(close: &Close) -> Option<Error> {
 
 /// State shared by both sides of a pair.
 struct Conn {
+	#[cfg(test)]
+	wire: super::Wire,
 	config: Config,
 	close: Close,
 	/// What each side has yet to accept.
@@ -503,6 +507,11 @@ impl poll::Session for Session {
 
 	fn max_datagram_size(&self) -> usize {
 		MAX_DATAGRAM_SIZE
+	}
+
+	#[cfg(test)]
+	fn wire(&self) -> Option<super::Wire> {
+		Some(self.conn().wire.clone())
 	}
 
 	fn protocol(&self) -> Option<&str> {

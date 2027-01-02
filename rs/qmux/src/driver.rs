@@ -350,6 +350,10 @@ impl<T: Transport> Run<T> {
 		let drained = state.conn.is_drained();
 		waiter.register(&mut state.deadline_changed);
 		let mut deadline = state.conn.poll_timeout();
+		// Without socket stats the peer's QX_PING replies are the only samples.
+		if self.socket.is_none() && self.inner.wire.watches_min_rtt() {
+			self.inner.wire.set_min_rtt(state.conn.min_rtt());
+		}
 		let credit = state.conn.send_credit_stats();
 		let held = state.conn.credit_stats().held;
 		drop(state);
@@ -424,12 +428,12 @@ impl<T: Transport> Run<T> {
 		}
 	}
 
-	/// Copy the socket's byte counts to the session's wire counters, at most once per
+	/// Copy the socket's byte counts and RTT to the session's wire counters, at most once per
 	/// [`WIRE_INTERVAL`] since reading them is a syscall. Returns when the next read is due if
 	/// records moved since the last one: the driver wakes then even if nothing else would, so
 	/// the last bytes of a burst are counted and an idle connection runs no timer.
 	fn publish_wire(&mut self, now: Instant, moved: bool) -> Option<Instant> {
-		if !self.inner.wire.counts_bytes() {
+		if self.socket.is_none() || !(self.inner.wire.counts_bytes() || self.inner.wire.watches_min_rtt()) {
 			return None;
 		}
 		self.wire_stale |= moved;
@@ -478,10 +482,14 @@ impl<T> Run<T> {
 		self.inner.lock().release_socket(rtt, rate);
 	}
 
-	/// Copy the socket's byte counts to the session's wire counters now.
+	/// Copy the socket's byte counts and RTT to the session's wire counters now.
 	fn read_wire(&mut self, now: Instant) {
 		self.wire_read = Some(now);
 		self.wire_stale = false;
+		if self.socket.is_some() && self.inner.wire.watches_min_rtt() {
+			let baseline = self.inner.lock().round_trip().1;
+			self.inner.wire.set_min_rtt(baseline);
+		}
 		if self.inner.wire.counts_bytes()
 			&& let Some(bytes) = self.socket.as_ref().and_then(|socket| socket.bytes())
 		{

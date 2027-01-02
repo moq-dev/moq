@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kixel_net::{Identity, Path};
 use kixel_route::claim::{ClaimOrder, claim_order, precedence, precedence_at};
-use kixel_route::{Broadcast, Claim, Key, Next, NodeName, Offer, Precedence};
+use kixel_route::{Best, Broadcast, Claim, Key, Next, NodeName, Offer, Precedence};
 
 use crate::copies::Holder;
 use crate::index::{copied, covering};
@@ -224,9 +224,36 @@ impl Router {
         }
     }
 
+    /// A legacy neighbour can lack measurements at the same revision a different neighbour reports them.
+    fn measured_copy(&self, origin: NodeName, via: Key, broadcast: &Broadcast) -> Option<&Claim> {
+        let heard = self.routes.heard().get(&origin)?.get(&via)?;
+        let revision = self.known.get(&origin)?.revisions.get(broadcast)?;
+        if heard.floor < *revision {
+            return None;
+        }
+        heard.items.get(broadcast)
+    }
+
+    pub(crate) fn over_route(&self, origin: NodeName, route: &Best, broadcast: &Broadcast, claim: &Claim) -> Claim {
+        let (hops, baseline) = match self.measured_copy(origin, route.via, broadcast) {
+            Some(copy) => (copy.hops, copy.min_rtt),
+            None => (None, None),
+        };
+        claim.over_path(&route.offer, hops, baseline)
+    }
+
     /// Whether `peer` may be told `origin`'s claim of `broadcast`: one it admits a request for, whose chain, stamped as it
     /// leaves this node, stays short of the longest path, as [`Claim::exported`] requires.
     pub(crate) fn tellable(&self, peer: Key, origin: NodeName, broadcast: &Broadcast) -> bool {
+        if let Some(route) = self.routes.best().get(&origin) {
+            if let Some(copy) = self.measured_copy(origin, route.via, broadcast) {
+                if let Some(hops) = copy.hops {
+                    if hops.saturating_add(route.offer.hops()) as usize > kixel_route::MAX_HOPS {
+                        return false;
+                    }
+                }
+            }
+        }
         let fits = match self.known_claim(origin, broadcast) {
             Some(claim) => claim.fits(self.me().relay, self.stamps(origin, claim)),
             None => true,
@@ -469,7 +496,7 @@ impl Router {
                     ways.push(Way {
                         origin,
                         next,
-                        claim: claim.over(&route.offer),
+                        claim: self.over_route(origin, &route, broadcast, claim),
                         closest: closest == Some(origin) && is_lead(lead, next),
                         exported: best == Some(route.via),
                     });

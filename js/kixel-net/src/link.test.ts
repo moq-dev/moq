@@ -323,6 +323,26 @@ describe("PROBE", () => {
 		expect(await reader.message()).toBeUndefined();
 	});
 
+	test("releases the old probe before waiting for a replacement stream", async () => {
+		const { link, relay, client } = await linked();
+		await link.probe();
+		const { reader } = await relay.stream(StreamType.Probe);
+		await reader.message();
+		const open = client.createBidirectionalStream.bind(client);
+		let released = false;
+		client.createBidirectionalStream = async (options) => {
+			// With no spare credit, the replacement can open only after the old stream ends.
+			expect(await reader.message()).toBeUndefined();
+			released = true;
+			return open(options);
+		};
+		const replacement = link.probe();
+		await settle();
+		expect(released).toBe(true);
+		(await replacement).close();
+		link.close();
+	});
+
 	test("is refused by an end that measures nothing", async () => {
 		const { link } = await linked({}, setup([]));
 		await expect(link.probe()).rejects.toMatchObject({ code: CloseCode.NotSupported });
@@ -377,9 +397,23 @@ test("claims count the last link once and follow its probe baseline", async () =
 	expect(seen).toEqual([[3, undefined]]);
 	const probe = await link.probe();
 	const { writer } = await relay.stream(StreamType.Probe);
-	await writer?.write(encodeProbe({ minRtt: Duration.millis(10) }));
-	await settle();
-	expect(seen.at(-1)).toEqual([3, 40]);
+	for (const minRtt of [
+		Duration.millis(30),
+		Duration.millis(10),
+		Duration.millis(10),
+		undefined,
+		Duration.millis(10),
+	]) {
+		await writer?.write(encodeProbe({ minRtt }));
+		await settle();
+	}
+	expect(seen).toEqual([
+		[3, undefined],
+		[3, 60],
+		[3, 40],
+		[3, undefined],
+		[3, 40],
+	]);
 	await send({ type: "update", id: 0, info: { ...info, minRtt: Duration.millis(90) } });
 	await settle();
 	expect(seen.at(-1)).toEqual([3, 100]);

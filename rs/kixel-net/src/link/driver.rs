@@ -96,7 +96,7 @@ impl<S: Session> Driver<S> {
 		let polled = waiter.batch(|| {
 			core.clock.advance(now);
 			core.poll(waiter)?;
-			Ok(core.clock.park(waiter))
+			Ok(core.clock.park(waiter).into_iter().chain(core.baseline.deferred).min())
 		});
 		polled.map_err(|err| self.end(err))
 	}
@@ -239,6 +239,9 @@ struct Core<S: Session> {
 	/// The stream of the peer's.
 	left: Option<Reader<S>>,
 	liveness: Liveness,
+	baseline: plane::Baseline,
+	latest: Option<u64>,
+	samples: Option<kio::Watch<Option<Option<u64>>>>,
 	probe: Probe<S>,
 	headings: kio::Tasks<Heading<S>>,
 	planes: BTreeMap<Service, Plane<S>>,
@@ -293,7 +296,13 @@ fn build<S: Session>(
 		.collect();
 	let usage = Usage::new((lanes.values()).filter_map(|lane| lane.attach.stats.clone()).collect());
 	let requests = kio::Queue::bounded(config.limits.credentials.max(1));
+	// Subscribe before taking the initial snapshot so an intervening ACK cannot be missed.
+	let samples = session.wire().map(|wire| wire.watch_min_rtt());
+	let latest = plane::baseline(&*session);
 	let mut core = Core {
+		baseline: plane::Baseline::new(latest, clock.now()),
+		latest,
+		samples,
 		session: session.clone(),
 		client,
 		node: config.node,
@@ -376,6 +385,19 @@ impl<S: Session> Core<S> {
 			});
 		}
 		self.setup.poll(&self.session, waiter)?;
+		let now = self.clock.now();
+		if let Some(samples) = &mut self.samples {
+			let _ = samples.poll(waiter, |sample| {
+				if let Some(next) = **sample {
+					self.latest = next;
+				}
+				Poll::<()>::Pending
+			});
+		} else if self.baseline.due().is_none_or(|due| now >= due) {
+			// Snapshot-only transports have no connection counters to signal a change.
+			self.latest = plane::baseline(&*self.session);
+		}
+		self.baseline.changed(self.latest, now);
 		loop {
 			if self.budget.poll_yield(waiter).is_pending() {
 				return Ok(());
@@ -601,6 +623,7 @@ impl<S: Session> Core<S> {
 			rights: &self.rights,
 			going_away: self.goaway.going_away(),
 			stale: self.liveness == Liveness::Stale,
+			min_rtt: self.baseline.sent,
 		};
 		for plane in self.planes.values_mut() {
 			plane.poll(&link, &mut self.usage, waiter)?;

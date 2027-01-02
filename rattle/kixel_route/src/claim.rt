@@ -103,12 +103,19 @@ impl Claim {
     pub fn over(&self, route: &Offer) -> Claim
         ensures { result ≡ specs.over self.now route.now }
     {
+        self.over_path(route, self.hops, self.min_rtt)
+    }
+
+    /// Join the authoritative claim with the measurements carried by this particular route's copy.
+    pub fn over_path(&self, route: &Offer, hops: Option<u8>, min_rtt: Option<u64>) -> Claim
+        ensures { result ≡ specs.over (record self.now { hops = hops; min_rtt = min_rtt }) route.now }
+    {
         let ((draining, Reverse(priority), cost), marked) = self.joined(route);
         Claim {
             item: self.item,
             cost,
-            hops: further(self.hops, route.hops()),
-            min_rtt: rtt(self.min_rtt, route.min_rtt),
+            hops: further(hops, route.hops()),
+            min_rtt: rtt(min_rtt, route.min_rtt),
             priority,
             draining,
             unavailable: self.unavailable,

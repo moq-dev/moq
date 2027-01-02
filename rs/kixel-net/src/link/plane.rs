@@ -38,6 +38,7 @@ pub(super) struct Context<'a, S: Session> {
 	pub going_away: &'a GoingAway,
 	/// The transport says the peer went quiet.
 	pub stale: bool,
+	pub min_rtt: Option<u64>,
 }
 
 /// What each end may do, as last read from the link's state.
@@ -89,19 +90,30 @@ enum Phase {
 	Off,
 }
 
-/// Only sample the existing link polls. A baseline change can restate the peer's entire table.
+/// A baseline can restate every route on this connection. Coalesce qualifying
+/// changes onto the driver's existing wakeup, with no periodic measurement timer.
 pub(super) struct Baseline {
-	sent: Option<u64>,
-	at: Instant,
+	pub sent: Option<u64>,
+	at: Option<Instant>,
+	pub deferred: Option<Instant>,
 }
 
 impl Baseline {
 	pub(super) fn new(sent: Option<u64>, at: Instant) -> Self {
-		Self { sent, at }
+		Self {
+			sent,
+			at: sent.map(|_| at),
+			deferred: None,
+		}
+	}
+
+	pub(super) fn due(&self) -> Option<Instant> {
+		self.at.map(|at| at.saturating_add(Duration::from_secs(5)))
 	}
 
 	pub(super) fn changed(&mut self, next: Option<u64>, now: Instant) -> bool {
-		if self.sent == next || now.saturating_duration_since(self.at) < Duration::from_secs(5) {
+		self.deferred = None;
+		if self.sent == next {
 			return false;
 		}
 		if let (Some(sent), Some(next)) = (self.sent, next) {
@@ -110,18 +122,23 @@ impl Baseline {
 				return false;
 			}
 		}
-		*self = Self::new(next, now);
+		if let Some(due) = self.due().filter(|due| now < *due) {
+			self.deferred = Some(due);
+			return false;
+		}
+		self.at = Some(now);
+		self.sent = next;
 		true
 	}
 }
 
-fn baseline(session: &impl Session) -> Option<u64> {
+pub(super) fn baseline(session: &impl Session) -> Option<u64> {
 	let ms = session.metrics().min_rtt()?.as_millis();
 	Some(ms.min(u128::from(route::MAX_COST)) as u64)
 }
 
 struct Running {
-	baseline: Baseline,
+	min_rtt: Option<u64>,
 	stream: Arc<node::Stream>,
 	/// The same, in the paths the peer uses.
 	rooted: Rooted,
@@ -336,7 +353,7 @@ impl<S: Session> Plane<S> {
 			Some(_) => service.signals_reach() && link.peer.is_some_and(|peer| peer.reach.contains(&service)),
 			None => true,
 		};
-		let min_rtt = baseline(link.session);
+		let min_rtt = link.min_rtt;
 		let port = relay::Port {
 			min_rtt,
 			cost: link.peer.map_or(1, |peer| peer.cost),
@@ -357,7 +374,7 @@ impl<S: Session> Plane<S> {
 		let routing = peer.is_some();
 		let allowed = service.claims(&link.rights.issued).clone();
 		Ok(Phase::Running(Box::new(Running {
-			baseline: Baseline::new(min_rtt, link.clock.now()),
+			min_rtt,
 			rooted: Rooted::new(stream.clone(), attach)?,
 			stream,
 			routing,
@@ -421,8 +438,9 @@ impl Running {
 			self.leaving = true;
 			self.stream.leave();
 		}
-		let min_rtt = baseline(link.session);
-		if self.baseline.changed(min_rtt, link.clock.now()) {
+		let min_rtt = link.min_rtt;
+		if self.min_rtt != min_rtt {
+			self.min_rtt = min_rtt;
 			self.stream.set_min_rtt(min_rtt);
 		}
 		if self.stale != link.stale {

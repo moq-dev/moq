@@ -65,7 +65,7 @@ pub(crate) struct State {
 
 impl State {
 	/// Keep socket and QX_PING samples separate: only compare like round trips.
-	fn round_trip(&mut self) -> (Option<Duration>, Option<Duration>) {
+	pub(crate) fn round_trip(&mut self) -> (Option<Duration>, Option<Duration>) {
 		let rtt = match &self.socket {
 			Socket::Live(stats) => {
 				let rtt = stats.rtt();

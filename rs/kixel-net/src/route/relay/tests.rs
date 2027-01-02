@@ -2111,7 +2111,7 @@ fn remote_trunk_restates_rtt_and_equal_cost_detours() {
 		2,
 		Port {
 			min_rtt: Some(30),
-			cost: 2,
+			cost: 3,
 			..port(Role::Routing(origin))
 		},
 	);
@@ -2137,7 +2137,7 @@ fn remote_trunk_restates_rtt_and_equal_cost_detours() {
 	edge.recv(2, claims(2, vec![at("cam", live)], 1)).unwrap();
 	let check = |edge: &mut Relay, via, hops, ms| {
 		let (peer, offer) = edge.best(origin).unwrap();
-		assert_eq!((peer, offer.cost), (via, 2));
+		assert_eq!((peer, offer.cost), (via, 3));
 		let changes = told(&edge.drain(), 4);
 		let [(_, Change::Live(claim))] = &changes[..] else {
 			panic!("expected one restatement, got {changes:?}")
@@ -2147,7 +2147,7 @@ fn remote_trunk_restates_rtt_and_equal_cost_detours() {
 	check(&mut edge, 2, 2, Some(37));
 	let detour = Offer {
 		path: vec![hop(origin, 0), hop(node(3), 1)].into(),
-		cost: 1,
+		cost: 2,
 		priority: i8::MAX,
 		draining: false,
 		marked: false,
@@ -2157,8 +2157,13 @@ fn remote_trunk_restates_rtt_and_equal_cost_detours() {
 		3,
 		Msg::Route {
 			origin,
-			offer: Some(detour),
+			offer: Some(detour.clone()),
 		},
+	)
+	.unwrap();
+	edge.recv(
+		3,
+		claims(2, vec![at("cam", Change::Live(measured(Some(1), Some(7))))], 1),
 	)
 	.unwrap();
 	assert!(told(&edge.drain(), 4).is_empty());
@@ -2171,6 +2176,21 @@ fn remote_trunk_restates_rtt_and_equal_cost_detours() {
 	// Same cost, mark and baseline. Only the number of physical links changes.
 	edge.recv(2, Msg::Route { origin, offer: None }).unwrap();
 	check(&mut edge, 3, 3, Some(97));
+
+	// The same neighbour can change its own path with no change in price or RTT.
+	let longer = Offer {
+		path: vec![hop(origin, 0), hop(node(5), 1), hop(node(3), 2)].into(),
+		..detour
+	};
+	edge.recv(
+		3,
+		Msg::Route {
+			origin,
+			offer: Some(longer),
+		},
+	)
+	.unwrap();
+	check(&mut edge, 3, 4, Some(97));
 
 	// While the last route is gone, the ingest's 7 ms is only a partial path.
 	edge.recv(3, Msg::Route { origin, offer: None }).unwrap();
@@ -2216,4 +2236,110 @@ fn refreshing_an_adopted_claim_always_starts_at_the_peer() {
 	assert!(adopt(measured(Some(32), Some(0))).is_none());
 	let last = adopt(measured(Some(31), Some(MAX_COST - 1))).unwrap();
 	assert_eq!((last.hops, last.min_rtt), (Some(32), Some(MAX_COST)));
+}
+
+#[test]
+fn scoped_measurements_follow_the_selected_copy_at_the_same_floor() {
+	for first in [2, 3] {
+		let mut edge = relay(1);
+		let origin = node(5);
+		for via in [2, 3] {
+			connect(
+				&mut edge,
+				via,
+				Port {
+					min_rtt: Some(30),
+					..port(Role::Routing(node(via as u64)))
+				},
+			);
+		}
+		open(&mut edge, 4, Role::Scoped(vec![p(ROOT)]));
+		edge.edit(4, asks(&[ROOT])).unwrap();
+		let route = |via: usize, cost| Msg::Route {
+			origin,
+			offer: Some(Offer {
+				path: vec![hop(origin, 0), hop(node(via as u64), 1)].into(),
+				cost,
+				priority: i8::MAX,
+				draining: false,
+				marked: false,
+				min_rtt: (via == 2).then_some(20),
+			}),
+		};
+		edge.recv(2, route(2, 2)).unwrap();
+		edge.recv(3, route(3, 3)).unwrap();
+		let copy = |via| {
+			claims(
+				5,
+				vec![at(
+					"cam",
+					Change::Live(if via == 2 {
+						measured(Some(1), Some(7))
+					} else {
+						measured(None, None)
+					}),
+				)],
+				1,
+			)
+		};
+		let check = |edge: &mut Relay, expected| {
+			let changes = told(&edge.drain(), 4);
+			let [(_, Change::Live(claim))] = &changes[..] else {
+				panic!("{changes:?}")
+			};
+			assert_eq!((claim.hops, claim.min_rtt), expected);
+		};
+		edge.recv(first, copy(first)).unwrap();
+		if first == 3 {
+			check(&mut edge, (None, None));
+		}
+		edge.recv(5 - first, copy(5 - first)).unwrap();
+		check(&mut edge, (Some(3), Some(57)));
+		edge.recv(3, route(3, 1)).unwrap();
+		check(&mut edge, (None, None));
+		edge.recv(3, route(3, 3)).unwrap();
+		check(&mut edge, (Some(3), Some(57)));
+		// The legacy copy advances a different broadcast. This one remains current.
+		edge.recv(3, claims(5, vec![at("other", live(0))], 2)).unwrap();
+		edge.drain();
+		edge.set_min_rtt(2, Some(70));
+		check(&mut edge, (Some(3), Some(97)));
+	}
+}
+
+#[test]
+fn a_claim_beyond_the_physical_limit_cannot_hide_an_eligible_peer() {
+	let mut edge = relay(1);
+	for via in [2, 3] {
+		let origin = node(via);
+		open(&mut edge, via as usize, Role::Routing(origin));
+		edge.recv(
+			via as usize,
+			Msg::Route {
+				origin,
+				offer: Offer::own(origin, origin, false),
+			},
+		)
+		.unwrap();
+	}
+	open(&mut edge, 4, Role::Scoped(vec![p(ROOT)]));
+	edge.edit(4, asks(&[ROOT])).unwrap();
+	let offer = |via, hops, floor| {
+		let mut claim = measured(Some(hops), Some(7));
+		claim.cost = via - 2;
+		claims(via, vec![at("cam", Change::Live(claim))], floor)
+	};
+	edge.recv(2, offer(2, 32, 1)).unwrap();
+	edge.recv(3, offer(3, 1, 1)).unwrap();
+	let check = |edge: &mut Relay, via, hops| {
+		let changes = told(&edge.drain(), 4);
+		let [(_, Change::Live(claim))] = &changes[..] else {
+			panic!("{changes:?}")
+		};
+		assert_eq!(claim.hops, Some(hops));
+		assert_eq!(edge.pick_for(&(p("cam"), 7), Some(4)), Some(node(via)));
+	};
+	check(&mut edge, 3, 2);
+	edge.recv(2, offer(2, 31, 2)).unwrap();
+	check(&mut edge, 2, 32);
 }

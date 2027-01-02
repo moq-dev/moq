@@ -1934,3 +1934,43 @@ fn a_running_answer_tells_what_a_fresh_one_does() {
 	};
 	runner.run(&cases, check).unwrap();
 }
+
+#[test]
+fn lite07_skips_route_and_scoped_claim_changes_it_cannot_encode() {
+	use crate::route::{
+		NodeName,
+		node::{Attr, Change},
+		relay::Offer,
+	};
+	let origin = Hop::new(1).unwrap().produce();
+	let (mut answer, mut writer, mut peer) = running(origin.consume());
+	let remote = NodeName::new(crate::NodeId::new(2).unwrap());
+	let mut offer = Offer::own(remote, remote, false).unwrap();
+	let key = (path("cam"), Identity::random());
+	let mut claim = Claim {
+		item: Attr::new(1),
+		cost: 1,
+		priority: 0,
+		draining: false,
+		unavailable: false,
+		chain: Vec::new(),
+		marked: false,
+		hops: Some(1),
+		min_rtt: Some(7),
+	};
+	for expected in [2, 0, 2] {
+		answer.route(&mut writer, remote, Some(offer.clone())).unwrap();
+		answer
+			.announce(&mut writer, super::MAIN, key.clone(), Change::Live(claim.clone()))
+			.unwrap();
+		flush(&mut writer);
+		assert_eq!(peer.take().len(), expected);
+		offer.min_rtt = None;
+		claim.hops = None;
+		claim.min_rtt = None;
+		if expected == 0 {
+			offer.draining = true;
+			claim.draining = true;
+		}
+	}
+}

@@ -1181,3 +1181,82 @@ fn the_route_stream_restates_only_a_changed_baseline() {
 		.collect();
 	assert_eq!(heard, [(None, Some(2), Some(37)), (Some(0), Some(2), Some(97))]);
 }
+
+#[test]
+fn an_idle_link_wakes_for_transport_samples_and_keeps_the_last_deferred_change() {
+	use crate::route::relay::{Edit, Port, Role};
+	use std::sync::atomic::{AtomicBool, Ordering};
+	struct Flag(AtomicBool);
+	impl std::task::Wake for Flag {
+		fn wake(self: Arc<Self>) {
+			self.0.store(true, Ordering::SeqCst);
+		}
+	}
+
+	let mut router = None;
+	let (mut publisher, mut route) = Victim::edge(|config| {
+		router = Some(config.services[&Service::Moq].node.clone());
+		config
+	});
+	let port = Port {
+		min_rtt: None,
+		cost: 1,
+		priority: 0,
+		upstream: false,
+		local: false,
+		view_local: false,
+		reach: true,
+		role: Role::Scoped(Vec::new()),
+	};
+	let viewer = router.unwrap().connect(crate::route::session_tag(), port).unwrap();
+	viewer
+		.recv(Msg::Ask(Edit {
+			remove: Vec::new(),
+			add: vec![Path::empty()],
+		}))
+		.unwrap();
+	viewer.flush();
+	let mut live = claim("cam");
+	let Route::Start { claim, .. } = &mut live else {
+		unreachable!()
+	};
+	claim.min_rtt = Some(7);
+	claim.hops = Some(1);
+	send(&mut route, &live);
+	publisher.poll().unwrap();
+	let seen = || {
+		std::iter::from_fn(|| viewer.try_wire())
+			.filter_map(|msg| match msg {
+				Msg::Announce { changes } => Some(changes),
+				_ => None,
+			})
+			.flatten()
+			.map(|(_, change)| {
+				let Change::Live(claim) = change else {
+					panic!("lost claim")
+				};
+				(claim.hops, claim.min_rtt)
+			})
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(seen(), [(Some(2), None)]);
+	let wire = publisher.link.session().wire().unwrap();
+	let awake = Arc::new(Flag(AtomicBool::new(false)));
+	let waiter = kio::Waiter::new(awake.clone().into());
+	let start = publisher.now;
+	let at = |ms| start.saturating_add(Duration::from_millis(ms));
+	publisher.driver.poll(start, &waiter).unwrap();
+	let mut sample = |time, ms| {
+		awake.0.store(false, Ordering::SeqCst);
+		wire.set_min_rtt(Some(Duration::from_millis(ms)));
+		assert!(awake.0.load(Ordering::SeqCst), "no wake for {ms} ms");
+		publisher.driver.poll(at(time), &waiter).unwrap()
+	};
+	sample(50, 30);
+	assert_eq!(seen(), [(Some(2), Some(37))]);
+	sample(1000, 60);
+	assert_eq!(sample(2000, 90), Some(at(5050)));
+	assert!(seen().is_empty());
+	publisher.driver.poll(at(5050), &waiter).unwrap();
+	assert_eq!(seen(), [(Some(2), Some(97))]);
+}

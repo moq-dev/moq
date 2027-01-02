@@ -1,4 +1,4 @@
-import { Duration, now, sleep, type Wall, wall } from "@moq/clock";
+import { Duration, sleep, type Wall, wall } from "@moq/clock";
 import { Derived, type Getter, race, Signal } from "@moq/signals";
 import type { Session as ClaimSession } from "./claims.ts";
 import { CloseCode, LinkError, ResetCode, ResetError, streamCode, transportReason, violation } from "./error.ts";
@@ -246,7 +246,10 @@ export class Link {
 		const target = encodeProbe({ bitrate });
 		const peer = await this.#ready.promise;
 		if (peer.probe === "none") throw new LinkError(CloseCode.NotSupported, "the server measures nothing");
+		// The current probe may hold the only stream credit available to its replacement.
+		this.#probing?.close();
 		const stream = await this.#open(() => this.#transport.createBidirectionalStream(CONTROL));
+		// A competing open may have finished while this one was waiting.
 		this.#probing?.close();
 		const writer = stream.writable.getWriter();
 		const reader = new Reader(stream.readable);
@@ -262,20 +265,13 @@ export class Link {
 			if (last) for (const service of this.#attached.values()) service.claims.setMinRtt(undefined);
 		};
 		const read = async () => {
-			let at: ReturnType<typeof now> | undefined;
 			try {
 				for (let body = await reader.message(); body; body = await reader.message()) {
 					if (this.#probing !== probing) return;
 					const sample = decodeProbe(body);
 					const next = sample.minRtt;
-					if (
-						last !== next &&
-						(!at || now().since(at).ge(Duration.secs(5))) &&
-						(!last ||
-							!next ||
-							Math.abs(next.asMillis() - last.asMillis()) >= Math.max(5, last.asMillis() / 5))
-					) {
-						at = now();
+					// Local observations never fan out to routes. An unchanged report may never repeat.
+					if (last?.asMillis() !== next?.asMillis()) {
 						last = next;
 						for (const service of this.#attached.values()) service.claims.setMinRtt(next);
 					}

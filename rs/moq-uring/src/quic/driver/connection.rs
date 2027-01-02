@@ -1077,6 +1077,7 @@ impl Driver {
 
 /// Copy the connection's cumulative counters to its wire, which stats read without polling it.
 pub(crate) fn record(wire: &moq_net::transport::Wire, stats: &kuic::connection::Stats) {
+	wire.set_min_rtt(stats.min_rtt);
 	wire.set_sent_bytes(stats.udp_tx.bytes);
 	wire.set_received_bytes(stats.udp_rx.bytes);
 	wire.set_lost_bytes(stats.path.lost_bytes);

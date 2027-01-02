@@ -167,6 +167,8 @@ pub struct Heard {
 #[derive(Clone, Drop, Default)]
 pub struct Known {
     pub floor: Rev,
+    /// The revision of each remote claim, independent of updates to other broadcasts.
+    pub revisions: BTreeMap<Broadcast, Rev>,
     pub items: BTreeMap<Broadcast, Claim>,
 }
 

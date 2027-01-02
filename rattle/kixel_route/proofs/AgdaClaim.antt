@@ -41,6 +41,9 @@ pub data Weight : Type 0 where
   invalid : Weight
   valid : Valid → Weight
 
+abbrev pub limited : ℕ → Bool → Weight → Weight
+limited cost full result = cond (eqb cost 0) result (cond full invalid result)
+
 abbrev pub trivial : Weight
 trivial = (valid (route ((0, none)) false 0 0 false [] e₀))
 

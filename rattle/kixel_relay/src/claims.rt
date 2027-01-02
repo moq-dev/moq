@@ -63,13 +63,18 @@ impl Router {
             }
         }
         let was = self.routes.learn(origin, from, &changes, floor)?;
+        // A selected copy catching up can restore measurements even at the same floor.
+        let selected = match self.routes.best().get(&origin) {
+            Some(best) => best.via == from,
+            None => false,
+        };
         for change in changes.iter() {
             self.unsure.insert(change.0.clone());
             // So may a request at a filing below that follows it instead, even if this node's view of `origin` stays as it is.
             for below in self.filings_below(&change.0) {
                 self.unsure.insert(below);
             }
-            if is_unreached {
+            if is_unreached || selected {
                 self.dirty.insert(change.0.clone());
             }
         }
@@ -188,6 +193,9 @@ impl Router {
             let is_changed;
             match change {
                 Change::Live(claim) => {
+                    if !own {
+                        known.revisions.insert(broadcast.clone(), floor);
+                    }
                     let was = known.items.insert(broadcast.clone(), claim.clone());
                     existed.push(was.is_some());
                     match was {
@@ -204,6 +212,7 @@ impl Router {
                     self.ended.remove(broadcast);
                 }
                 Change::Ended | Change::Lost => {
+                    known.revisions.remove(broadcast);
                     let was = known.items.remove(broadcast);
                     existed.push(was.is_some());
                     // An end reaches a claim already lost, which waits to go offline.

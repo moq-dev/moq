@@ -404,13 +404,17 @@ impl<A: Item> Claim<A> {
 	/// This claim, announced by another node of this node's routing domain, as it stands
 	/// here over `route`, this node's route to that node.
 	pub fn over(&self, route: &Offer) -> Self {
+		self.over_path(route, self.hops, self.min_rtt)
+	}
+
+	fn over_path(&self, route: &Offer, hops: Option<u8>, min_rtt: Option<u64>) -> Self {
 		let ((draining, Reverse(priority), cost), marked) = self.joined(route);
 		Self {
 			draining,
 			priority,
 			cost,
-			hops: self.hops.map(|count| count.saturating_add(route.hops())),
-			min_rtt: rtt(self.min_rtt, route.min_rtt),
+			hops: hops.map(|count| count.saturating_add(route.hops())),
+			min_rtt: rtt(min_rtt, route.min_rtt),
 			marked,
 			..self.clone()
 		}
@@ -1265,6 +1269,8 @@ struct Heard<I, A> {
 #[cfg_attr(test, derive(Hash, PartialEq, Eq))]
 struct Known<I, A> {
 	floor: Rev,
+	/// The revision of each remote claim, independent of updates to other broadcasts.
+	revisions: BTreeMap<Broadcast<I>, Rev>,
 	items: Claims<I, A>,
 }
 
@@ -1272,6 +1278,7 @@ impl<I, A> Default for Known<I, A> {
 	fn default() -> Self {
 		Self {
 			floor: 0,
+			revisions: BTreeMap::new(),
 			items: BTreeMap::new(),
 		}
 	}
@@ -2871,7 +2878,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let moved = was.map(|best| best.offer.rank()) != pick.as_ref().map(|best| best.offer.rank());
 		// Every claim shown through the route carries its mark, whatever the rank.
 		let metrics_changed = was.zip(pick.as_ref()).is_some_and(|(was, pick)| {
-			was.offer.min_rtt != pick.offer.min_rtt || was.offer.hops() != pick.offer.hops()
+			was.via != pick.via || was.offer.min_rtt != pick.offer.min_rtt || was.offer.hops() != pick.offer.hops()
 		});
 		let remarked = (was.zip(pick.as_ref())).is_some_and(|(was, pick)| was.offer.marked != pick.offer.marked);
 		match &pick {
@@ -3089,7 +3096,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			let below = self.filings_below(&broadcast);
 			self.unsure.extend(below);
 		}
-		if unreached {
+		// A selected copy catching up can restore measurements even at the same floor.
+		if unreached || self.best.get(&origin).is_some_and(|best| best.via == from) {
 			self.dirty.extend(named);
 		}
 		// What a request may follow through the sender moved with its copy, even when this
@@ -3201,6 +3209,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			let changed;
 			match change {
 				Change::Live(claim) => {
+					if !own {
+						known.revisions.insert(broadcast.clone(), floor);
+					}
 					let was = known.items.insert(broadcast.clone(), claim.clone());
 					existed.push(was.is_some());
 					changed = was.as_ref() != Some(claim);
@@ -3212,6 +3223,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					self.ended.remove(broadcast);
 				}
 				Change::Ended | Change::Lost => {
+					known.revisions.remove(broadcast);
 					let was = known.items.remove(broadcast);
 					existed.push(was.is_some());
 					// An end reaches a claim already lost, which waits to go offline.
@@ -4102,10 +4114,32 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.peers.get(&peer)?.tag
 	}
 
+	/// Only the selected neighbour can attest to measurements on its path. A legacy
+	/// neighbour may lack them at exactly the revision another neighbour reports them.
+	fn measured_copy(&self, origin: NodeName, via: N, broadcast: &Broadcast<I>) -> Option<&Claim<A>> {
+		let heard = self.heard.get(&origin)?.get(&via)?;
+		let revision = self.known.get(&origin)?.revisions.get(broadcast)?;
+		if heard.floor < *revision {
+			return None;
+		}
+		heard.items.get(broadcast)
+	}
+
+	fn over_route(&self, origin: NodeName, route: &Best<N>, broadcast: &Broadcast<I>, claim: &Claim<A>) -> Claim<A> {
+		let copy = self.measured_copy(origin, route.via, broadcast);
+		claim.over_path(&route.offer, copy.and_then(|c| c.hops), copy.and_then(|c| c.min_rtt))
+	}
+
 	/// Whether `peer` may be told `origin`'s claim of `broadcast`: one it admits a request
 	/// for (`Self::admits`), whose chain, stamped as it leaves this node, stays short of the
 	/// longest path, as [`Claim::exported`] requires.
 	fn tellable(&self, peer: N, origin: NodeName, broadcast: &Broadcast<I>) -> bool {
+		if let Some(route) = self.best.get(&origin)
+			&& let Some(hops) = self.measured_copy(origin, route.via, broadcast).and_then(|c| c.hops)
+			&& usize::from(hops.saturating_add(route.offer.hops())) > MAX_HOPS
+		{
+			return false;
+		}
 		let fits = (self.known.get(&origin))
 			.and_then(|known| known.items.get(broadcast))
 			.is_none_or(|claim| claim.fits(self.me.relay, self.stamps(origin, claim)));
@@ -4370,7 +4404,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				ways.push(Way {
 					origin,
 					next,
-					claim: claim.over(&route.offer),
+					claim: self.over_route(origin, &route, broadcast, claim),
 					closest: closest == Some(origin) && lead == Some(next),
 					exported: best == Some(route.via),
 				});
@@ -4876,7 +4910,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let (origin, from, mut claim) = match self.resolve(identity, tier, shown, Some(open)) {
 			Some((origin, from, _)) if source(origin, from) => return None,
 			Some((origin, from, claim)) if self.is_self(origin) => (origin, from, claim.clone()),
-			Some((origin, from, claim)) => (origin, from, claim.over(&self.best[&origin].offer)),
+			Some((origin, from, claim)) => (
+				origin,
+				from,
+				self.over_route(origin, &self.best[&origin], &(from.clone(), identity.clone()), claim),
+			),
 			None => {
 				let unreachable = (tier.iter())
 					.flat_map(|(from, at)| {
@@ -4919,9 +4957,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		if claim.unavailable && !self.is_self(origin) {
 			claim.hops = None;
 			claim.min_rtt = None;
-		}
-		if claim.hops.is_some_and(|n| usize::from(n) > MAX_HOPS) {
-			return None;
 		}
 		let claim = claim.exported(self.me.relay, self.stamps(origin, &claim), port.upstream)?;
 		Some(Stand {

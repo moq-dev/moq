@@ -11,6 +11,18 @@ open import Relation.Binary.PropositionalEquality using (_≡_; refl)
 
 open import Claim
 
+_ : limited 1 (full nothing) trivial ≡ trivial
+_ = refl
+
+_ : limited 1 (full (just 31)) trivial ≡ trivial
+_ = refl
+
+_ : limited 1 (full (just 32)) trivial ≡ invalid
+_ = refl
+
+_ : limited 0 (full (just 32)) trivial ≡ trivial
+_ = refl
+
 _ : over-path ((just 1) , (just 7)) 1 (just 30) ≡ ((just 2) , (just 37))
 _ = refl
 

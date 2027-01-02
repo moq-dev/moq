@@ -176,7 +176,10 @@ impl Told {
 
 	/// The node's key `source` told `claim`. Returns whether that changes what the peer holds of
 	/// it, besides how far above its path it is.
-	fn insert(&mut self, key: &Named, source: Source, claim: Claim) -> bool {
+	fn insert(&mut self, key: &Named, source: Source, mut claim: Claim) -> bool {
+		// Lite-07 cannot express either observation, so compare only what the peer holds.
+		claim.min_rtt = None;
+		claim.hops = None;
 		if let Some(held) = self.get_mut(key) {
 			held.source = source;
 			let mut before = std::mem::replace(&mut held.claim, claim);
@@ -295,6 +298,7 @@ struct Announced {
 /// A route the peer holds: its Route ID, and the Announce ID of each claim under it.
 struct Routed {
 	id: u64,
+	offer: relay::Offer,
 	claims: HashMap<node::Broadcast, Announced>,
 }
 
@@ -1175,16 +1179,25 @@ impl Answer {
 	/// The node's route to `origin` changed: `None` ends it, and every claim under it.
 	fn route(&mut self, writer: &mut Writer, origin: NodeName, offer: Option<relay::Offer>) -> Result<(), Error> {
 		match offer {
-			Some(offer) => {
-				let next = &mut self.next_route;
-				self.routes.entry(origin).or_insert_with(|| {
-					let id = *next;
-					*next += 1;
-					Routed {
-						id,
-						claims: HashMap::new(),
+			Some(mut offer) => {
+				offer.min_rtt = None;
+				if let Some(sent) = self.routes.get_mut(&origin) {
+					if sent.offer == offer {
+						return Ok(());
 					}
-				});
+					sent.offer = offer.clone();
+				} else {
+					let id = self.next_route;
+					self.next_route += 1;
+					self.routes.insert(
+						origin,
+						Routed {
+							id,
+							offer: offer.clone(),
+							claims: HashMap::new(),
+						},
+					);
+				}
 				self.announced = true;
 				writer.buffer(&Wire::Route { offer })
 			}

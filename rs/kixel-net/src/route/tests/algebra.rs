@@ -1058,6 +1058,19 @@ fn claim_vectors() -> String {
 	let mut route = Offer::own(ME, ME, false).unwrap();
 	route.cost = 1;
 	let opt = |n: Option<u64>| n.map_or_else(|| "nothing".into(), |n| format!("(just {n})"));
+	let mut link = port(&mut samples, Role::Endpoint);
+	for (hops, cost) in [(None, 1), (Some(31), 1), (Some(32), 1), (Some(32), 0)] {
+		published.hops = hops;
+		link.cost = cost;
+		let admitted = published.adopted(ME.relay, true, &link).is_some();
+		writeln!(
+			out,
+			"\n_ : limited {cost} (full {}) trivial ≡ {}\n_ = refl",
+			opt(hops.map(u64::from)),
+			if admitted { "trivial" } else { "invalid" }
+		)
+		.unwrap();
+	}
 	for (hops, first, trunk) in [
 		(Some(1), Some(7), Some(30)),
 		(Some(0), Some(0), None),
