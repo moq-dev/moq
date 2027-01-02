@@ -411,9 +411,9 @@ rec {
       debug = internal.debugCrate { inherit packageId; };
     };
     "qmux" = rec {
-      packageId = "qmux 0.8.6";
+      packageId = "qmux 0.8.7";
       build = internal.buildRustCrateWithFeatures {
-        packageId = "qmux 0.8.6";
+        packageId = "qmux 0.8.7";
       };
 
       # Debug support which might change between releases.
@@ -16059,7 +16059,7 @@ rec {
       };
       "kuic" = rec {
         crateName = "kuic";
-        version = "0.1.6";
+        version = "0.1.7";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -16539,7 +16539,7 @@ rec {
       };
       "libmoq" = rec {
         crateName = "libmoq";
-        version = "0.22.11";
+        version = "0.22.12";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -18656,7 +18656,7 @@ rec {
       };
       "moq-cli" = rec {
         crateName = "moq-cli";
-        version = "0.22.11";
+        version = "0.22.12";
         edition = "2024";
         crateBin = [
           {
@@ -19376,7 +19376,7 @@ rec {
       };
       "moq-ffi" = rec {
         crateName = "moq-ffi";
-        version = "0.22.11";
+        version = "0.22.12";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19536,7 +19536,7 @@ rec {
       };
       "moq-gst" = rec {
         crateName = "moq-gst";
-        version = "0.22.11";
+        version = "0.22.12";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20586,7 +20586,7 @@ rec {
       };
       "moq-relay" = rec {
         crateName = "moq-relay";
-        version = "0.22.6";
+        version = "0.22.7";
         edition = "2024";
         crateBin = [
           {
@@ -20747,7 +20747,7 @@ rec {
           }
           {
             name = "qmux";
-            packageId = "qmux 0.8.6";
+            packageId = "qmux 0.8.7";
             usesDefaultFeatures = false;
           }
           {
@@ -21137,7 +21137,7 @@ rec {
       };
       "moq-rtsp" = rec {
         crateName = "moq-rtsp";
-        version = "0.0.12";
+        version = "0.0.13";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21564,7 +21564,7 @@ rec {
       };
       "moq-tokio" = rec {
         crateName = "moq-tokio";
-        version = "0.22.6";
+        version = "0.22.7";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21659,7 +21659,7 @@ rec {
           }
           {
             name = "qmux";
-            packageId = "qmux 0.8.6";
+            packageId = "qmux 0.8.7";
             usesDefaultFeatures = false;
           }
           {
@@ -22064,7 +22064,7 @@ rec {
       };
       "moq-uring" = rec {
         crateName = "moq-uring";
-        version = "0.22.6";
+        version = "0.22.7";
         edition = "2024";
         crateBin = [
           {
@@ -22853,7 +22853,7 @@ rec {
       };
       "moq-webrtc" = rec {
         crateName = "moq-webrtc";
-        version = "0.22.11";
+        version = "0.22.12";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -41817,9 +41817,9 @@ rec {
           "ws"
         ];
       };
-      "qmux 0.8.6" = rec {
+      "qmux 0.8.7" = rec {
         crateName = "qmux";
-        version = "0.8.6";
+        version = "0.8.7";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;

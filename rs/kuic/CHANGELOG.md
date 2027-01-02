@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/moq-dev/moq/compare/kuic-v0.1.6...kuic-v0.1.7) - 2027-01-02
+
+### Fixed
+
+- *(kuic)* return connection credit for unsent bytes when a stream resets
+
+### Other
+
+- *(kuic)* expect reset streams to give back unsent credit
+
 ## [0.1.6](https://github.com/moq-dev/moq/compare/kuic-v0.1.5...kuic-v0.1.6) - 2026-12-24
 
 ### Fixed

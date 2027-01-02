@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "kuic"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "moq-tokio"
-version = "0.22.6"
+version = "0.22.7"
 dependencies = [
  "bytes",
  "dns-lookup",
@@ -2371,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "qmux"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "bytes",
  "futures",
