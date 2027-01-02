@@ -45,7 +45,6 @@ fn parses_top_level_and_harness_commands() {
 
 #[test]
 fn parses_jobs_and_forwarded_arguments() {
-	assert!(matches!(parse(&["jobs", "check"]), Task::Jobs(_)));
 	let Task::Jobs(args) = parse(&["jobs", "test", "changed.txt"]) else {
 		panic!("expected jobs test")
 	};

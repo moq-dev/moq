@@ -529,7 +529,7 @@ class QueryTests(unittest.TestCase):
 
     def test_times_record_each_phases_wall_and_child_cpu(self):
         # The busy loop runs in a child of the phase, so only waited-for children count.
-        self.stub_ci('case "$*" in "gh check") i=0; while ((i < 300000)); do i=$((i + 1)); done ;; esac\n')
+        self.stub_ci('case "$*" in "gh check"*) i=0; while ((i < 300000)); do i=$((i + 1)); done ;; esac\n')
         self.change("quest/m1/example.md")
         times = self.root / "times"
         result = subprocess.run(
@@ -549,7 +549,7 @@ class QueryTests(unittest.TestCase):
         self.assertRegex(result.stderr, r"\d+ +\d+  check gh\n")
 
     def test_fail_fast_stops_a_serial_run_at_the_first_failure(self):
-        self.stub_ci('case "$*" in "gh check") exit 4 ;; esac\n')
+        self.stub_ci('case "$*" in "gh check"*) exit 4 ;; esac\n')
         self.change("js/net/src/index.ts")
         self.change("kt/Example.kt")
         result = subprocess.run(
@@ -1133,7 +1133,81 @@ esac
                     selected.add("rattle")
                 self.assertEqual(selected, set(expected.split()))
                 # The workflow lints gate every diff.
-                self.assertIn("gh check", calls)
+                self.assertTrue(any(call.startswith("gh check always") for call in calls), calls)
+
+    def gh_checks(self, *paths, action="ci", **env):
+        """The groups of sh/gh/check.txt a diff of these paths runs, or None when it runs no check."""
+        for path in paths:
+            self.change(path)
+        self.stub_ci()
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", action, "origin/main"],
+            cwd=self.repo,
+            env=dict(self.env, **env),
+            text=True,
+            capture_output=True,
+        )
+        self.git("checkout", "--", ".")
+        self.git("clean", "-fdq")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [call for call in (self.root / "calls").read_text().splitlines() if call.startswith("gh check")]
+        self.assertLessEqual(len(calls), 1, calls)
+        return calls[0].removeprefix("gh check").split() if calls else None
+
+    def test_gh_check_runs_the_groups_a_diff_can_break(self):
+        (self.repo / "sh/gh").mkdir()
+        shutil.copy(ROOT / "sh/gh/check.txt", self.repo / "sh/gh/check.txt")
+        self.commit_base()
+        every = {"always", "workflows", "rust"}
+        listed = [line.split(" ", 1) for line in (ROOT / "sh/gh/check.txt").read_text().splitlines() if line[0] != "#"]
+        self.assertEqual({group for group, _ in listed}, every)
+        # These read files across the tree, such as the quests test-inventory.allow names, so no diff skips them.
+        for script in ("sh/version.py", "sh/swole-pin.py", "sh/rs/verify-registry.py", "sh/gh/test-inventory.py"):
+            self.assertIn(["always", f"python3 {script}"], listed)
+        for path, groups in (
+            ("quest/m1/example.md", "always"),
+            ("doc/concept/example.md", "always"),
+            ("cpp/moq/FFI_VERSION", "always"),
+            ("js/net/src/index.ts", "always"),
+            (".github/workflows/alert.yml", "always workflows"),
+            (".github/actions/nextest/action.yml", "always workflows"),
+            (".github/zizmor.yml", "always workflows"),
+            ("sh/gh/alert.ts", "always workflows"),
+            # sh/rs/select.sh names these, and queue-nvidia-paths.test.ts runs it over every file.
+            (".github/actions/rust-cache/action.yml", "always workflows rust"),
+            (".github/workflows/queue.yml", "always workflows rust"),
+            (".github/workflows/queue-build.yml", "always workflows rust"),
+            (".github/workflows/queue-nvidia.yml", "always workflows rust"),
+            ("sh/gh/queue-nvidia-paths.test.ts", "always workflows rust"),
+            ("sh/jq.sh", "always workflows rust"),
+            ("flake.nix", "always workflows rust"),
+            ("bunfig.toml", "always workflows rust"),
+            ("rs/moq-net/src/lib.rs", "always rust"),
+            ("rs/added/Cargo.toml", "always rust"),
+            ("Cargo.lock", "always rust"),
+            ("sh/rs/reads.sh", "always rust"),
+            ("sh/workers.sh", ""),
+            ("sh/dispatch.d/rust.sh", "always rust"),
+            # Paths outside rs/ that Rust sources read.
+            ("vectors/json/window-regressions.json", "always rust"),
+            ("test/interop/added.ts", "always rust"),
+            # An empty list runs every group: the list, its runner, and its selection changed.
+            ("sh/gh/check.txt", ""),
+            ("sh/gh/check.sh", ""),
+            ("sh/dispatch.d/gh.sh", ""),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.gh_checks(path), groups.split())
+        self.assertEqual(self.gh_checks("quest/m1/example.md", "rs/moq-net/src/lib.rs"), ["always", "rust"])
+        # Naming the module runs it whole.
+        self.assertEqual(self.gh_checks("quest/m1/example.md", CHECK_MODULES="gh"), [])
+        self.assertIn("gh check", self.run_ci("--all"))
+
+    def test_a_local_check_runs_gh_check_only_for_its_own_files(self):
+        self.env.pop("CI_STRICT")
+        self.assertIsNone(self.gh_checks("rs/moq-net/src/lib.rs", action="check"))
+        self.assertEqual(self.gh_checks("version.json", action="check"), ["always"])
+        self.assertEqual(self.gh_checks(".github/workflows/alert.yml", action="check"), ["always", "workflows"])
 
     def rattle_workspace(self):
         for crate, deps in (("low", []), ("mid", ["low"]), ("alone", []), ("parity", ["mid"]), ("live_cases", ["low"])):
@@ -1379,7 +1453,7 @@ esac
                 for name in ("kani_kixel_net", "verus_moq_relay", "agda"):
                     self.assertIn(f"skipping {name}; its proof shell is Linux only", result.stdout + result.stderr)
                 calls = (self.root / "calls").read_text()
-                self.assertIn("gh check\n", calls)
+                self.assertRegex(calls, r"(?m)^gh check( always|$)")
                 self.assertNotRegex(calls, rf"just rs (kani|verify) |route-proof|\b({'|'.join(sorted(PROOFS))})\b")
         # The hosted release gate leaves them out by one name.
         ran, result = self.proofs(CHECK_MODULES="-proofs")

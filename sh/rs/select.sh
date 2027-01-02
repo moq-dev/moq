@@ -255,7 +255,8 @@ seeded() {
 # targets are 64-bit little-endian.
 platform_crates() {
     local files rc=0
-    files=$(git grep --untracked -lE \
+    # Git starts a thread per CPU, which on a large host spend more time on locks than on the search.
+    files=$(git -c grep.threads=8 grep --untracked -lE \
         'target_(os|family|env|vendor|arch)([^a-z_]|$)|cfg(_attr)?!?\((.*[^a-z_:])?(unix|windows)([^a-z_]|$)|^[[:space:]]*(unix|windows)[[:space:]]*[,)]|std::os::|CARGO_CFG_TARGET_|^\[target\.([^.]*-|.*(unix|windows|target_))|signal::(\{.*)?(unix|windows)|Unix(Stream|Listener|Datagram)|(^|[^[:alnum:]_])(libc|nix|rustix|windows_sys)::|^(\[.*dependencies\.)?(libc|nix|rustix|windows(-[a-z]+)*)([[:space:]]*=|[].])' \
         -- 'rs/*.rs' 'rs/*/Cargo.toml') || rc=$?
     ((rc <= 1)) || return "$rc"

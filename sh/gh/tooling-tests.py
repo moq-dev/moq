@@ -49,7 +49,7 @@ def discover() -> list[str]:
         stdout=subprocess.PIPE,
         text=True,
     ).stdout.split("\0")
-    # `just gh check` runs these whole on every diff.
+    # `just gh check` runs these whole on every diff that can break them.
     checked = {line.split()[-1].removeprefix("./") for line in Path("sh/gh/check.txt").read_text().splitlines()}
 
     def owned(path: Path) -> bool:

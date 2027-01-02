@@ -199,6 +199,8 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
 
     orphans: dict[str, str] = {}
     for name, text in tracked(root, "*.rs").items():
+        if "#[ignore" not in text:
+            continue
         for match in IGNORE.finditer(text):
             function = FUNCTION.search(text, match.end())
             if not function:
@@ -226,6 +228,9 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
 
     fuzzed = set()
     for text in workflows.values():
+        # Parsing YAML is most of this script's time, and a fuzz job names itself.
+        if "fuzz" not in text:
+            continue
         for job in (yaml.safe_load(text) or {}).get("jobs", {}).values():
             matrix = (job.get("strategy") or {}).get("matrix") or {}
             if isinstance(matrix, dict) and "fuzz" in json.dumps(job.get("steps", [])):
@@ -238,11 +243,15 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
     sources = tracked(
         root, "sh/gh/*.txt", "*justfile", "*.just", "*.sh", "*.py", "*.ts", "*.mts", "*.js", "*.yml", "*package.json"
     )
+    # Recipes and scripts first: they name most tests, and a search stops at the first that does.
+    sources = dict(sorted(sources.items(), key=lambda source: source[0].endswith((".ts", ".mts", ".js", ".py"))))
     reached = "\n".join(bodies[name] for name in ci)
     for name in tracked(root, "js/*/bench/*.ts", "js/*/bench/**/*.ts"):
         if name.endswith((".d.ts", ".test.ts")):
             continue
         path = Path(name)
+        if name in scripts_timed or str(path.relative_to("js")) in reached:
+            continue
         bench = "/".join(path.parts[:3]) + "/"
         load = re.compile(rf"[\"'`/]{re.escape(path.stem)}(?:\.[cm]?[jt]s)?[\"'`]")
         loaded = any(
@@ -250,7 +259,7 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
             for other, text in sources.items()
             if other != name
         )
-        if not (loaded or name in scripts_timed or str(path.relative_to("js")) in reached):
+        if not loaded:
             orphans[f"script {name}"] = name
     # A package whose own `bun test` script runs, or a Worker sh/js/workers.sh tests by
     # its lockfile once it has a `src/*.test.ts`, discovers every `*.test.ts` under it.
