@@ -9,10 +9,18 @@ import { Origin, Path, Time } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { key } from "../../json/src/key.test-util.ts";
 import { accept, connect } from "../../net/src/connection/index.ts";
+import { Fetch, FetchOk } from "../../net/src/ietf/fetch.ts";
 import * as Ietf from "../../net/src/ietf/index.ts";
+import { FetchFrame } from "../../net/src/ietf/object.ts";
+import { RequestError } from "../../net/src/ietf/request.ts";
+import { NativeSession } from "../../net/src/ietf/session.ts";
+import { Subscribe, SubscribeOk } from "../../net/src/ietf/subscribe.ts";
+import { Subscriber as IetfSubscriber } from "../../net/src/ietf/subscriber.ts";
+import { TrackStatusRequest } from "../../net/src/ietf/track.ts";
 import { hooks } from "../../net/src/internal.ts";
 import * as Lite from "../../net/src/lite/index.ts";
 import { createMockTransportPair, manual } from "../../net/src/mock.ts";
+import { Reader, Stream, Writer } from "../../net/src/stream.ts";
 import { wireOf } from "../../net/src/wire.ts";
 import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
@@ -1695,6 +1703,284 @@ describe("DVR history catalog", () => {
 			source.close();
 			sync.close();
 			for (const session of sessions) session.abort();
+			pair.server.close();
+			clientOrigin.close();
+			producer.close();
+			relay.close();
+			warning.mockRestore();
+			await clock.advance(Duration.ZERO);
+		}
+	});
+
+	it("does not return a stale cached group 0 on moq-transport without TRACK_STATUS", async () => {
+		const clock = manual();
+		onTestFinished(() => clock[Symbol.dispose]());
+		const version = Ietf.Version.DRAFT_18;
+		const pair = createMockTransportPair(Ietf.ALPN.DRAFT_18);
+		const session = new NativeSession(pair.server, version, true);
+		const subscriber = new IetfSubscriber({ session });
+		const consumed = subscriber.consume(Path.from("room/archive.hang"));
+		const incoming = pair.client.incomingBidirectionalStreams.getReader();
+		const nextStream = async () => {
+			const res = await incoming.read();
+			if (res.done) throw new Error("missing request stream");
+			return new Stream({ ...res.value, version });
+		};
+		const warning = spyOn(console, "warn").mockImplementation(() => {});
+		const future = { ...video("vp8"), version: 6 };
+		const skippedPayload = new TextEncoder().encode(JSON.stringify({ video: { renditions: { future } } }));
+
+		// Learn the track via FETCH_OK (largest: undefined) after TRACK_STATUS is refused, leaving
+		// cached group 0 on a received history copy with no vouched live edge.
+		const warm = consumed.track(Catalog.TRACK).fetchGroup(0n);
+		const statusStream = await nextStream();
+		expect(await statusStream.reader.u53()).toBe(TrackStatusRequest.id);
+		await TrackStatusRequest.decode(statusStream.reader, version);
+		const fetchStream = await nextStream();
+		expect(await fetchStream.reader.u53()).toBe(Fetch.id);
+		const fetchReq = await Fetch.decode(fetchStream.reader, version);
+		await statusStream.writer.u53(RequestError.id);
+		await new RequestError({ errorCode: 0x3, reasonPhrase: "no status" }).encode(statusStream.writer, version);
+		await fetchStream.writer.u53(FetchOk.idFor(version));
+		await new FetchOk({
+			endOfTrack: false,
+			endLocation: { group: 0n, object: 0n },
+			largest: undefined,
+			properties: { timescale: Time.Timescale.MILLI },
+		}).encode(fetchStream.writer, version);
+		const fetchBytes = await Writer.collect(version, async (writer) => {
+			await writer.u62(fetchReq.requestId);
+			await new FetchFrame({ payload: skippedPayload, priority: 0 }).encode(
+				writer,
+				{ group: 0n, object: 0, first: true, previousObject: undefined },
+				version,
+			);
+		});
+		const receiving = subscriber.handleFetch(new Reader(undefined, fetchBytes, version));
+		const warmedGroup = await warm;
+		// Keep a reader alive while Broadcast attaches so the fetched copy stays warm.
+		const sync = new Sync({ mode: "dvr" });
+		const source = new Broadcast({
+			broadcast: consumed,
+			enabled: true,
+			playout: { sync: new Signal(sync) },
+		});
+		try {
+			await waitFor(source.out.status, (value) => value === "unsupported");
+			// Before SUBSCRIBE_OK answers with the true largest (5000), the probe must not read
+			// cached group 0 and falsely mark atEdge = true.
+			await clock.advance(Duration.millis(50));
+			expect(source.atEdge.peek()).toBe(false);
+
+			// Now answer the client's SUBSCRIBE with largest = 5000: atEdge must remain false.
+			let subscribeStream: Stream | undefined;
+			while (!subscribeStream) {
+				const candidate = await nextStream();
+				const msgType = await candidate.reader.u53();
+				if (msgType === Subscribe.id) {
+					await Subscribe.decode(candidate.reader, version);
+					subscribeStream = candidate;
+				} else if (msgType === Fetch.id) {
+					await Fetch.decode(candidate.reader, version);
+					await candidate.writer.u53(RequestError.id);
+					await new RequestError({ errorCode: 0x3, reasonPhrase: "ignore extra fetch" }).encode(
+						candidate.writer,
+						version,
+					);
+				}
+			}
+			await subscribeStream.writer.u53(SubscribeOk.id);
+			await new SubscribeOk({
+				trackAlias: 1n,
+				largest: { groupId: 5000n, objectId: 0n },
+				properties: { timescale: Time.Timescale.MILLI },
+			}).encode(subscribeStream.writer, version);
+			await clock.advance(Duration.millis(50));
+			expect(source.atEdge.peek()).toBe(false);
+		} finally {
+			source.close();
+			sync.close();
+			warmedGroup.close();
+			await receiving.catch(() => {});
+			incoming.releaseLock();
+			consumed.close();
+			session.close();
+			pair.server.close();
+			warning.mockRestore();
+			await clock.advance(Duration.ZERO);
+		}
+	});
+
+	it("closes the edge probe cleanly on abort without leaving groups or subscriptions open", async () => {
+		const clock = manual();
+		onTestFinished(() => clock[Symbol.dispose]());
+		const warning = spyOn(console, "warn").mockImplementation(() => {});
+		onTestFinished(() => warning.mockRestore());
+		const future = { ...video("vp8"), version: 6 };
+		const skipped = { video: { renditions: { future } } };
+
+		// Part 1: an open newer group whose header arrived without frame 0 yet must never leave a
+		// pending readFrame() or open Group.Consumer when the probe is aborted (e.g. by a newer
+		// readable catalog snapshot arriving on the same track).
+		let pendingReads = 0;
+		const origReadFrame = Moq.Group.Consumer.prototype.readFrame;
+		const readSpy = spyOn(Moq.Group.Consumer.prototype, "readFrame").mockImplementation(function (
+			this: Moq.Group.Consumer,
+		) {
+			pendingReads++;
+			return origReadFrame.call(this).finally(() => {
+				pendingReads--;
+			});
+		});
+		const broadcast = new Moq.Broadcast.Producer();
+		const track = defined(broadcast.createTrack(Catalog.TRACK, { timescale: Time.Timescale.MILLI, maxAge: null }));
+		const producer = new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false });
+		producer.update(skipped, Time.Timestamp.fromMillis(0));
+		producer.update({ video: { renditions: { hd: video("vp8") } } }, Time.Timestamp.fromMillis(2000));
+		// Open group 5000 with no frame 0 yet (as a group stream header before frame 0 lands):
+		// any group-reading probe would dequeue group 5000 and park in readFrame().
+		const openGroup = hooks.receiveGroup(track, { start: 5000n, offset: 0 });
+		const sync = new Sync({ mode: "dvr" });
+		const source = new Broadcast({
+			broadcast: broadcast.consume(),
+			enabled: true,
+			playout: { sync: new Signal(sync) },
+		});
+		try {
+			await waitFor(source.out.status, (value) => value === "unsupported");
+			await clock.advance(Duration.millis(50));
+			expect(source.atEdge.peek()).toBe(false);
+			// The answered() probe reads no group or frame, so an open newer group without frame 0
+			// never parks in readFrame() or keeps demand open on group 5000.
+			expect(pendingReads).toBe(0);
+			expect(openGroup.demand().wanted.peek()).toBe(false);
+			// Seek to the readable snapshot at 2 s (window [2000, 3000], below group 5000) and confirm
+			// nothing remains open on group 5000.
+			sync.seek(Duration.secs(2));
+			await waitFor(source.out.status, (value) => value === "live");
+			await clock.advance(Duration.millis(50));
+			expect(pendingReads).toBe(0);
+			expect(openGroup.demand().wanted.peek()).toBe(false);
+		} finally {
+			readSpy.mockRestore();
+			source.close();
+			sync.close();
+			openGroup.finish();
+			producer.close();
+			broadcast.close();
+		}
+
+		// Part 2: aborting a pending answered() probe on a cached moq-lite-07 track (`largest: "unknown"`)
+		// closes the live probe subscription and drops track demand completely.
+		const name = Path.from("room/archive.hang");
+		const relay = new Origin.Producer();
+		const cachedTrack = defined(
+			publish(relay, name).createTrack(Catalog.TRACK, { timescale: Time.Timescale.MILLI, maxAge: null }),
+		);
+		const cachedProducer = new Json.Snapshot.Producer<Catalog.Root>({ track: cachedTrack, deltas: false });
+		cachedProducer.update(skipped, Time.Timestamp.fromMillis(0));
+		hooks.receiveTrack(cachedTrack);
+		hooks.cacheTrack(cachedTrack);
+
+		const clientOrigin = new Origin.Producer();
+		const url = new URL("https://relay.example/room");
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		const sessions = await Promise.all([
+			connect({ url, transport: pair.client, consume: clientOrigin }),
+			accept({ transport: pair.server, url, publish: relay.consume() }),
+		]);
+		const sync2 = new Sync({ mode: "dvr" });
+		const source2 = new Broadcast({
+			origin: clientOrigin,
+			name,
+			enabled: true,
+			playout: { sync: new Signal(sync2) },
+		});
+		try {
+			await waitFor(source2.out.status, (value) => value === "unsupported");
+			await clock.advance(Duration.millis(50));
+			expect(source2.atEdge.peek()).toBe(false);
+			source2.close();
+			await waitFor(cachedTrack.demand().wanted, (wanted) => wanted === false);
+			expect(source2.atEdge.peek()).toBe(false);
+		} finally {
+			source2.close();
+			sync2.close();
+			for (const s of sessions) s.abort();
+			pair.server.close();
+			clientOrigin.close();
+			cachedProducer.close();
+			relay.close();
+			await clock.advance(Duration.ZERO);
+		}
+	});
+
+	it("preserves full tick precision on non-millisecond timescales (90 kHz)", async () => {
+		const clock = manual();
+		onTestFinished(() => clock[Symbol.dispose]());
+		const warning = spyOn(console, "warn").mockImplementation(() => {});
+		const owner = new Origin.Producer();
+		const name = Path.from("room/archive.hang");
+		const timescale = Time.Timescale(90_000);
+		const track = defined(publish(owner, name).createTrack(Catalog.TRACK, { timescale, maxAge: null }));
+		const producer = new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false });
+		const future = { ...video("vp8"), version: 6 };
+		// Tick 1 at 90 kHz is 11.1111... µs, which Duration.micros() rounds down to 11.111 µs.
+		producer.update({ video: { renditions: { future } } }, new Time.Timestamp(1, timescale));
+		const sync = new Sync({ mode: "dvr" });
+		const source = new Broadcast({
+			origin: owner,
+			name,
+			enabled: true,
+			playout: { sync: new Signal(sync) },
+		});
+		try {
+			await waitFor(source.out.status, (value) => value === "unsupported");
+			await waitFor(source.atEdge, (value) => value === true);
+		} finally {
+			source.close();
+			sync.close();
+			producer.close();
+			owner.close();
+			warning.mockRestore();
+			await clock.advance(Duration.ZERO);
+		}
+	});
+
+	it("settles on pre-07 moq-lite (moq-lite-06) when the first group arrives", async () => {
+		const clock = manual();
+		onTestFinished(() => clock[Symbol.dispose]());
+		const warning = spyOn(console, "warn").mockImplementation(() => {});
+		const relay = new Origin.Producer();
+		const name = Path.from("room/archive.hang");
+		const track = defined(
+			publish(relay, name).createTrack(Catalog.TRACK, { timescale: Time.Timescale.MILLI, maxAge: null }),
+		);
+		const producer = new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false });
+		const future = { ...video("vp8"), version: 6 };
+		producer.update({ video: { renditions: { future } } }, Time.Timestamp.fromMillis(0));
+
+		const clientOrigin = new Origin.Producer();
+		const url = new URL("https://relay.example/room");
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		const sessions = await Promise.all([
+			connect({ url, transport: pair.client, consume: clientOrigin }),
+			accept({ transport: pair.server, url, publish: relay.consume() }),
+		]);
+		const sync = new Sync({ mode: "dvr" });
+		const source = new Broadcast({
+			origin: clientOrigin,
+			name,
+			enabled: true,
+			playout: { sync: new Signal(sync) },
+		});
+		try {
+			await waitFor(source.out.status, (value) => value === "unsupported");
+			expect(source.atEdge.peek()).toBe(true);
+		} finally {
+			source.close();
+			sync.close();
+			for (const s of sessions) s.abort();
 			pair.server.close();
 			clientOrigin.close();
 			producer.close();

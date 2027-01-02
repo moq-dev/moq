@@ -3,11 +3,11 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import * as Msf from "@moq/msf";
 import type * as Moq from "@moq/net";
-import { Errors as NetError, Path, Track } from "@moq/net";
+import { Errors as NetError, Path, Time, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Readonlys, Signal, type SignalInputs } from "@moq/signals";
 import { status } from "./flow.ts";
 import { type FromBroadcast, type FromConnection, type FromOrigin, resolveFrom } from "./from.ts";
-import { historyWindow, ticksAt } from "./media.ts";
+import { historyWindow } from "./media.ts";
 import type { Origin, Sync } from "./sync.ts";
 
 type ReferencedRendition = {
@@ -350,8 +350,8 @@ export type BroadcastOutput = {
 type Progress = Exclude<Status, "connecting" | "offline"> | "absent";
 
 // A catalog read: the catalog, the timeline origin it was read at when that matters, whether it
-// already reads the track's live edge, and its media timestamp in microseconds for history reads.
-type Read = { catalog: Catalog.Root; origin?: Origin; edge?: boolean; at?: number };
+// already reads the track's live edge, and its group key in track ticks for history reads.
+type Read = { catalog: Catalog.Root; origin?: Origin; edge?: boolean; group?: bigint };
 type Reads = AsyncGenerator<Read, void, undefined>;
 
 // One catalog encoding, read oldest first from a subscription: each snapshot and when it takes effect.
@@ -450,24 +450,36 @@ async function* readHistory(
 			return;
 		}
 		const at = Duration.micros(snapshot.at.asMicros());
-		window.open(ticksAt(at, timescale));
+		// Key the group directly from the snapshot's full-precision timestamp in track ticks so
+		// non-millisecond timescales (e.g. 90 kHz) never drift across Duration's nanosecond rounding.
+		const group = BigInt(Time.floorAt(snapshot.at, timescale));
+		window.open(group);
 		// The opening snapshot names what to subscribe at the origin, so it applies at once, as does one
 		// the clock already skipped past.
 		if (applied) await paced((wait) => sync.waitForWindow(at, wait));
 		if (signal.aborted) return;
 		applied = true;
-		yield { catalog: snapshot.value, origin, at: at.asMicros() };
+		yield { catalog: snapshot.value, origin, group };
 	}
 }
 
-// Read the track's latest catalog timestamp once over a live subscription (works across moq-lite
-// versions, cached copies without a vouched bounded edge, and moq-transport).
-async function latestTimestamp(
+// Probe whether a history snapshot at `group` ticks is at the track's live edge via a live
+// subscription's `answered()`, reading no group or frame. Both hang (`Catalog.SNAPSHOT` uses
+// `snapshotOnly: true`, ignoring any later delta frames in a group) and MSF carry one catalog per
+// group keyed by its start in ticks, so comparing `group` against `answered.group` is exact.
+// (`broadcast.meta()` does not expose `answered()`, so this subscribes on `track` and closes at once.)
+//
+// - `undefined` (empty track): no newer snapshot exists, so the snapshot already held is at the edge.
+// - `Position`: at the edge iff `group >= answered.group`.
+// - rejection (refused, aborted, or closed before answered): return `false` so playback never jumps
+//   to live without a vouched edge answer.
+async function probeAtEdge(
 	signal: AbortSignal,
 	track: Moq.Track.Consumer,
 	format: "hang" | "msf",
-): Promise<number | undefined> {
-	if (signal.aborted) return undefined;
+	group: bigint,
+): Promise<boolean> {
+	if (signal.aborted) return false;
 	const subscription =
 		format === "hang"
 			? Catalog.SNAPSHOT.subscription
@@ -481,25 +493,10 @@ async function latestTimestamp(
 	const close = () => sub.close();
 	signal.addEventListener("abort", close, { once: true });
 	try {
-		const ordered = sub.ordered();
-		for (;;) {
-			let group = await ordered.nextGroup();
-			if (!group) return undefined;
-			for (;;) {
-				let newer: Moq.Group.Consumer | undefined;
-				try {
-					newer = ordered.tryNextGroup();
-				} catch {
-					break;
-				}
-				if (!newer) break;
-				group.close();
-				group = newer;
-			}
-			const frame = await group.readFrame().catch(() => undefined);
-			group.close();
-			if (frame) return frame.timestamp.asMicros();
-		}
+		const answered = await sub.answered();
+		return answered === undefined || group >= answered.group;
+	} catch {
+		return false;
 	} finally {
 		signal.removeEventListener("abort", close);
 		close();
@@ -1038,7 +1035,9 @@ export class BroadcastReader {
 						latest: () => latest(scope, origin),
 					})
 				: latest(scope, origin);
-			const probeEdge = dvr ? (signal: AbortSignal) => latestTimestamp(signal, track, format) : undefined;
+			const probeEdge = dvr
+				? (signal: AbortSignal, group: bigint) => probeAtEdge(signal, track, format, group)
+				: undefined;
 			this.#readCatalog(scope, name, format, reads, probeEdge);
 		});
 	}
@@ -1056,7 +1055,7 @@ export class BroadcastReader {
 		name: Path.Valid,
 		format: CatalogFormat,
 		reads: Reads,
-		probeEdge?: (signal: AbortSignal) => Promise<number | undefined>,
+		probeEdge?: (signal: AbortSignal, group: bigint) => Promise<boolean>,
 	): void {
 		const abort = scope.abort;
 		let edgeProbe: AbortController | undefined;
@@ -1089,16 +1088,16 @@ export class BroadcastReader {
 					if (next.origin) this.#place(next.origin);
 					this.#atEdge.set(next.edge ?? false);
 					this.#progress.set(nextStatus);
-					if (nextStatus === "unsupported" && !next.edge && next.at !== undefined && probeEdge) {
-						const at = next.at;
+					if (nextStatus === "unsupported" && !next.edge && next.group !== undefined && probeEdge) {
+						const group = next.group;
 						const probe = new AbortController();
 						edgeProbe = probe;
 						const onAbort = () => probe.abort();
 						abort.addEventListener("abort", onAbort, { once: true });
-						void probeEdge(probe.signal)
-							.then((newest) => {
+						void probeEdge(probe.signal, group)
+							.then((atEdge) => {
 								if (probe.signal.aborted || edgeProbe !== probe) return;
-								if (newest === undefined || at >= newest) this.#atEdge.set(true);
+								if (atEdge) this.#atEdge.set(true);
 							})
 							.catch(() => {})
 							.finally(() => abort.removeEventListener("abort", onAbort));
