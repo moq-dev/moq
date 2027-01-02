@@ -232,6 +232,11 @@ export class Backpressure {
 		if (dropQueued) {
 			this.#queued = undefined;
 			this.#complete = false;
+			// An interrupted decode may be waiting on a target that the discarded queue can no
+			// longer reach. Release it even when the new timeline has not anchored yet. The
+			// decode loop observes the reset and exits before submitting the old frame.
+			for (const { resolve } of this.#waiters) resolve();
+			this.#waiters = [];
 		}
 		this.#decoding = [];
 		this.#inserted = undefined;

@@ -222,6 +222,21 @@ test("a gap re-primes the decoder on the warmup before it, so the audio after it
 	expect(terminal.span(opus(1_020_000))).toEqual({ timestamp: 1_013_500, frameOffset: 0, frames: 960 });
 });
 
+test("a reset opening can restore gap warmup after its first packet", () => {
+	const terminal = new Terminal();
+	terminal.clear(312, 0);
+	update(terminal, frame(0n, 0));
+	terminal.warmup(80_000);
+	for (let i = 0; i < 6; i++) {
+		if (i > 0) update(terminal, frame(0n, i * 20_000));
+		terminal.decoded(packet(i * 20_000), Duration.micros(20_000));
+	}
+	expect(update(terminal, gap)).toBe(true);
+	update(terminal, frame(2n, 1_000_000));
+	const preroll = terminal.preroll();
+	expect(preroll.map((p) => p.timestamp)).toEqual([920_000, 940_000, 960_000, 980_000]);
+});
+
 // A reader can report a gap where nothing went missing, such as over keys a publisher never used.
 test("a gap with nothing missing leaves no hole in Opus output", () => {
 	const terminal = new Terminal();

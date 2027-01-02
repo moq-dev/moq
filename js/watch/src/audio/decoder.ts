@@ -38,6 +38,33 @@ import { Terminal } from "./terminal.ts";
 
 type FrameRead = Extract<Container.Read, { kind: "frame" }>;
 
+// A reset may outlive the attempt that was reading when it happened. Keep only the bounded set of
+// frame identities already observed so a reconnect cannot replay the cancelled cache burst.
+const RESET_IDENTITIES_MAX = 2048;
+type Reset = {
+	after: Instant;
+	pending: Signal<boolean>;
+	path: Moq.Path.Valid;
+	identity: string;
+	discarded: Set<string>;
+	// Historical reads keep their cursor locally. Their next buffered frame is the reset opening even
+	// though its transport arrival predates the reset.
+	dvr?: boolean;
+	// The first frame was read with zero opening warmup. Restore the configured value before decoding it.
+	opening?: boolean;
+};
+
+function frameIdentity(read: FrameRead): string {
+	return `${read.group}:${read.frame.timestamp.asMicros()}`;
+}
+
+function rememberResetIdentity(reset: Reset, identity: string): void {
+	reset.discarded.add(identity);
+	if (reset.discarded.size <= RESET_IDENTITIES_MAX) return;
+	const first = reset.discarded.values().next().value as string | undefined;
+	if (first !== undefined) reset.discarded.delete(first);
+}
+
 // Ranges this close are adjacent: the tolerance for float precision.
 const ADJACENT = Duration.millis(1);
 
@@ -198,8 +225,10 @@ type Attempt = {
 	trail?: { since: number; latest: number; least: number };
 	refill?: Container.ConsumerProps["refill"];
 	// A public reset drains this consumer until the first frame that arrived afterwards.
-	reset?: { after: Instant; pending: Signal<boolean> };
+	reset?: Reset;
 	interrupt?: (after: Instant) => void;
+	// The most recently read frame identities, copied into a reset that survives this attempt.
+	seen?: string[];
 };
 
 type CodecControl = {
@@ -289,6 +318,8 @@ export class Decoder {
 	#pending = new Signal<Attempt | undefined>(undefined);
 	// Audio does not hold the shared startup gate while a public reset waits for its next frame.
 	#resetting = new Signal(false);
+	// The ingress cutoff remains available to a same-rendition attempt opened after a reconnect.
+	#resetBoundary?: Reset;
 
 	// The live observer's max delay: the shared budget, raised to the delay plus the estimator's ceiling.
 	#observeMaxDelay = new Signal<Duration>(Duration.ZERO);
@@ -981,7 +1012,10 @@ export class Decoder {
 				identity: key,
 				order,
 				origin,
-				reset: undefined,
+				reset:
+					this.#resetBoundary?.path === active.path && this.#resetBoundary.identity === key
+						? this.#resetBoundary
+						: undefined,
 			};
 			if (this.#active) this.#pending.set(attempt);
 			else this.#activate(attempt);
@@ -994,8 +1028,10 @@ export class Decoder {
 	}
 
 	#stopActive(): void {
-		this.#active?.effect.close();
+		const active = this.#active;
+		active?.effect.close();
 		this.#active = undefined;
+		if (!active?.reset?.pending.peek() && !this.#pending.peek()?.reset?.pending.peek()) this.#resetting.set(false);
 	}
 
 	#activate(attempt: Attempt, least?: number): void {
@@ -1004,6 +1040,7 @@ export class Decoder {
 		this.#stopActive();
 		this.#active = attempt;
 		this.#pending.set(undefined);
+		this.#resetting.set(attempt.reset?.pending.peek() === true);
 		this.#phase.set({
 			kind: "running",
 			key: attempt.key,
@@ -1120,9 +1157,18 @@ export class Decoder {
 		const codec: CodecControl = { open, fail };
 		open(true);
 		const interrupt = (after: Instant) => {
-			const reset = attempt.reset ?? { after, pending: new Signal(true) };
+			const reset =
+				attempt.reset ??
+				({
+					after,
+					pending: new Signal(true),
+					path: attempt.path,
+					identity: attempt.identity,
+					discarded: new Set(attempt.seen ?? []),
+				} satisfies Reset);
 			reset.after = after;
-			reset.pending.set(true);
+			reset.pending.set(!reset.dvr);
+			if (reset.dvr) reset.opening = true;
 			attempt.reset = reset;
 			attempt.expected = undefined;
 			attempt.resample = undefined;
@@ -1148,15 +1194,30 @@ export class Decoder {
 		for (;;) {
 			const next = await nextMedia(consumer, effect.abort);
 			if (effect.abort.aborted) break;
+			if (next?.kind === "frame") {
+				const identity = frameIdentity(next);
+				const seen = (attempt.seen ??= []);
+				seen.push(identity);
+				if (seen.length > RESET_IDENTITIES_MAX) seen.shift();
+				const reset = attempt.reset;
+				// Keep applying the arrival cutoff after the first new frame. A reordered frame that
+				// was already in flight when reset ran still belongs to the cancelled timeline.
+				if (reset && !reset.dvr && (next.frame.arrival.le(reset.after) || reset.discarded.has(identity))) {
+					rememberResetIdentity(reset, identity);
+					continue;
+				}
+				if (reset?.pending.peek()) {
+					// Restore the configured warmup after the first post-reset frame. The reset's
+					// opening frame gets no old-epoch preroll, while a later gap still does.
+					reset.pending.set(false);
+					this.#resetting.set(false);
+					reset.opening = true;
+				}
+			}
 			// A public reset starts a fresh live join at the latest group. Drain anything that was already
 			// received when reset was called, including frames replayed from the relay's cache, without
 			// handing it to the reorder queue or codec. Ends and gaps from that old burst carry no boundary
 			// for the new timeline either.
-			if (attempt.reset?.pending.peek() && next?.kind === "frame") {
-				if (!next.frame.arrival.gt(attempt.reset.after)) continue;
-				attempt.reset.pending.set(false);
-				this.#resetting.set(false);
-			}
 			if (next?.kind !== "frame") {
 				// The track ending, or a gap or end, cuts a held head short.
 				if (!(await play(order.flush()))) return;
@@ -1281,7 +1342,13 @@ export class Decoder {
 			}
 		}
 		if (jump && !terminal.ends(read)) terminal.update({ kind: "gap" }, attempt.read);
-		if (this.#onRead(attempt, read) || jump) this.#reprime(attempt, codec, config, order);
+		const reset = attempt.reset;
+		const epoch = this.#onRead(attempt, read);
+		if (reset?.opening) {
+			terminal.warmup(warmup(attempt.config).asMicros());
+			reset.opening = false;
+		}
+		if (epoch || jump) this.#reprime(attempt, codec, config, order);
 		return true;
 	}
 
@@ -1793,21 +1860,40 @@ export class Decoder {
 	reset(): void {
 		const after = now();
 		const active = this.#active;
-		this.#pending.peek()?.effect.close();
-		this.#pending.set(undefined);
+		const pending = this.#pending.peek();
 		this.#flush(true);
 		this.#out.buffered.set([]);
-		if (!active) {
+		const owner = active ?? pending;
+		if (!owner) {
 			this.#resetting.set(false);
 			return;
 		}
-		const reset = active.reset ?? { after, pending: new Signal(true) };
+		const reset: Reset = {
+			after,
+			pending: new Signal(this.sync.mode.peek() !== "dvr"),
+			path: owner.path,
+			identity: owner.identity,
+			discarded: new Set([...(active?.seen ?? []), ...(pending?.seen ?? [])]),
+			dvr: this.sync.mode.peek() === "dvr",
+		};
+		while (reset.discarded.size > RESET_IDENTITIES_MAX) {
+			const first = reset.discarded.values().next().value as string | undefined;
+			if (first === undefined) break;
+			reset.discarded.delete(first);
+		}
 		reset.after = after;
-		reset.pending.set(true);
-		active.reset = reset;
-		active.interrupt?.(after);
+		this.#resetBoundary = reset;
+		if (active) {
+			active.reset = reset;
+			active.interrupt?.(after);
+		}
+		if (pending) {
+			pending.reset = reset;
+			pending.interrupt?.(after);
+		}
 		this.#track.reset();
-		this.#resetting.set(true);
+		if (reset.dvr) reset.opening = true;
+		this.#resetting.set(!reset.dvr);
 	}
 
 	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a

@@ -446,7 +446,7 @@ export class Decoder {
 		if (this.#timelineEpoch === undefined) this.#timelineEpoch = epoch;
 		else if (epoch !== this.#timelineEpoch) {
 			this.#timelineEpoch = epoch;
-			if (!active?.skipTimelineEpoch(epoch)) active?.reset();
+			if (!active?.skipTimelineEpoch(epoch)) active?.reset(now());
 		}
 	}
 
@@ -989,6 +989,8 @@ class Rendition {
 
 	// A timeline restart makes the next decoded frame decide whether the codec resets.
 	#resetPending = false;
+	// Frames delivered with an arrival at or before this boundary belong to the cancelled timeline.
+	#resetAfter?: Instant;
 	// Counts timeline restarts. A picture whose clock wait resolved before one, but whose callback
 	// resumes after it, belongs to the old timeline and must neither show nor stamp `timestamp`.
 	#generation = 0;
@@ -1448,6 +1450,12 @@ class Rendition {
 					continue;
 				}
 				const { frame } = next;
+				// A reset can leave the old consumer in flight. Keep applying the ingress cutoff
+				// after the first fresh keyframe so reordered cache frames never re-enter the queue.
+				if (this.#resetAfter && frame.arrival.lt(this.#resetAfter)) {
+					this.#receive(frame, false);
+					continue;
+				}
 
 				// Leave playable pictures upstream at capacity. A hitch can release every
 				// parked picture while the codec still holds their replacements. Only the
@@ -1782,17 +1790,24 @@ class Rendition {
 		return true;
 	}
 
-	reset(): void {
+	reset(after: Instant = now()): void {
+		this.#resetAfter = after;
+		this.#recovery.restart();
 		this.#onBreak();
 	}
 
 	#onBreak(): void {
+		const pendingFinish = this.#queue
+			.slice(this.#head)
+			.find((item): item is Extract<QueueItem, { kind: "finish" }> => item?.kind === "finish");
 		this.#health = undefined;
 		this.#generation++;
 		this.#onRestart(this);
 		this.#resume = undefined;
 		this.#holed = false;
+		this.#submitted = undefined;
 		this.#clearQueue();
+		if (pendingFinish) this.#enqueue(pendingFinish);
 		this.#wakeDecode();
 		this.#wakeDrain();
 		this.first.set(undefined);

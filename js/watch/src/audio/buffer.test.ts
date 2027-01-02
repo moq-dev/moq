@@ -556,6 +556,16 @@ describe("Backpressure", () => {
 		expect(Bun.peek.status(wait)).toBe("pending");
 		controller.abort();
 	});
+
+	it("releases an interrupted wait even when the next target is far ahead", () => {
+		const gate = new Backpressure(1000, true, Duration.millis(2000));
+		gate.queued(ms(5000));
+		gate.observe(ms(0), true);
+		const wait = gate.wait(ms(10_000), new AbortController().signal);
+		expect(Bun.peek.status(wait)).toBe("pending");
+		gate.reset(true);
+		expect(Bun.peek.status(wait)).toBe("fulfilled");
+	});
 });
 
 // A worklet whose port records what the buffer posts and delivers state reports synchronously.

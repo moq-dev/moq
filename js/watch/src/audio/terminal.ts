@@ -108,6 +108,11 @@ export class Terminal {
 		this.#resetEpoch();
 	}
 
+	/** Restore the configured gap warmup after a reset's first frame used a zero opening warmup. */
+	warmup(micros: number): void {
+		this.#warmup = micros;
+	}
+
 	/** Whether applying a read would end a codec epoch, as `update` reports. */
 	ends(read: Update): boolean {
 		if (read.kind === "gap") return this.#started;
