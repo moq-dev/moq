@@ -440,7 +440,7 @@ impl Node {
             let of = link.pull.of_stream(stream);
             let is_known = of.is_some();
             let is_taken = turn == 0 && !is_resumed && rest.is_empty()
-                || link.recv(stream, &mut rest, &mut self.hub.lend(of), &mut peer.port);
+                || link.recv(stream, &mut rest, is_fin, usize::MAX, &mut self.hub.lend(of), &mut peer.port);
             if is_taken {
                 if is_fin {
                     let of = link.pull.of_stream(stream);

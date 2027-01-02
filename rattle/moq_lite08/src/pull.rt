@@ -5,7 +5,7 @@
 //! frames directly into `LiveTrack` or `Coalescer`'s streaming pull buffer with backpressure (`Pause::Opens` / `Pause::All`)
 //! and subscriber-side span accounting over `[start_floor, Resolved End)`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use fetch_coalesce::handler::Answer;
@@ -104,15 +104,15 @@ pub(crate) struct Tracked {
     pub(crate) resolved_end: Option<u64>,
     /// Keys accounted for in `[start_floor, resolved_end)` for bounded `Payload` / `Timing` subscriptions.
     pub(crate) accounted: RangeSet,
-    /// Incoming uni `0x0 GROUP` streams currently open or early for this subscription.
-    pub(crate) lanes: BTreeSet<u64>,
+    /// Last read of each GROUP. An early lane has not consumed its header yet.
+    pub(crate) lanes: BTreeMap<u64, Option<Instant>>,
     /// Uni `0x0 GROUP` streams paused awaiting `SUBSCRIBE_OK` or `Pause` release.
     pub(crate) paused: BTreeSet<u64>,
     pub(crate) pause: Pause,
     pub(crate) control_ended: bool,
     pub(crate) ending: Option<TrackEnd>,
-    /// Deadline by which delayed uni `GROUP` streams must settle a bounded subscription after control `FIN` / `SUBSCRIBE_END`.
-    pub(crate) grace_at: Option<Instant>,
+    /// Start of the current wait after control FIN / SUBSCRIBE_END, or after local credit returned.
+    grace_from: Option<Instant>,
 }
 
 /// One incoming uni `0x0 GROUP` stream feeding a `Tracked` subscription or pull.
@@ -137,12 +137,12 @@ impl Tracked {
             start_floor: 0,
             resolved_end: None,
             accounted: RangeSet::new(),
-            lanes: BTreeSet::new(),
+            lanes: BTreeMap::new(),
             paused: BTreeSet::new(),
             pause: Pause::None,
             control_ended: false,
             ending: None,
-            grace_at: None,
+            grace_from: None,
         }
     }
 
@@ -181,13 +181,44 @@ impl Tracked {
         self.accounted.gaps(&(self.start_floor..end)).next().is_none()
     }
 
-    /// Grace bounds a missing stream. Time spent reading a lane or waiting for local credit never counts.
+    /// Start a fresh wait on control end or when local credit returns. Pause::Opens
+    /// holds back new headers, but cannot excuse a stall on an already open group.
     pub(crate) fn check_grace(&mut self, now: Instant) {
-        if !self.lanes.is_empty() || self.pause != Pause::None {
-            self.grace_at = None;
-        } else if self.grace_at.is_none() && self.is_bounded() && !self.mode.is_info() && (self.control_ended || self.ending.is_some()) {
-            self.grace_at = Some(now.saturating_add(FIN_GRACE));
+        if !self.is_bounded() || self.mode.is_info() || !(self.control_ended || self.ending.is_some()) {
+            return;
         }
+        if self.pause == Pause::All || self.pause == Pause::Opens && !self.lanes.values().any(|at| at.is_some()) {
+            self.grace_from = None;
+        } else if self.grace_from.is_none() {
+            self.grace_from = Some(now);
+        }
+    }
+
+    /// Only actual consumption renews a lane. Before control ends no read can affect the deadline.
+    pub(crate) fn progress(&mut self, stream: u64, now: Instant) {
+        if self.grace_from.is_some() {
+            self.lanes.insert(stream, Some(now));
+        }
+    }
+
+    /// Once the last open group lands, give any missing groups their own grace period.
+    pub(crate) fn landed(&mut self, stream: u64) {
+        self.paused.remove(&stream);
+        if self.lanes.remove(&stream).is_some() && self.lanes.is_empty() {
+            self.grace_from = None;
+        }
+    }
+
+    /// Activity on another stream cannot hide a stalled group.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        let from = self.grace_from?;
+        let mut first: Option<Instant> = None;
+        for &read in self.lanes.values() {
+            if let Some(at) = read {
+                first = Some(first.map_or(at, |prev| prev.min(at)));
+            }
+        }
+        Some(first.unwrap_or(from).max(from).saturating_add(FIN_GRACE))
     }
 
     /// Whether this subscription has completely finished and can be retired.

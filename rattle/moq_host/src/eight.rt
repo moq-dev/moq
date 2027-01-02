@@ -37,12 +37,9 @@ use track_bridge::{Ask, Dropped, Finish, Start as From, Took};
 use crate::about::About;
 use crate::lend::{Lend, Loss};
 use crate::listing::heard;
-use crate::note::{CONNECTION, Note, Want};
+use crate::note::{CONNECTION, MAX_NOTES, Note, Want};
 use crate::origin::Kind;
 use crate::port::Port;
-
-/// Maximum queued peer notes before pausing incoming stream reads until drained.
-const MAX_NOTES: usize = 4096;
 
 /// What a request has to know of one of its group streams, which it is told with its next step.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
@@ -234,14 +231,14 @@ impl Eight {
         if !self.is_open {
             return bytes.len();
         }
-        if self.notes.len() >= MAX_NOTES {
-            self.note_paused.insert(stream);
-            return 0;
-        }
         let Eight { parts, port, notes, spare, subs, .. } = self;
         let Parts { any, halves } = parts.get_mut();
         let mut node = Node { lend, notes, halves, spare, subs };
-        on!(any, it => it.recv(stream, bytes, is_end, &mut node, port))
+        let taken = on!(any, it => it.recv(stream, bytes, is_end, &mut node, port));
+        if node.is_backlogged() && (taken < bytes.len() || is_end) {
+            self.note_paused.insert(stream);
+        }
+        taken
     }
 
     /// The peer gave up a stream.
@@ -357,10 +354,11 @@ impl Eight {
 
     /// A stream to offer again, with whatever is left of it.
     pub(crate) fn resumed(&mut self) -> Option<u64> {
-        if self.notes.len() < MAX_NOTES {
-            if let Some(stream) = self.note_paused.pop_first() {
-                return Some(stream);
-            }
+        if self.notes.len() >= MAX_NOTES {
+            return None;
+        }
+        if let Some(stream) = self.note_paused.pop_first() {
+            return Some(stream);
         }
         let (any, _) = self.split()?;
         on!(any, it => it.resumed())
@@ -780,6 +778,10 @@ fn loss_of(error: &StreamError) -> Loss {
 }
 
 impl Engine for Node<'_> {
+    fn is_backlogged(&self) -> bool {
+        self.notes.len() >= MAX_NOTES
+    }
+
     fn now(&self) -> Instant {
         self.lend.now
     }

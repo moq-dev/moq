@@ -270,7 +270,7 @@ impl<D: Dialect + Drop> Session<D> {
     pub fn deadline(&self) -> Option<Instant> {
         let mut first: Option<Instant> = None;
         for sub in self.subs.values() {
-            let Some(at) = sub.grace_at else { continue };
+            let Some(at) = sub.deadline() else { continue };
             if first.is_none_or(|first| at < first) {
                 first = Some(at);
             }
@@ -282,7 +282,7 @@ impl<D: Dialect + Drop> Session<D> {
     pub fn overdue(&self, now: Instant) -> Vec<Of> {
         let mut due = Vec::new();
         for sub in self.subs.values() {
-            if sub.grace_at.is_some_and(|at| at <= now) {
+            if sub.deadline().is_some_and(|at| at <= now) {
                 due.push(sub.of);
             }
         }
@@ -294,7 +294,7 @@ impl<D: Dialect + Drop> Session<D> {
     pub fn timeout<E: Engine, T: Transport>(&mut self, now: Instant, engine: &mut E, out: &mut T) {
         let mut expired = Vec::new();
         for (&id, sub) in self.subs.iter() {
-            if sub.grace_at.is_some_and(|at| at <= now) && engine.has(sub.of) {
+            if sub.deadline().is_some_and(|at| at <= now) && engine.has(sub.of) {
                 expired.push(id);
             }
         }
@@ -361,8 +361,16 @@ impl<D: Dialect + Drop> Session<D> {
                 bytes.len()
             }
             _ => {
+                let taken = bytes.len().saturating_sub(rest.len());
+                if taken > 0 {
+                    if let Role::Lane(lane) = &it.role {
+                        if let Some(sub) = self.subs.get_mut(&lane.id) {
+                            sub.progress(stream, engine.now());
+                        }
+                    }
+                }
                 self.keep(it, out);
-                bytes.len().saturating_sub(rest.len())
+                taken
             }
         }
     }
@@ -376,6 +384,9 @@ impl<D: Dialect + Drop> Session<D> {
     ) -> Turn {
         let bound = rest.len().saturating_add(4).min(MAX_WORK_STEPS);
         for _ in 0..bound {
+            if engine.is_backlogged() {
+                return Turn::Stuck;
+            }
             match self.step(it, rest, engine, out) {
                 Ok(Turn::Again) => {}
                 Ok(turn) => return turn,
@@ -392,6 +403,9 @@ impl<D: Dialect + Drop> Session<D> {
                     return Turn::Over;
                 }
             }
+        }
+        if engine.is_backlogged() {
+            return Turn::Stuck;
         }
         if !rest.is_empty() {
             self.resumed.push_back(it.stream);
@@ -508,8 +522,8 @@ impl<D: Dialect + Drop> Session<D> {
     }
 
     /// Nobody wants these groups any more.
-    fn drop_lanes<E: Engine, T: Transport>(&mut self, lanes: BTreeSet<u64>, engine: &mut E, out: &mut T) {
-        for stream in lanes {
+    fn drop_lanes<E: Engine, T: Transport>(&mut self, lanes: BTreeMap<u64, Option<Instant>>, engine: &mut E, out: &mut T) {
+        for (stream, _) in lanes {
             if let Some(mut it) = self.all.take(stream) {
                 if let Role::Lane(lane) = std::mem::replace(&mut it.role, Role::Done { is_strict: false }) {
                     lane.intake.release(engine.slab());
@@ -541,7 +555,7 @@ impl<D: Dialect + Drop> Session<D> {
     fn retract_lanes<E: Engine, T: Transport>(&mut self, id: u64, start: u64, end: u64, engine: &mut E, out: &mut T) {
         let Some(sub) = self.subs.get(&id) else { return };
         let mut victims = Vec::new();
-        for &stream in sub.lanes.iter() {
+        for &stream in sub.lanes.keys() {
             if let Some(it) = self.all.get_mut(stream) {
                 if let Role::Lane(lane) = &it.role {
                     if start <= lane.key && lane.key < end {
@@ -567,8 +581,7 @@ impl<D: Dialect + Drop> Session<D> {
                         overflowed = true;
                     }
                 }
-                sub.lanes.remove(&stream);
-                sub.paused.remove(&stream);
+                sub.landed(stream);
             }
             if overflowed {
                 self.fail_sub(id, &StreamError::MalformedTrack, engine, out);
@@ -1228,23 +1241,16 @@ impl<D: Dialect + Drop> Session<D> {
             return Err(Fault::Stream(StreamError::MalformedTrack));
         }
         if !engine.has(sub.of) {
-            sub.grace_at = None;
-            sub.lanes.insert(it.stream);
+            sub.lanes.insert(it.stream, None);
             it.role = Role::Early(group.id);
             return Ok(Turn::Stuck);
         }
-        let Some(facts) = &sub.facts else {
-            sub.lanes.insert(it.stream);
+        let Some(facts) = sub.facts.as_ref().filter(|_| sub.pause == Pause::None) else {
+            sub.lanes.insert(it.stream, None);
             sub.paused.insert(it.stream);
             it.role = Role::Early(group.id);
             return Ok(Turn::Stuck);
         };
-        if sub.pause != Pause::None {
-            sub.lanes.insert(it.stream);
-            sub.paused.insert(it.stream);
-            it.role = Role::Early(group.id);
-            return Ok(Turn::Stuck);
-        }
         let is_late = match sub.ending {
             Some(end) => match end.last_key {
                 Some(last) => group.key > last,
@@ -1267,8 +1273,7 @@ impl<D: Dialect + Drop> Session<D> {
                     let floor = prev_floor(group.prev, group.key);
                     let top = group.key.saturating_add(1);
                     let marked = sub.mark(floor, top);
-                    sub.lanes.remove(&it.stream);
-                    sub.paused.remove(&it.stream);
+                    sub.landed(it.stream);
                     it.role = Role::Done { is_strict: false };
                     if !marked {
                         self.fail_sub(group.id, &StreamError::MalformedTrack, engine, out);
@@ -1289,8 +1294,7 @@ impl<D: Dialect + Drop> Session<D> {
                 );
             }
         }
-        sub.grace_at = None;
-        sub.lanes.insert(it.stream);
+        sub.lanes.insert(it.stream, Some(engine.now()));
         sub.paused.remove(&it.stream);
         let shape = facts.shape(sub.mode.is_timing(), group.has_ext);
         let intake = Intake::new(group.key, shape, group.first);
@@ -1300,8 +1304,7 @@ impl<D: Dialect + Drop> Session<D> {
 
     fn landed<E: Engine>(&mut self, id: u64, stream: u64, engine: &mut E) {
         if let Some(sub) = self.subs.get_mut(&id) {
-            sub.lanes.remove(&stream);
-            sub.paused.remove(&stream);
+            sub.landed(stream);
             self.settle(id, engine);
         }
     }

@@ -365,6 +365,15 @@ fn stop_grace_does_not_hide_the_next_stream_expiry() {
 /// The lower-numbered track tries the new slot first. It has to try again after the higher priority waiter expires.
 #[test]
 fn expiring_a_waiter_releases_its_priority_on_the_next_slot() {
+	competing_waiters(true);
+}
+
+#[test]
+fn lowering_a_waiters_priority_wakes_the_new_winner() {
+	competing_waiters(false);
+}
+
+fn competing_waiters(expire: bool) {
 	let mut net = Net::new(2);
 	let conn = net.link(1, 0, 8, false);
 	let low = net.nodes[0].publish("room", "cam", "audio");
@@ -403,7 +412,12 @@ fn expiring_a_waiter_releases_its_priority_on_the_next_slot() {
 	let due = net.nodes[0].with(high, |track, _, _| track.deadline());
 	assert_eq!(due, Some(net.nodes[0].now + 100_000_001));
 	net.nodes[0].limit(conn, 4);
-	net.nodes[0].tick(100_000_001);
+	if expire {
+		net.nodes[0].tick(100_000_001);
+	} else {
+		// In the same turn as the new credit, change priority +10 to -1.
+		net.inject(0, conn, 104, &[4, 255, 1, 101, 0]);
+	}
 	net.run();
 	assert!(!sent(&net, b"old"));
 	assert!(sent(&net, b"waiting"), "{:?}", net.unheard);

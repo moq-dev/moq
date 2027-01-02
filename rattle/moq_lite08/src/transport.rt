@@ -307,7 +307,12 @@ impl Streams {
     ) -> Option<Half> {
         if let Some(budget) = self.data_budget() {
             if !self.can_open_now(is_live, budget) || self.has_higher_waiter(owner, rank, is_live, budget) {
-                self.waiting.insert((owner, is_live), rank);
+                // An earlier contender may already have yielded to our old rank this turn.
+                if let Some(old) = self.waiting.insert((owner, is_live), rank) {
+                    if outranks(is_live, old, is_live, rank) {
+                        self.freed = true;
+                    }
+                }
                 return None;
             }
         }

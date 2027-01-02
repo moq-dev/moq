@@ -394,6 +394,10 @@ impl Lend for Hub {
 }
 
 impl Engine for Hub {
+    fn is_backlogged(&self) -> bool {
+        false
+    }
+
     fn now(&self) -> Instant {
         self.now
     }

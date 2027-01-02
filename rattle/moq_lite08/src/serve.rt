@@ -1503,6 +1503,8 @@ impl Work {
         }
         let Some(half) = &self.half else { return Served::Over };
         if half.is_full(out) || self.waits {
+            // A reader blocked on its own control stream cannot claim shared credit.
+            streams.clear_wait(self.id);
             return Served::Pending;
         }
         if let Some(message) = self.ahead.take() {
@@ -2498,6 +2500,7 @@ impl Work {
     ) -> bool {
         let cap = if ready.is_live { MAX_SENDING } else { self.past_sending_cap() };
         if self.sending.len().saturating_add(self.unread.len()) >= cap {
+            streams.clear_wait_tier(self.id, ready.is_live);
             self.park_ready(ready, coalescer, slab);
             return false;
         }

@@ -92,9 +92,9 @@ enum Next {
 }
 
 impl Lane {
-    fn new(first: Vec<u8>) -> Lane {
+    fn new() -> Lane {
         Lane {
-            carry: first,
+            carry: Vec::new(),
             what: What::Fresh,
             of: None,
             current: None,
@@ -129,9 +129,9 @@ fn prev(id: Id) -> Prev {
 }
 
 impl Pull {
-    /// A stream has objects. `first` is what [`Flow::Data`] had of it.
-    pub fn begin(&mut self, stream: u64, first: Vec<u8>) {
-        self.lanes.insert(stream, Lane::new(first));
+    /// A stream has objects. Its type is still in the transport.
+    pub fn begin(&mut self, stream: u64) {
+        self.lanes.insert(stream, Lane::new());
     }
 
     /// Whether the stream is one of these.

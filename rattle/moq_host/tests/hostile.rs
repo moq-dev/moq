@@ -250,6 +250,64 @@ fn all_sixteen_early_updates_get_answers() {
 	}
 }
 
+/// Both before and after SUBSCRIBE_OK, exceeding the update window ends just that request.
+#[test]
+fn a_seventeenth_update_spares_the_other_subscription() {
+	for early in [true, false] {
+		let mut net = Net::new(2);
+		let conn = net.link(0, 1, moqt(23), false);
+		let track = net.nodes[1].publish("room", "cam", "video");
+		net.run();
+		net.deaf.insert(0);
+		let mut other = SUBSCRIBE.to_vec();
+		other[2] = 8;
+		net.inject(1, conn, 104, &other);
+		net.inject(1, conn, 100, SUBSCRIBE);
+		if !early {
+			net.run();
+			assert!(
+				net.unheard
+					.iter()
+					.any(|(_, out)| matches!(out, Out::Write { stream: 101, bytes } if bytes[0] == 4))
+			);
+		}
+		let updates: Vec<_> = (1..=17u8).flat_map(|i| [2, 4, 10 + i * 2, 1, 0x20, i]).collect();
+		net.inject(1, conn, 100, &updates);
+		net.run();
+		let replies: Vec<_> = net
+			.unheard
+			.iter()
+			.filter_map(|(_, out)| match out {
+				Out::Write { stream: 101, bytes } => Some(bytes[0]),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(replies, if early { vec![5] } else { vec![4, 5, 11] });
+		assert!(
+			net.unheard
+				.iter()
+				.any(|(_, out)| matches!(out, Out::Write { stream: 101, bytes } if bytes == &[5, 3, 9, 0, 0]))
+		);
+		// The other request can still be updated and receive new groups.
+		net.inject(1, conn, 104, &[2, 4, 46, 1, 0x20, 1]);
+		net.nodes[1].write(track, 1, &[b"survived"]);
+		net.run();
+		assert!(
+			net.unheard
+				.iter()
+				.any(|(_, out)| matches!(out, Out::Write { stream: 105, bytes } if bytes[0] == 7))
+		);
+		assert!(
+			net.unheard
+				.iter()
+				.any(|(_, out)| matches!(out, Out::Write { bytes, .. } if bytes == b"survived"))
+		);
+		for node in &mut net.nodes {
+			assert!(node.close());
+		}
+	}
+}
+
 /// A resume update can be the last event on a quiet track.
 #[test]
 fn resume_update_sends_the_waiting_group() {
@@ -514,6 +572,65 @@ fn eight_full_note_queue_retains_the_last_request_and_fin() {
 #[cfg_attr(miri, ignore = "fills a 4096-entry backlog")]
 fn ietf_full_note_queue_retains_the_last_request_and_fin() {
 	check_note_limit(moqt(23));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "fills a 4096-entry backlog")]
+fn batched_updates_stop_at_the_last_event_credit() {
+	for version in [moqt(23), 8] {
+		let mut net = Net::new(2);
+		let conn = net.link(0, 1, version, false);
+		net.nodes[1].publish("room", "cam", "video");
+		net.run();
+		net.deaf.insert(0);
+		let ask = if version == 8 {
+			&b"\x02\x18\x00\x04room\x03cam\x00\x05video\x00\x01\x00\x01\x01\x00\x00"[..]
+		} else {
+			SUBSCRIBE
+		};
+		net.inject(1, conn, 100, ask);
+		net.run();
+		let update = |i| {
+			if version == 8 {
+				vec![4, i, 1, 0, 0]
+			} else {
+				vec![2, 4, 10 + i * 2, 1, 0x20, i]
+			}
+		};
+		// Split the first update before the last byte. Only that message fits.
+		let first = update(1);
+		let (last, prefix) = first.split_last().unwrap();
+		net.inject(1, conn, 100, prefix);
+		for n in 0..4095 {
+			let mut body = if version == 8 {
+				leb(100 + n)
+			} else {
+				leading_ones_varint(100 + 2 * n)
+			};
+			body.extend_from_slice(&ask[3..]);
+			// Ask for an absent track so draining the backlog needs no data streams.
+			let pos = body.windows(5).position(|s| s == b"video").unwrap();
+			body[pos] = b'x';
+			net.inject(1, conn, 104 + 4 * n, &[&[ask[0], body.len() as u8][..], &body].concat());
+		}
+		let suffix = [update(2), update(3)].concat();
+		net.nodes[1].recv(conn, 101, &[&[*last][..], &suffix].concat(), true);
+		assert_eq!(net.nodes[1].retained(conn, 101), &(suffix, true), "version {version}");
+		net.run();
+		assert_eq!(net.nodes[1].retained(conn, 101), &(Vec::new(), true));
+		if version != 8 {
+			assert_eq!(
+				net.unheard
+					.iter()
+					.filter(|(_, out)| matches!(out, Out::Write { stream: 101, bytes } if bytes[0] == 7))
+					.count(),
+				3
+			);
+		}
+		for node in &mut net.nodes {
+			assert!(node.close());
+		}
+	}
 }
 
 fn check_note_limit(version: u64) {

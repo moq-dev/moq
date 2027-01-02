@@ -728,7 +728,7 @@ impl Node {
 		}
 	}
 
-	fn recv(&mut self, conn: u64, stream: u64, bytes: &[u8], is_end: bool) {
+	pub fn recv(&mut self, conn: u64, stream: u64, bytes: &[u8], is_end: bool) {
 		self.accept(conn, stream);
 		let Some(link) = self.links.get_mut(&conn).filter(|link| !link.is_over) else { return };
 		let came = link.came.entry(stream).or_default();

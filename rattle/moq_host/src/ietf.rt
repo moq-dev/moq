@@ -29,7 +29,7 @@ use track_bridge::{Ask, Dropped, Finish, Opening, Start, Took};
 
 use crate::about::About;
 use crate::lend::{Lend, Loss};
-use crate::note::{CONNECTION, Note};
+use crate::note::{CONNECTION, MAX_NOTES, Note};
 use crate::port::Port;
 
 /// For how long it waits for a stream that the peer opened before it ended a subscription. Nobody can tell if it was lost.
@@ -37,9 +37,6 @@ const GRACE: Duration = Duration::from_secs(5);
 
 /// One of these has room for any datagram.
 const SCRATCH: u32 = 4096;
-
-/// Maximum queued peer notes before pausing incoming stream reads until drained.
-const MAX_NOTES: usize = 4096;
 
 /// What the session starts with, once it is known who the peer is.
 #[derive(Drop)]
@@ -223,14 +220,19 @@ impl Ietf {
         let Ietf { link: Some(link), port, notes, spare, .. } = self else { return 0 };
         let mut hands = Hands { lend, notes, spare, table: () };
         let mut rest = bytes;
-        let is_taken = rest.is_empty() && !is_resumed || link.recv(stream, &mut rest, &mut hands, port);
+        let limit = MAX_NOTES.saturating_sub(hands.notes.len());
+        let is_taken = rest.is_empty() && !is_resumed || link.recv(stream, &mut rest, is_end, limit, &mut hands, port);
         if is_taken {
             if is_end {
                 link.fin(stream, &mut hands, port);
             }
             return bytes.len();
         }
-        self.again.insert(stream);
+        if link.session.pending() >= limit {
+            self.note_paused.insert(stream);
+        } else {
+            self.again.insert(stream);
+        }
         bytes.len().saturating_sub(rest.len())
     }
 

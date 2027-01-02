@@ -1304,6 +1304,8 @@ fn pull_backpressure_drains_slow_reader_without_eviction() {
 	net.run();
 
 	// Upstream MUST have paused via pull backpressure instead of evicting/resetting group 1!
+	net.op(1, Op::Advance(6_000));
+	net.run();
 	assert!(
 		!net.log.iter().any(|it| it.contains("Reset {")),
 		"pull backpressure must pause upstream instead of evicting group 1: {:#?}",
@@ -2803,51 +2805,66 @@ fn bounded_subscribe_post_fin_grace_deadline_and_timeout() {
 }
 
 #[test]
-fn a_group_still_being_read_defers_the_missing_group_deadline() {
+fn post_fin_grace_tracks_each_readable_lane() {
+	for lanes in [1, 2, 32] {
+		check_progress(lanes);
+	}
+}
+
+fn check_progress(lanes: u8) {
+	const BASE: u64 = 1_000_000_000_000;
 	let (mut net, up, tap) = below_a_tap();
-	net.ask(tap, pull(7, Start::Key(1), End::BeforeKey(3)));
+	net.ask(tap, pull(7, Start::Key(1), End::BeforeKey(34)));
 	net.run();
 	let stream = asked(&net, up);
 	net.tap(
 		up,
 		Do::Say {
 			stream,
-			bytes: sub_ok(Some(1), Some(3), None, Some(2)),
+			bytes: sub_ok(Some(1), Some(34), None, Some(33)),
 			is_last: true,
 		},
 	);
 	net.run();
-	let mut group = mesh_group_one_frame(0, 1, None, 42);
-	group.pop(); // GROUP_END comes after the reader drains the payload.
-	let lane = net.ask(
-		up,
-		Do::Push {
-			bytes: group,
-			is_last: false,
-		},
-	);
-	net.run();
+	// The 32nd open group applies Pause::Opens. Already open lanes can still progress.
+	let mut lane = 0;
+	for key in 1..=lanes {
+		let mut group = mesh_group_one_frame(0, key, Some(key - 1), 42);
+		group.truncate(group.len() - 2); // The frame payload and GROUP_END have yet to come.
+		lane = net.ask(
+			up,
+			Do::Push {
+				bytes: group,
+				is_last: false,
+			},
+		);
+		net.run();
+	}
 	let deadline = |net: &Net| match &net.ends[0] {
 		Peer::Node(node) => node.deadline(),
 		_ => unreachable!(),
 	};
-	assert_eq!(deadline(&net), None);
-	net.op(0, Op::Advance(6_000));
-	net.run();
-	assert_eq!(count(net.notes(up), |n| matches!(n, Note::Asked { .. })), 1);
+	assert_eq!(deadline(&net), Some(BASE + 5_000_000_000));
+	net.op(0, Op::Advance(4_000));
 	net.tap(
 		up,
 		Do::Say {
 			stream: lane,
-			bytes: vec![0],
-			is_last: true,
+			bytes: vec![42],
+			is_last: false,
 		},
 	);
 	net.run();
-	assert_eq!(deadline(&net), Some(1_011_000_000_000));
-	net.op(0, Op::Advance(5_000));
+	// Renew only the lane that made progress. Its siblings still owe their payload.
+	let due = if lanes == 1 { 9_000 } else { 5_000 };
+	assert_eq!(deadline(&net), Some(BASE + due * 1_000_000));
+	net.op(0, Op::Advance(due - 4_001));
+	net.run();
+	assert_eq!(count(net.notes(up), |n| matches!(n, Note::Asked { .. })), 1);
+	net.op(0, Op::Advance(1));
 	net.run();
 	assert_eq!(count(net.notes(up), |n| matches!(n, Note::Asked { .. })), 2);
+	net.assert_open();
 	net.close();
 }
 

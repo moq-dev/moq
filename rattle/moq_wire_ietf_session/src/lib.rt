@@ -3,8 +3,8 @@
 //! It does no I/O and has no timer. What it sends goes to a [`Transport`], and what its peer wants or says comes as an
 //! [`Event`]. It has no idea of what a track or a broadcast is.
 //!
-//! A peer has as many requests as the transport lets it open streams. For each, the session keeps a message that isn't whole yet
-//! and nothing else that a peer can make longer.
+//! A peer has as many requests as the transport lets it open streams. Unconsumed bytes stay with the transport,
+//! including incomplete messages. The host budgets events across reads.
 
 #![never_panics]
 #![total]
