@@ -186,7 +186,7 @@ while ((next < ${#cases[@]} || ${#pids[@]})); do
             export HARNESS_RUNS="$case_root"
             export LOCAL_SUPERVISED=1
             run_case "$label"
-        ) >"$log" 2>&1 &
+        ) </dev/null >"$log" 2>&1 &
         pids+=("$!")
         labels+=("$label")
         logs+=("$log")

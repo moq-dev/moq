@@ -6,7 +6,7 @@
 
 ## Plan
 
-Updated 2027-01-01 (maintainer, `/quest-plan` root causes & physics limits): ✅ re-anchored so underlying suite/build runtime fixes ([ci-rattle-rust-parallel-and-profile-alignment.md](/quest/0.22.0/ci-rattle-rust-parallel-and-profile-alignment.md) and [ci-parallel-ts-and-platform-test-speed.md](/quest/0.22.0/ci-parallel-ts-and-platform-test-speed.md)) land ahead of sharding/caching workarounds, and any remaining >20 min suite is profiled for root causes (e.g., serial Cargo startups in `features`, `lto = "fat"` / `codegen-units = 1` on dry-run release builds) before adding shards or cache layers.
+Updated 2027-01-01 (maintainer, `/quest-plan` root causes & physics limits): ✅ re-anchored so underlying suite/build runtime fixes ([ci-rattle-rust-parallel-and-profile-alignment.md](/quest/0.22.0/ci-rattle-rust-parallel-and-profile-alignment.md), [ci-parallel-ts-and-platform-test-speed.md](/quest/0.22.0/ci-parallel-ts-and-platform-test-speed.md), and [ci-platform-test-speed.md](/quest/0.22.0/ci-platform-test-speed.md)) land ahead of sharding/caching workarounds, and any remaining >20 min suite is profiled for root causes (e.g., serial Cargo startups in `features`, `lto = "fat"` / `codegen-units = 1` on dry-run release builds) before adding shards or cache layers.
 
 Decided 2026-12-01 (maintainer, cross-repo release model, [kixel-ai/quest#1154](https://github.com/kixel-ai/quest/pull/1154)):
 
@@ -70,5 +70,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [Align rattle-rust harness profiles/versions and parallelize non-Miri runs](/quest/0.22.0/ci-rattle-rust-parallel-and-profile-alignment.md) - cuts underlying `rattle-rust` compile and run wall time before sharding
-- [Parallelize TS validation and fix slow Windows/macOS Rust tests](/quest/0.22.0/ci-parallel-ts-and-platform-test-speed.md) - cuts underlying TS and Windows/macOS test wall time before sharding
+- [Parallelize MPEG-TS validation](/quest/0.22.0/ci-parallel-ts-and-platform-test-speed.md) - cuts underlying TS test wall time before sharding
+- [Profile and fix slow Windows/macOS Rust platform tests](/quest/0.22.0/ci-platform-test-speed.md) - cuts platform test wall time before sharding
 - [kixel-ai/quest's release checks speed](https://github.com/kixel-ai/quest/blob/7f7bdef44108ff79d1d4b9e10804eb83a43ed44c/quest/m0/ci/release-checks-speed.md) - the same target in Quest's own CI
