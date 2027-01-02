@@ -25,6 +25,9 @@ export interface Hold<T> {
 export class Order<T extends { frame: { timestamp: Duration } }> {
 	// The current bounds in microseconds, and each frame's duration, while the head is still arriving.
 	#hold: Hold<T> | undefined;
+	// Keep the original hold so a timeline reset can discard the current head and start ordering
+	// again without turning a buffered subscription into an unbounded live pass-through.
+	readonly #initialHold: Hold<T> | undefined;
 	// The head, in arrival order.
 	#held: T[] = [];
 	// When the head's first frame arrived.
@@ -37,6 +40,7 @@ export class Order<T extends { frame: { timestamp: Duration } }> {
 	/** Hold the head within the bounds `hold` reports, or pass each frame straight through. */
 	constructor(hold: Hold<T> | undefined) {
 		this.#hold = hold;
+		this.#initialHold = hold;
 	}
 
 	/** Accept a frame, returning the frames released for decoding, oldest first. */
@@ -86,7 +90,13 @@ export class Order<T extends { frame: { timestamp: Duration } }> {
 	}
 
 	/** Start the order over after the decoder resets, which restarts its output timestamps. */
-	reset(): void {
+	reset(dropHeld = false): void {
+		if (dropHeld) {
+			this.#hold = this.#initialHold;
+			this.#held = [];
+			this.#arrived = undefined;
+			this.#span = undefined;
+		}
 		this.#newest = undefined;
 	}
 }

@@ -878,8 +878,34 @@ it("drops buffered audio already received on reset and starts the next burst", a
 
 		const after = playback.inserted().slice(before);
 		expect(after.length).toBeGreaterThan(0);
+		expect(after[0]).toBe(firstNew);
 		expect(after.every((timestamp) => timestamp >= firstNew)).toBe(true);
-		expect(audioInputs.slice(chunksBefore).every((timestamp) => timestamp >= firstNew)).toBe(true);
+		const newInputs = audioInputs.slice(chunksBefore);
+		expect(newInputs[0]).toBe(firstNew);
+		expect(newInputs.every((timestamp) => timestamp >= firstNew)).toBe(true);
+	} finally {
+		playback.close();
+	}
+});
+
+it("applies a declared end while reset waits for the next utterance", async () => {
+	const playback = await play(Duration.millis(80), true);
+	try {
+		await playback.play(8);
+		const before = playback.inserted().length;
+		playback.sync.reset();
+		playback.decoder.reset();
+		playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
+		await playback.caughtUp();
+		await clock.advance(Duration.millis(1));
+		const next = frameTimestamp + 60_000;
+		frameTimestamp += 40_000;
+		for (let i = 0; i < 8; i++) {
+			playback.push({ ...frame(), group: 1n });
+			await playback.caughtUp();
+		}
+		await waitFor(playback.inserted, (value) => value.some((timestamp) => timestamp >= next));
+		expect(playback.inserted().slice(before)[0]).toBe(next);
 	} finally {
 		playback.close();
 	}

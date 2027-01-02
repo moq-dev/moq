@@ -1114,6 +1114,8 @@ export class Sync {
 	readonly out: Readonlys<SyncOutput>;
 
 	readonly #clock: Clock;
+	/** The shared timeline epoch, incremented whenever playback is re-anchored. @internal */
+	readonly epoch: Signal<number>;
 	readonly #policy = new Signal<Delay>("auto");
 	/** The effective delay setting for the audio observer and retention check. @internal */
 	readonly policy: Getter<Delay> = this.#policy;
@@ -1137,6 +1139,7 @@ export class Sync {
 
 	constructor(props?: SyncProps) {
 		this.#clock = new Clock(props);
+		this.epoch = this.#clock.epoch;
 		this.#signals = new Effect();
 		this.in = this.#clock.in;
 		this.mode = this.#clock.in.mode;

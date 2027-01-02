@@ -248,6 +248,8 @@ export class Decoder {
 	// The consumer the last released rendition read, and its path, so a rendition resumed after a pause
 	// or a hidden tab continues its arrival estimate: the viewer's stop says nothing about the path.
 	#retired?: { path: Moq.Path.Valid; consumer: Container.Consumer };
+	// The shared clock epoch at which the active rendition's startup state was built.
+	#timelineEpoch?: number;
 
 	#signals = new Effect();
 
@@ -402,6 +404,7 @@ export class Decoder {
 		this.#signals.cleanup(() => this.#clock.close());
 
 		this.#signals.run(this.#runTimeline.bind(this));
+		this.#signals.run(this.#runEpoch.bind(this));
 		this.#signals.run(this.#runJitter.bind(this));
 		this.#signals.run(this.#runPending.bind(this));
 		this.#signals.run(this.#runActive.bind(this));
@@ -432,6 +435,19 @@ export class Decoder {
 	#runTimeline(effect: Effect): void {
 		if (effect.get(this.sync.mode) === "dvr") effect.get(this.sync.origin);
 		this.source.forget();
+	}
+
+	// A shared reset can leave a video rendition with a queued startup picture from the old timeline.
+	// Keep this observer separate from source selection so an epoch bump never forgets a failed
+	// rendition or changes the fallback decision.
+	#runEpoch(effect: Effect): void {
+		const epoch = effect.get(this.sync.epoch);
+		const active = this.#active.peek();
+		if (this.#timelineEpoch === undefined) this.#timelineEpoch = epoch;
+		else if (epoch !== this.#timelineEpoch) {
+			this.#timelineEpoch = epoch;
+			if (!active?.skipTimelineEpoch(epoch)) active?.reset();
+		}
 	}
 
 	#runExhausted(effect: Effect): void {
@@ -1758,6 +1774,18 @@ class Rendition {
 
 	// A fresh timeline invalidates parked pictures and its previous decoded span. The held picture
 	// stays until the new keyframe renders; the codec resets before that keyframe is decoded.
+	#skipEpoch?: number;
+
+	skipTimelineEpoch(epoch: number): boolean {
+		if (this.#skipEpoch !== epoch) return false;
+		this.#skipEpoch = undefined;
+		return true;
+	}
+
+	reset(): void {
+		this.#onBreak();
+	}
+
 	#onBreak(): void {
 		this.#health = undefined;
 		this.#generation++;
@@ -1771,7 +1799,9 @@ class Rendition {
 		this.timestamp.set(undefined);
 		this.#buffered.set([]);
 		// Restarts video's timeline, leaving audio's.
+		const epoch = this.sync.epoch.peek();
 		this.clock.reset();
+		if (this.sync.epoch.peek() !== epoch) this.#skipEpoch = this.sync.epoch.peek();
 		this.#meter.reset();
 		this.#resetPending = true;
 	}
