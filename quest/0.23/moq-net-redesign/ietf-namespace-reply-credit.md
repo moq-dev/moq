@@ -19,12 +19,12 @@ Imported 2027-01-02 from [#15251](https://github.com/moq-dev/moq/issues/15251), 
 ### Implementation steps
 
 1. **Resumable credit-bounded namespace state machine in `rattle/moq_wire_ietf_names`:**
-   - Replace eager `tell_all` loops in `watch`, `update`, `change`, and `pump` with a bounded per-watch resumable cursor keyed by path (never caching unbounded per-watch path lists), stopping emission as soon as the stream reports full (`is_full`) and resuming when stream write credit returns.
+   - Replace eager `tell_all` loops in `watch`, `update`, `change`, and `pump` with a bounded per-watch resumable cursor keyed by path, stopping emission as soon as the stream reports full (`is_full`) and resuming when stream write credit returns.
    - Preserve exact wire ordering across prefix updates:
      1. Emit removals for previously matched namespaces under the old prefix, resuming by path across credit windows.
      2. Emit the `update` reply only once all removals have been written and credit allows; keep the outstanding update credit held until the reply is actually written so the peer cannot pile up unbounded queued updates.
      3. Switch to the new prefix and emit additions for matched namespaces under the new prefix, resuming by path across credit windows.
-   - Handle mid-walk route changes (`ours` insertions/removals while a walk is paused for credit) without losing or duplicating notifications relative to the current cursor position.
+   - **Prevent lost removals while credit-blocked (`namespaces.rt:337-344`):** Because `change` removes withdrawn paths from `ours` immediately, a path-only cursor over `ours` alone would lose `NAMESPACE_DONE` for an already-told path removed while a watch stream is full. Either pause draining `routes.wire` in `pump` while any watch stream is credit-blocked (preserving exact route-table backpressure with zero extra per-watch path copies) or track each watch's told paths bounded by `MAX_NAMESPACES` so mid-walk withdrawals always emit `NAMESPACE_DONE` and mid-walk additions are never lost or duplicated relative to the cursor.
    - Cover the publish-only acknowledgement path (`self.published.contains_key(&id)` in `namespaces.rt:266-269`) so its `updated` reply also obeys stream credit and holds update credit until written.
    - Release cursors, pending update state, and held credit cleanly across every terminal path: request cancel, stream FIN/reset, watch drop, and session close.
 2. **Proofs, deterministic tests, and negative controls:**

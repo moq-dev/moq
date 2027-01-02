@@ -22,8 +22,9 @@ Decided 2027-01-02 (afk, /quest-afk): ship strictly additive `0.23.x` opt-in mod
 
 ### Implementation steps
 
-1. **Resolved-mount-target exclusion matching in `rs/moq-net::stats`:**
-   - Keep billing for non-excluded mounted broadcasts under the requested `named` path (`origin::Consumer` lookup path), and check `Config::exclude` against **both** the requested path and the resolved mount target `absolute` path for exclusion decisions only, so a mounted internal report broadcast is excluded regardless of dynamic uplink mount prefixes without rebuilding `Relay`.
+1. **Opt-in resolved-mount-target exclusion matching in `rs/moq-net::stats`:**
+   - Keep billing for non-excluded mounted broadcasts under the requested `named` path (`origin::Consumer` lookup path), and preserve existing `Config::exclude` semantics unchanged (matching requested `named` paths only so existing embedders mounting customer-facing paths onto an excluded `internal/` prefix see zero silent metering change on a `0.23.x` upgrade).
+   - Add an explicit opt-in `Config` option (e.g., `exclude_target` / `with_exclude_target(...)`) that matches excluded prefixes against the resolved mount target `absolute` path for exclusion decisions only, so a mounted internal report broadcast is excluded regardless of dynamic uplink mount prefixes without rebuilding `Relay`.
    - Document clearly in `rs/moq-net::stats` rustdoc that session-wide transport counters (`stats.rs:1744`) still tick for every report frame transmitted on the wire (a steady bounded cost, not runaway per-broadcast feedback).
 2. **Opt-in tier-preserving aggregate registry in `rs/moq-net::stats`:**
    - Add an additive constructor or config mode (e.g. `Registry::aggregate_by_tier(config)` or `Config` option, preserving `Registry::aggregate(config)`'s exact `0.23.0` behavior) that retains zero per-path / per-label entries while preserving distinct per-`Tier` totals bounded strictly by `max_tiers` (`AGENTS.md`: never allow unbounded peer-controlled tier maps; overflow folds cleanly into the bounded overflow/default bucket per existing `Full` tier semantics).
@@ -32,7 +33,7 @@ Decided 2027-01-02 (afk, /quest-afk): ship strictly additive `0.23.x` opt-in mod
    - Add an additive totals-only constructor/config on `moq_stats::Producer` that accepts an aggregate / tier-preserving aggregate registry (lifting the `NotFull` guard at `rs/moq-stats/src/produce.rs:215-218` for totals-only mode), serves only `totals.json` (skipping `bucket.<epoch>.json` and `prefix.json` handlers), preserves deltas, `Refresh::with_ratio(8)`, `max_age(None)`, demand wakeup, and clean `finish()` on drain, and requires the report broadcast's mount target or path to be excluded (or verified unmetered).
 4. **Verification & negative controls:**
    - Add tests alongside `excluded_egress_isolated_by_prefix_side_and_tier` in `rs/moq-net/src/stats/tests.rs`:
-     - Mounted internal broadcast excluded by its resolved target path under dynamic mount prefixes bills zero publisher/subscriber broadcast traffic across both default and `"cluster"` tiers, while non-excluded mounted broadcasts still bill under their requested path (negative control fails if resolved-target exclusion is removed).
+     - With opt-in target exclusion enabled, a mounted internal broadcast excluded by its resolved target path under dynamic mount prefixes bills zero publisher/subscriber broadcast traffic across both default and `"cluster"` tiers, while non-excluded mounted broadcasts still bill under their requested path (negative control fails if resolved-target exclusion is removed); with default `Config::exclude` (target exclusion off), customer-facing mounts onto an excluded internal target stay metered under their requested path.
      - Tier-preserving aggregate registry separates `""` and `"cluster"` tiers with zero per-path state and enforces `max_tiers` cleanly under excess distinct tiers.
    - Add `rs/moq-stats` tests verifying totals-only `Producer` serves `totals.json` with deltas, refresh ratio, demand wakeup, and clean `finish()` on an aggregate-by-tier registry while creating no `bucket.*` or `prefix.json` tracks.
    - Run `just api-diff --deny --changed=origin/main`, `just rs fast moq-net`, `just rs fast moq-stats`, and `just ci`.
@@ -45,4 +46,4 @@ Public API: additive (resolved-mount-target exclusion matching, tier-preserving 
 
 ## Related
 
-- [Graduate moq-stats aggregation and reporting core to native Rattle](/quest/0.24/rattle-mux/moq-stats-core.md) - carries tier-preserving aggregate and totals-only reporting into the `0.24` Rattle stats core
+- [Graduate moq-stats aggregation and reporting core to native Rattle](/quest/0.24/rattle-mux/moq-stats-core.md) - related `0.24` Rattle stats graduation (will need to preserve these shipped `0.23.x` modes when replacing hand-written Rust)

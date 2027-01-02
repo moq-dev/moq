@@ -13,23 +13,23 @@ Decided 2027-01-02 (afk, /quest-afk): target a `0.23.x` Rattle `GroupCache` memo
 ### Verified baseline on `main`
 
 - Legacy `moq-net::cache::Pool` measurements from [#15249](https://github.com/moq-dev/moq/issues/15249) (200 tracks × 3,000 × 80 B Opus frames = 240 kB raw payload/track): 100 ms groups = `2.00 MB` `VmRSS` (`8.3×`, `1.69 MB` billed); 20 ms groups = `7.09 MB` `VmRSS` (`29.5×`, `6.10 MB` billed).
-- `rs/moq-net/benches/backing.rs`: existing backing-store benchmark surface to extend with the 200-track × 60 s × 80 B Opus benchmark (20 ms and 100 ms groups, measuring `VmRSS`, `GroupCache::used()` / `charged()`, per-group overhead, per-frame overhead, slab pinning/fragmentation, and post-teardown RSS).
-- `rattle/group_cache/src/group.rt:7,10,13`: `ENTRY_BYTES = 256`, `FRAME_BYTES = 64`, `PIECE_BYTES = 16`.
+- Current Rattle `GroupCache` billing constants (`rattle/group_cache/src/group.rt:7,10,13`, `ENTRY_BYTES = 256`, `FRAME_BYTES = 64`, `PIECE_BYTES = 16`): by arithmetic alone, current `Group::cost` bills `256 + 64 + 80 = 400 B` per 20 ms group (`5.0×` of 80 B payload) and `256 + 5 × (64 + 80) = 976 B` per 100 ms group (`2.44×` of 400 B payload), which already exceeds the `< 3×` (`< 240 B`/group) and `< 2×` (`< 800 B`/group) targets.
 - `rattle/live_track/src/frame.rt:12,16`: `FRAME_COST = 128`, `PIECE_COST = 16`.
+- `rs/moq-net/benches/backing.rs`: existing backing-store benchmark surface to extend with the 200-track × 60 s × 80 B Opus benchmark (20 ms and 100 ms groups, measuring `VmRSS`, `GroupCache::used()` / `charged()`, per-group overhead, per-frame overhead, slab pinning/fragmentation, and post-teardown RSS).
 
 ### Implementation steps
 
 1. **Measure first on Rattle `GroupCache` (`rs/moq-net/benches/backing.rs`):**
    - Implement the reproducible 200-track × 60 s × 80 B Opus retention benchmark (20 ms / 1-frame groups and 100 ms / 5-frame groups, with `finish_at` on each group) on the Rattle-backed `rs/moq-net` engine.
-   - Break down the measured delta `VmRSS` and billed bytes across: per-group map/metadata overhead, per-frame metadata overhead, `StreamSlab` utilization / pinning / fragmentation across tracks, and teardown reclamation (verifying RSS and slab occupancy drop back to baseline once tracks close or expire).
-2. **Optimize real storage overhead only where measurements justify it:**
+   - Break down the measured delta `VmRSS` and billed bytes across: per-group map/metadata overhead (`ENTRY_BYTES` vs real `Entry` + `BTreeMap` node sizes), per-frame metadata overhead (`FRAME_BYTES` vs real `Frame` / `Vec` allocation overhead), `StreamSlab` utilization / pinning / fragmentation across tracks, and teardown reclamation (verifying RSS and slab occupancy drop back to baseline once tracks close or expire).
+2. **Compact small-group storage and truthfully lower billed overhead in `rattle/group_cache`:**
    - **Invariant (no billing games):** Never lower `ENTRY_BYTES` / `FRAME_BYTES` / `PIECE_BYTES` (`rattle/group_cache/src/group.rt:7,10,13`) or `FRAME_COST` / `PIECE_COST` (`rattle/live_track/src/frame.rt:12,16`) unless actual measured physical bytes per entry/frame/piece strictly drop below the updated constant; billed bytes must remain a truthful upper bound so hostile peers cannot store tiny groups/frames for free (`AGENTS.md`).
-   - If measurements exceed `< 3×` payload (20 ms) or `< 2×` payload (100 ms), optimize the true dominant physical cost (for example: compacting small completed groups/frames into packed slab/arena segments, shrinking `Entry` / `Group` / `Frame` metadata layouts, or eliminating slab fragmentation/pinning across concurrent audio tracks), keeping only measured wins and updating Rattle proofs accordingly.
-   - If Rattle `GroupCache` already beats `< 3×` / `< 2×` on `VmRSS` and billed overhead out of the box after `cutover-rs.md`, keep the benchmark and regression budget assertion without speculative packing machinery.
+   - Because current `ENTRY_BYTES = 256` and `FRAME_BYTES = 64` already bill `5.0×` (20 ms) and `2.44×` (100 ms), compact small completed group and frame storage in `rattle/group_cache` (e.g., packing single-piece/small completed groups and frame tables into compact arena/slab segments or inline compact headers without per-group `Vec` heap allocations, and shrinking map/entry metadata) until actual measured physical overhead drops strictly below `160 B`/group at 20 ms (`< 240 B` total = `< 3×`) and below `400 B`/group at 100 ms (`< 800 B` total = `< 2×`).
+   - Once physical memory per compact group/frame is verified below those bounds, update `Group::cost` (and `ENTRY_BYTES` / `FRAME_BYTES` or compact-entry billing) and its Rattle MIR proofs truthfully to match the reduced physical footprint, keeping only measured wins.
 3. **Verification:**
-   - Record before/after `VmRSS` and billed-byte tables for both 20 ms and 100 ms groups in PR `## Validation`, confirming `< 3×` payload (`< 720 kB`/track) at 20 ms and `< 2×` payload (`< 480 kB`/track) at 100 ms, plus full reclamation on close/eviction.
-   - Add a deterministic regression check (and negative control verifying hostile tiny-group/empty-frame billing still hits `cap` truthfully without OOM).
-   - If Rattle `.rt` files change: run `snek prove --write`, `snek prove --check`, `snek upload --check`, `just rattle`, `just rattle-rust`. Run `just rs fast moq-net` and `just ci`.
+   - Record before/after `VmRSS` and billed-byte tables for both 20 ms and 100 ms groups in PR `## Validation`, confirming `< 3×` payload (`< 720 kB`/track) at 20 ms and `< 2×` payload (`< 480 kB`/track) at 100 ms for both `VmRSS` and billed memory, plus full reclamation on close/eviction.
+   - Add a deterministic regression check (and negative control verifying hostile tiny-group/empty-frame billing still hits `cap` truthfully without exceeding physical memory budget).
+   - Run `snek prove --write`, `snek prove --check`, `snek upload --check`, `just rattle`, `just rattle-rust`, `just rs fast moq-net`, and `just ci`.
 
 Public API: none. Wire: none.
 

@@ -32,7 +32,7 @@ Decided 2027-01-02 (afk, /quest-afk): ship lazy `Frame.Consumer` (`frame.size = 
      - A publisher whose actual decompressed stream exceeds either declared size or `max_frame_bytes` fails closed.
    - Update `js/net/api/index.api.md` and docs; run `just rs fast moq-net`, `just js fast net`, `just test interop --changed origin/main`, and `just ci`.
 
-Public API: additive/aligned across `rs/moq-net` (`max_frame_bytes`) and `@moq/net` (`Group.Consumer.peekFrame()`, lazy `Frame.Consumer` with declared `size`, `maxFrameBytes`). Wire: none.
+Public API: breaking behavioral/API alignment before `0.23.0` freezes `@moq/net` (makes `Frame.Consumer` inflation lazy with declared `frame.size` so inflation errors move from `group.nextFrame()` to `readChunk()`/`readAll()` and oversized frame rejection fails the group decode boundary; adds `Group.Consumer.peekFrame()` and `maxFrameBytes` / `rs/moq-net` `max_frame_bytes`). Wire: none.
 
 ## Required
 
