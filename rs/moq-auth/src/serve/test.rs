@@ -661,6 +661,17 @@ async fn certificate_revocation_is_fail_closed_across_the_chain() {
 }
 
 #[tokio::test]
+async fn an_expired_certificate_has_no_token_root() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let expired = with_peer(request("/"), Some(kio::clock::wall()));
+	let denial = Policy::default().decide(&expired).await.unwrap_err();
+	assert_eq!(denial, Denial::Expired { root: None });
+	let refusal = denial.body(None);
+	assert_eq!(refusal.reason, crate::refusal::Reason::Expired);
+	assert_eq!(refusal.root, None);
+}
+
+#[tokio::test]
 async fn an_expired_certificate_is_rejected_before_remote_limit_accounting() {
 	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let server = Server::new(Policy {
@@ -678,11 +689,27 @@ async fn an_expired_certificate_is_rejected_before_remote_limit_accounting() {
 	let response = handle(State(server.clone()), Json(expired)).await;
 	assert_eq!(response.status(), StatusCode::FORBIDDEN);
 	let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-	let refusal: crate::Refusal = serde_json::from_slice(&body).unwrap();
-	assert_eq!(refusal.reason, crate::refusal::Reason::Expired);
-	assert_eq!(refusal.root, None);
+	assert_eq!(body, r#"{"reason":"expired"}"#);
 	let valid = with_peer(request("/"), Some(kio::clock::wall() + Duration::from_secs(60)));
 	assert!(server.answer(&valid).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn an_expired_jwt_keeps_its_root_in_the_http_refusal() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let (dir, key) = key_dir();
+	let server = Server::new(keyed(&dir)).unwrap();
+	let past = Some(kio::clock::wall() - Duration::from_secs(1));
+	for (root, expected) in [
+		("tenant", r#"{"reason":"expired","root":"tenant"}"#),
+		("", r#"{"reason":"expired","root":""}"#),
+	] {
+		let jwt = sign(&key, root, &[""], &[], past);
+		let response = handle(State(server.clone()), Json(with_token(request("/"), &jwt))).await;
+		assert_eq!(response.status(), StatusCode::FORBIDDEN);
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		assert_eq!(body, expected);
+	}
 }
 
 #[tokio::test]
@@ -757,7 +784,7 @@ async fn an_update_applies_at_the_next_recheck_and_a_bad_one_is_refused() {
 #[test]
 fn a_refusal_names_a_legacy_root_as_it_matched() {
 	let body = Denial::Expired {
-		root: "/rooms/123/".into(),
+		root: Some("/rooms/123/".into()),
 	}
 	.body(None);
 	let parsed: crate::Refusal = serde_json::from_str(&serde_json::to_string(&body).unwrap()).unwrap();

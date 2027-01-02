@@ -4,7 +4,7 @@
 
 Fix verified correctness, locking, validation, and observability bugs from [#15171](https://github.com/moq-dev/moq/pull/15171), [#15174](https://github.com/moq-dev/moq/pull/15174), [#15183](https://github.com/moq-dev/moq/pull/15183), [#15189](https://github.com/moq-dev/moq/pull/15189), [#15190](https://github.com/moq-dev/moq/pull/15190), [#15193](https://github.com/moq-dev/moq/pull/15193), and [#15231](https://github.com/moq-dev/moq/pull/15231): `moq-archive` `Summary::read` missing `run.contains(&first)` (and blanket fuzz ignore), `libmoq` `moq_audio_encoder_finish` writing `discard_padding` before fallible `audio.keep()`, `moq-relay` HTTP/1.1 chunked+pipelined shutdown race, `dialers`-lock TLS/socket I/O, and dead `listen.{version,timeout}` acceptance when `listen.enabled = false`, plus `moq-transcode` fetch error logging and `catalog` `>`/`>=` boundary, `moq-hls` dead code/`wait()` filter, `moq-mux` double `Av1c` decode, and `moq-audio` late-suppression `concealed == 0` regression coverage (verified with a negative control).
 
-Non-goals: breaking `moq-auth` `Denial::Expired` public enum (tracked in [auth-denial-expired-option-root.md](/quest/0.23/auth-denial-expired-option-root.md)); rewriting `listener/idle.rs` or `moq-webrtc` reqwest pools beyond fixing verified races; changing wire formats or breaking public APIs.
+Non-goals: breaking `moq-auth` `Denial::Expired` public enum; rewriting `listener/idle.rs` or `moq-webrtc` reqwest pools beyond fixing verified races; changing wire formats or breaking public APIs.
 
 ## Plan
 
@@ -37,5 +37,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Make Denial::Expired::root optional in moq-auth](/quest/0.23/auth-denial-expired-option-root.md) - breaking companion cleanup from `#15189`
 - [#15171](https://github.com/moq-dev/moq/pull/15171), [#15174](https://github.com/moq-dev/moq/pull/15174), [#15183](https://github.com/moq-dev/moq/pull/15183), [#15189](https://github.com/moq-dev/moq/pull/15189), [#15190](https://github.com/moq-dev/moq/pull/15190), [#15193](https://github.com/moq-dev/moq/pull/15193), [#15231](https://github.com/moq-dev/moq/pull/15231) - source PRs audited
