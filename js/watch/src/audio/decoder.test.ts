@@ -401,8 +401,7 @@ async function play(
 	const relativeBroadcast = mock(() => consumer);
 	// Published, so finishing it declares the subscription's end as a publisher's FIN does. The
 	// reads themselves come from `feed`.
-	const publish = (name = "audio") =>
-		defined(producer.createTrack(name, { timescale: Moq.Time.Timescale.MILLI, maxAge }));
+	const publish = () => defined(producer.createTrack("audio", { timescale: Moq.Time.Timescale.MILLI, maxAge }));
 	let track = publish();
 	let audio = Catalog.AudioConfigSchema.parse({
 		codec: "opus",
@@ -512,13 +511,12 @@ async function play(
 		restore: (patch: Record<string, unknown> = {}) =>
 			catalog.set({ audio: { renditions: { audio: Catalog.AudioConfigSchema.parse({ ...audio, ...patch }) } } }),
 		// Serve another broadcast from the next subscription, its timeline starting over.
-		replace: (name = "audio") => {
+		replace: () => {
 			consumer.close();
 			producer.close();
 			producer = new Moq.Broadcast.Producer();
 			consumer = producer.consume();
-			track = publish(name);
-			catalog.set({ audio: { renditions: { [name]: audio } } });
+			track = publish();
 			frameTimestamp = 0;
 		},
 		// The resolved playout target.
@@ -678,6 +676,351 @@ it("decodes an audio packet inside a group after a gap", async () => {
 	} finally {
 		playback.close();
 	}
+});
+
+// What an app calls to interrupt playback, as the player does.
+function interrupt(playback: Awaited<ReturnType<typeof play>>) {
+	playback.sync.reset();
+	playback.decoder.reset();
+}
+
+// The same frame sent again, as a later subscription receives what a relay still holds.
+const copy = (read: Extract<Read, { kind: "frame" }>) => ({ ...read, frame: { ...read.frame, arrival: now() } });
+
+describe("Decoder reset", () => {
+	// Push `count` frames of a group past the track's first, whose encoder owes no warmup.
+	const speak = async (playback: Awaited<ReturnType<typeof play>>, group: bigint, count: number) => {
+		const sent = Array.from({ length: count }, () => ({ ...frame(), group }));
+		for (const read of sent) {
+			playback.push(read);
+			await playback.caughtUp();
+		}
+		return sent.map(({ frame }) => frame.timestamp.asMicros());
+	};
+
+	// Hold the decode loop on one packet, returning how to let go of whatever held it.
+	const parks: Record<string, (playback: Awaited<ReturnType<typeof play>>) => Promise<() => void>> = {
+		"the codec's queue": async (playback) => {
+			codecQueue = 1;
+			playback.push(frame());
+			await waitFor(playback.decoder.cause, (cause) => cause === "decoder");
+			return () => {
+				codecQueue = 0;
+				dequeues.dispatchEvent(new Event("dequeue"));
+			};
+		},
+		"a suspended context": async (playback) => {
+			await playback.play(1);
+			autoplay = false;
+			await contexts[0].suspend();
+			playback.push(frame());
+			await yieldNow();
+			expect(playback.reading()).toBe(false);
+			return () => {
+				autoplay = true;
+				void contexts[0].resume();
+			};
+		},
+		"a codec flush": async (playback) => {
+			await playback.play(1);
+			const flushed = Promise.withResolvers<void>();
+			const flush = spyOn(AudioDecoder.prototype, "flush").mockImplementation(() => flushed.promise);
+			frameTimestamp += 100_000;
+			playback.push(frame());
+			await waitFor(() => flush.mock.calls.length, Boolean);
+			flush.mockRestore();
+			return () => flushed.resolve();
+		},
+	};
+	for (const [held, park] of Object.entries(parks)) {
+		it(`drops a packet parked on ${held}`, async () => {
+			const playback = await play(Duration.millis(100));
+			try {
+				const release = await park(playback);
+				const before = audioInputs.length;
+				interrupt(playback);
+				await clock.advance(Duration.millis(1));
+				// The loop reads on at once, though nothing let go of what held it.
+				await waitFor(playback.reading, Boolean);
+				expect(playback.decoder.cause.peek()).toBe("network");
+				release();
+				const fresh = await playback.play(3);
+				expect(audioInputs.slice(before)).toEqual(fresh);
+				expect(playback.error.peek()).toBeUndefined();
+			} finally {
+				codecQueue = 0;
+				playback.close();
+			}
+		});
+	}
+
+	it("drops what the ring, the codec, the queue and the head hold", async () => {
+		const playback = await play(Duration.millis(100), true);
+		try {
+			deferAudioOutput = true;
+			// Three frames fall short of the head's 100 ms, so none reach the codec.
+			await playback.play(3);
+			interrupt(playback);
+			await clock.advance(Duration.millis(1));
+			expect(audioInputs).toEqual([]);
+
+			// Enough to decode, its output still inside the codec as it is interrupted.
+			await playback.play(6);
+			expect(audioInputs.length).toBeGreaterThan(0);
+			const stale = pendingAudio.splice(0);
+			const queued = spyOn(AudioBuffer.prototype, "queued");
+			// Behind a hole, so the consumer holds it past the reset.
+			playback.queued([{ start: Duration.millis(900), end: Duration.secs(5) }]);
+			interrupt(playback);
+			for (const emit of stale) emit();
+			await clock.advance(Duration.millis(1));
+			expect(playback.inserted()).toEqual([]);
+			expect(playback.buffered.peek()).toEqual([]);
+			expect(queued.mock.lastCall).toEqual([undefined]);
+			playback.queued([]);
+
+			// A new head fills the delay before it plays.
+			deferAudioOutput = false;
+			const fresh = await playback.play(2);
+			expect(playback.sync.playing.peek()).toBe(false);
+			fresh.push(...(await playback.play(4)));
+			await waitFor(playback.inserted, (at) => at.length > 0);
+			expect(playback.inserted()).toEqual(fresh.slice(0, playback.inserted().length));
+			expect(playback.sync.playing.peek()).toBe(true);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("drops a distant utterance waiting for the tail before it to play", async () => {
+		const playback = await play(Duration.millis(100), true);
+		try {
+			await playback.play(5);
+			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
+			await playback.caughtUp();
+			frameTimestamp += 2_000_000;
+			const distant = { ...frame(), group: 1n };
+			const flush = spyOn(AudioDecoder.prototype, "flush");
+			playback.push(distant);
+			await waitFor(() => flush.mock.calls.length, Boolean);
+			await yieldNow();
+			interrupt(playback);
+			await clock.advance(Duration.millis(1));
+			await waitFor(playback.reading, Boolean);
+			expect(audioInputs).not.toContain(distant.frame.timestamp.asMicros());
+		} finally {
+			playback.close();
+		}
+	});
+
+	for (const gap of [false, true]) {
+		it(`plays the opening whole after a reset${gap ? " and a gap" : ""}, and warms up after a later gap`, async () => {
+			const playback = await play(Duration.millis(100));
+			try {
+				playback.restore({ warmup: 80 });
+				await waitFor(playback.codecs, (value) => value >= 2);
+				await speak(playback, 5n, 6);
+				interrupt(playback);
+				await clock.advance(Duration.millis(1));
+				const lost: Read = { kind: "gap", timestamp: Duration.micros(frameTimestamp), duration: Duration.ZERO };
+				if (gap) playback.push(lost);
+				const before = playback.inserted().length;
+				const chunks = audioChunks.length;
+				const opening = await speak(playback, 6n, 3);
+				// Nothing read ahead of it primes the codec, and none of it is trimmed for that.
+				expect(audioChunks.slice(chunks).map(({ timestamp }) => timestamp)).toEqual(opening);
+				expect(playback.inserted().slice(before)).toEqual(opening);
+
+				// The 80 ms warmup has only three frames to replay, so it trims the fourth.
+				playback.push(lost);
+				frameTimestamp += 100_000;
+				const [trimmed, next] = await speak(playback, 7n, 2);
+				const primed = [60_000, 40_000, 20_000].map((ahead) => trimmed - ahead);
+				expect(audioChunks.slice(chunks + 3).map(({ timestamp }) => timestamp)).toEqual([
+					...primed,
+					trimmed,
+					next,
+				]);
+				expect(playback.inserted().slice(before)).toEqual([...opening, next]);
+			} finally {
+				playback.close();
+			}
+		});
+	}
+
+	it("keeps a join's warmup when nothing was received before the reset", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			playback.restore({ warmup: 80 });
+			await waitFor(playback.codecs, (value) => value >= 2);
+			interrupt(playback);
+			await clock.advance(Duration.millis(1));
+			const joined = await speak(playback, 5n, 6);
+			expect(audioInputs).toEqual(joined);
+			expect(playback.inserted()).toEqual(joined.slice(4));
+		} finally {
+			playback.close();
+		}
+	});
+
+	// Each leaves the attempt that was interrupted behind and subscribes to the same track anew.
+	const resumes: Record<string, (playback: Awaited<ReturnType<typeof play>>) => Promise<void>> = {
+		"an unmute": async (playback) => {
+			playback.decoding.set(false);
+			await clock.advance(Duration.millis(1));
+			playback.decoding.set(true);
+		},
+		"a config change": async (playback) => playback.restore({ numberOfChannels: 1 }),
+	};
+	for (const [name, resume] of Object.entries(resumes)) {
+		it(`plays none of the dropped frames again after ${name}`, async () => {
+			const playback = await play(Duration.millis(100));
+			try {
+				const sent = [0n, 0n, 0n, 1n, 1n, 1n].map((group) => ({ ...frame(), group }));
+				for (const read of sent) {
+					playback.push(read);
+					await playback.caughtUp();
+				}
+				interrupt(playback);
+				const before = audioInputs.length;
+				const subscriptions = playback.subscriptions();
+				await clock.advance(Duration.millis(1));
+				await resume(playback);
+				await waitFor(() => playback.subscriptions() > subscriptions && playback.reading(), Boolean);
+				await yieldNow();
+				// The group that was being read continues, and its copy starts over.
+				for (const read of sent) playback.push(copy(read));
+				const fresh = [1n, 2n, 2n].map((group) => ({ ...frame(), group }));
+				for (const read of fresh) {
+					playback.push(read);
+					await playback.caughtUp();
+				}
+				expect(audioInputs.slice(before)).toEqual(fresh.map(({ frame }) => frame.timestamp.asMicros()));
+			} finally {
+				playback.close();
+			}
+		});
+	}
+
+	for (const order of ["before", "after"] as const) {
+		it(`counts frames received but never read as dropped by a reset ${order} a mute`, async () => {
+			const playback = await play(Duration.millis(100), true);
+			try {
+				const sent = Array.from({ length: 40 }, () => frame());
+				for (const read of sent) playback.push(read);
+				playback.queued([{ start: sent[0].frame.timestamp, end: sent[39].frame.timestamp }]);
+				await playback.caughtUp();
+				expect(audioInputs.length).toBeLessThan(20);
+				if (order === "before") interrupt(playback);
+				playback.decoding.set(false);
+				await clock.advance(Duration.millis(1));
+				if (order === "after") interrupt(playback);
+				await clock.advance(Duration.millis(1));
+				const before = audioInputs.length;
+				playback.decoding.set(true);
+				await waitFor(playback.reading, Boolean);
+				for (const read of sent) playback.push(copy(read));
+				const fresh = await playback.play(6);
+				expect(audioInputs.slice(before)).toEqual(fresh.slice(0, audioInputs.length - before));
+				expect(audioInputs.length).toBeGreaterThan(before);
+			} finally {
+				playback.close();
+			}
+		});
+	}
+
+	it("plays another broadcast from its start, whatever the one before it dropped", async () => {
+		const playback = await play(Duration.millis(100), true);
+		const video = new Signal<{ start: Duration; end: Duration } | null>(null);
+		const track = playback.sync.track({ target: new Signal(Duration.millis(100)), startup: video });
+		try {
+			await playback.play(8);
+			interrupt(playback);
+			playback.remove();
+			await waitFor(playback.track, (value) => value === undefined);
+			playback.replace();
+			playback.restore();
+			await waitFor(playback.track, (value) => value === "audio");
+			await waitFor(playback.reading, Boolean);
+			await clock.advance(Duration.millis(1));
+			// Its opening holds video like any other.
+			track.received(Duration.millis(20));
+			video.set({ start: Duration.millis(20), end: Duration.millis(120) });
+			await clock.advance(Duration.millis(1));
+			expect(playback.sync.playing.peek()).toBe(false);
+			const before = audioInputs.length;
+			const fresh = await playback.play(6);
+			await waitFor(playback.sync.playing, Boolean);
+			expect(audioInputs.length).toBeGreaterThan(before);
+			expect(audioInputs.slice(before)).toEqual(fresh.slice(0, audioInputs.length - before));
+		} finally {
+			track.close();
+			playback.close();
+		}
+	});
+
+	it("holds buffered startup for audio only once a frame arrives after the reset", async () => {
+		const playback = await play(Duration.millis(100), true);
+		const video = new Signal<{ start: Duration; end: Duration } | null>(null);
+		const track = playback.sync.track({ target: new Signal(Duration.millis(100)), startup: video });
+		const ready = () => {
+			track.received(Duration.millis(1_000));
+			video.set({ start: Duration.millis(1_000), end: Duration.millis(1_100) });
+		};
+		try {
+			await playback.play(8);
+			interrupt(playback);
+			await clock.advance(Duration.millis(1));
+			ready();
+			await clock.advance(Duration.millis(1));
+			expect(playback.sync.playing.peek()).toBe(true);
+
+			// A frame that did arrive is worth waiting for, as on any start.
+			video.set(null);
+			interrupt(playback);
+			await clock.advance(Duration.millis(1));
+			await playback.play(1);
+			ready();
+			await clock.advance(Duration.millis(1));
+			expect(playback.sync.playing.peek()).toBe(false);
+			await playback.play(6);
+			await clock.advance(Duration.millis(1));
+			expect(playback.sync.playing.peek()).toBe(true);
+		} finally {
+			track.close();
+			playback.close();
+		}
+	});
+
+	it("ends a finished track at once, its tail dropped", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(8);
+			playback.finish();
+			await clock.advance(Duration.millis(1));
+			expect(playback.ended()).toBe(false);
+			playback.decoder.reset();
+			await waitFor(playback.ended, Boolean);
+			expect(playback.error.peek()).toBeUndefined();
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("reads on in history, dropping nothing it fetched", async () => {
+		const playback = await play(Duration.millis(100), true, false, Container.MAX_AGE, undefined, "dvr");
+		try {
+			await playback.play(2);
+			const fetched = frame();
+			const before = audioInputs.length;
+			interrupt(playback);
+			playback.push(fetched);
+			await playback.caughtUp();
+			expect(audioInputs.slice(before)).toEqual([fetched.frame.timestamp.asMicros()]);
+		} finally {
+			playback.close();
+		}
+	});
 });
 
 // The warmup the restarted decoder needs is the last frames before the gap, restamped to end where
@@ -861,111 +1204,6 @@ for (const cmaf of [false, true]) {
 		}
 	});
 }
-
-it("drops buffered audio already received on reset and starts the next burst", async () => {
-	const playback = await play(Duration.millis(80), true);
-	try {
-		for (let i = 0; i < 100; i++) {
-			playback.push(frame());
-			await playback.caughtUp();
-		}
-		await waitFor(playback.inserted, (value) => value.length > 0);
-
-		const before = playback.inserted().length;
-		const chunksBefore = audioInputs.length;
-		playback.sync.reset();
-		playback.decoder.reset();
-		expect(playback.buffered.peek()).toEqual([]);
-		await waitFor(playback.reading, Boolean);
-		expect(playback.inserted().slice(before)).toEqual([]);
-		await clock.advance(Duration.millis(1));
-		const firstNew = frameTimestamp + 20_000;
-		for (let i = 0; i < 8; i++) {
-			playback.push(frame());
-			await playback.caughtUp();
-		}
-		await waitFor(playback.inserted, (value) => value.some((timestamp) => timestamp >= firstNew));
-
-		const after = playback.inserted().slice(before);
-		expect(after.length).toBeGreaterThan(0);
-		expect(after[0]).toBe(firstNew);
-		expect(after.every((timestamp) => timestamp >= firstNew)).toBe(true);
-		const newInputs = audioInputs.slice(chunksBefore);
-		expect(newInputs[0]).toBe(firstNew);
-		expect(newInputs.every((timestamp) => timestamp >= firstNew)).toBe(true);
-	} finally {
-		playback.close();
-	}
-});
-
-it("does not inherit a reset cutoff across a republish or a new track", async () => {
-	const playback = await play(Duration.millis(80), true);
-	try {
-		await playback.play(8);
-		playback.sync.reset();
-		playback.decoder.reset();
-		playback.replace("voice");
-		await waitFor(playback.reading, Boolean);
-		for (let i = 0; i < 8; i++) {
-			playback.push(frame());
-			await playback.caughtUp();
-		}
-		await waitFor(playback.inserted, (value) => value.some((timestamp) => timestamp >= 20_000));
-		expect(playback.inserted().at(-1)).toBe(160_000);
-	} finally {
-		playback.close();
-	}
-});
-
-it("drops already-read audio on a DVR reset without discarding the history cursor", async () => {
-	const playback = await play(Duration.millis(80), true, false, Container.MAX_AGE, undefined, "dvr");
-	try {
-		const old = frame();
-		playback.push(old);
-		await playback.caughtUp();
-		await waitFor(playback.inserted, (value) => value.includes(old.frame.timestamp.asMicros()));
-		const before = playback.inserted().length;
-		const held = frame();
-		playback.queued([{ start: held.frame.timestamp, end: held.frame.timestamp.add(Duration.millis(20)) }]);
-		playback.sync.reset();
-		playback.decoder.reset();
-		// A history reader may have fetched this packet without the decoder reading it yet. It belongs to
-		// the cancelled cursor and must not be written after reset.
-		await clock.advance(Duration.millis(1));
-		playback.push(held);
-		await playback.caughtUp();
-		const next = frame();
-		playback.push(next);
-		await playback.caughtUp();
-		await waitFor(playback.inserted, (value) => value.includes(next.frame.timestamp.asMicros()));
-		expect(playback.inserted().slice(before)).toEqual([next.frame.timestamp.asMicros()]);
-	} finally {
-		playback.close();
-	}
-});
-
-it("applies a declared end while reset waits for the next utterance", async () => {
-	const playback = await play(Duration.millis(80), true);
-	try {
-		await playback.play(8);
-		const before = playback.inserted().length;
-		playback.sync.reset();
-		playback.decoder.reset();
-		playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
-		await playback.caughtUp();
-		await clock.advance(Duration.millis(1));
-		const next = frameTimestamp + 60_000;
-		frameTimestamp += 40_000;
-		for (let i = 0; i < 8; i++) {
-			playback.push({ ...frame(), group: 1n });
-			await playback.caughtUp();
-		}
-		await waitFor(playback.inserted, (value) => value.some((timestamp) => timestamp >= next));
-		expect(playback.inserted().slice(before)[0]).toBe(next);
-	} finally {
-		playback.close();
-	}
-});
 
 it("rejoins the clock after decoding returns from absence", async () => {
 	const playback = await play(Duration.millis(100));
@@ -2705,15 +2943,7 @@ async function livePlayback(
 		priority,
 		initial = "auto",
 		groupFrames = 1,
-		mode = "live",
-		lookahead = Duration.ZERO,
-	}: {
-		priority?: Signal<number>;
-		initial?: Delay;
-		groupFrames?: number;
-		mode?: "live" | "dvr";
-		lookahead?: Duration;
-	} = {},
+	}: { priority?: Signal<number>; initial?: Delay; groupFrames?: number } = {},
 ) {
 	const FRAME = 20;
 	const clock = manualAt(0);
@@ -2740,7 +2970,7 @@ async function livePlayback(
 	} as unknown as Broadcast);
 	const source = new Source({ broadcast });
 	const delay = new Signal<Delay>(initial);
-	const sync = new Sync({ delay, mode, lookahead: new Signal(lookahead) });
+	const sync = new Sync({ delay });
 	// Published before the decoder subscribes, since a broadcast with no request handler refuses
 	// an unknown track.
 	let track = defined(
@@ -2795,11 +3025,6 @@ async function livePlayback(
 			await clock.advance(FRAME * groupFrames);
 		},
 		counts,
-		inserted: () => insert.mock.calls.map(([timestamp]) => timestamp as number),
-		reset() {
-			sync.reset();
-			decoder.reset();
-		},
 		ring,
 		// The priority the publisher sees: the highest of the decoder's subscriptions to the track.
 		get priority() {
@@ -2893,31 +3118,6 @@ for (const same of [true, false]) {
 		}
 	});
 }
-
-it("reopens a DVR history cursor after reset past its fetched window", async () => {
-	const playback = await livePlayback(100, {
-		mode: "dvr",
-		initial: Duration.millis(80),
-		lookahead: Duration.secs(30),
-	});
-	try {
-		await playback.run(2000);
-		const before = playback.inserted().at(-1);
-		if (before === undefined) throw new Error("DVR playback did not insert audio before reset");
-		playback.reset();
-		await playback.run(3000);
-		const after = playback.inserted().slice(playback.inserted().indexOf(before) + 1);
-		expect(after).toEqual([]);
-		playback.burst = 1;
-		await playback.run(3020);
-		const next = playback.inserted().slice(playback.inserted().indexOf(before) + 1);
-		expect(next.length).toBeGreaterThan(0);
-		expect(next[0]).toBe(2_000_000);
-		expect(next.every((timestamp) => timestamp >= 2_000_000)).toBe(true);
-	} finally {
-		await playback.close();
-	}
-});
 
 it("exposes the measured arrival jitter while decoding", async () => {
 	const smooth = await livePlayback(1);

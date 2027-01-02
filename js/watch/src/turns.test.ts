@@ -198,6 +198,96 @@ test("a barge-in cuts speech queued far ahead, and the reply follows", async () 
 	expect([...heard, ...(await hear(1_500))]).toEqual([...packets(0, 1_200), ...packets(1_600, 2_000)]);
 });
 
+test("a reset silences a reply queued far ahead, and the next one plays whole", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { voice: {} } });
+	const voice = publisher.audio("voice");
+	voice.write(0, 4_000);
+	const player = join();
+	expect((await hear(1_000)).at(-1)).toBeGreaterThan(700);
+
+	player.reset();
+	await hear(QUANTUM_MS);
+	expect(player.audio.out.buffered.peek()).toEqual([]);
+	// The publisher says nothing more for a while, so only the cancelled reply could sound.
+	expect(await hear(1_000)).toEqual([]);
+
+	voice.write(5_000, 5_600);
+	expect(await hear(DELAY + 2 * PACKET)).toContain(5_000);
+	await hear(1_000);
+
+	// Twice in a row, the second while nothing came since the first.
+	voice.write(6_000, 8_000);
+	expect((await hear(500)).at(0)).toBe(6_000);
+	player.reset();
+	await hear(100);
+	player.reset();
+	expect(await hear(500)).toEqual([]);
+	voice.write(9_000, 9_600);
+	expect(await hear(1_000)).toEqual(packets(9_000, 9_600));
+});
+
+test("replies that should all play need no reset between them", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { voice: {} } });
+	const voice = publisher.audio("voice");
+	voice.write(0, 1_000);
+	join();
+	const heard = await hear(300);
+	voice.write(1_000, 2_000);
+	expect([...heard, ...(await hear(2_500))]).toEqual(packets(0, 2_000));
+});
+
+test("muting right after a reset and unmuting later replays nothing", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { voice: {} } });
+	const voice = publisher.audio("voice");
+	voice.write(0, 4_000);
+	const player = join();
+	await hear(1_000);
+	player.reset();
+	player.controls.audio.muted.set(true);
+	expect(await hear(200)).toEqual([]);
+	player.controls.audio.muted.set(false);
+	expect(await hear(1_000)).toEqual([]);
+	voice.write(5_000, 5_600);
+	expect(await hear(1_000)).toEqual(packets(5_000, 5_600));
+});
+
+test.each([1, 2, 3, 5, 10, 40])("a reset %i quanta into a rendition switch drops both renditions", async (quanta) => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { low: {} } });
+	const low = publisher.audio("low");
+	const high = publisher.audio("high");
+	low.write(0, 4_000);
+	high.write(0, 4_000);
+	const player = join();
+	await hear(500);
+	publisher.declare({ audio: { high: {} } });
+	await hear(quanta * QUANTUM_MS);
+	player.reset();
+	expect(await hear(500)).toEqual([]);
+	high.write(5_000, 5_600);
+	expect(await hear(1_000)).toEqual(packets(5_000, 5_600));
+});
+
+test("a reset in history flushes what was decoded and reads on", async () => {
+	const { publisher, join, hear } = listen({ mode: "dvr" });
+	publisher.declare({ audio: { voice: { start: 0 } } }, 0);
+	const voice = publisher.audio("voice");
+	voice.write(0, 4_000);
+	voice.finish();
+	const player = join();
+	const heard = await hear(1_000);
+	player.reset();
+	const after = await hear(5_000);
+	// Only the ring is lost: the history already fetched still plays to its end.
+	const resumed = after[0];
+	expect(resumed).toBeGreaterThan(heard.at(-1) ?? 0);
+	expect(resumed - (heard.at(-1) ?? 0)).toBeLessThan(500);
+	expect(after).toEqual(packets(resumed, 4_000));
+});
+
 test("a barge-in at a point already heard cuts at once", async () => {
 	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
 	publisher.declare({ audio: { first: { start: 0 } } });

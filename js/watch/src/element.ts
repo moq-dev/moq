@@ -934,7 +934,7 @@ export default class MoqWatch extends HTMLElement {
 	 * future-dated frames (e.g. TTS written faster than real-time) and only skip ahead
 	 * once they would sit further than `delay + lookahead` past the playhead. Audio that falls
 	 * behind, as after a stall, catches up by playing faster, and skips onto the clock only past
-	 * the larger of the lookahead and the {@link stretch}. Call `reset()` only to interrupt buffered content. Not a jitter buffer: live
+	 * the larger of the lookahead and the {@link stretch}. Call {@link reset} only to interrupt: utterances that should all play need none. Not a jitter buffer: live
 	 * streams leave it at zero and tune `delay`. With lookahead, audio and video start
 	 * `delay + lookahead` behind the newest frame, so a reply written in one burst plays from its
 	 * opening. Buffered video switches seek to the playhead on timed tracks. Groups are requested oldest first, but
@@ -969,8 +969,9 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	/**
-	 * Interrupt buffered playback and re-anchor at the first frame received afterwards. Every audio frame
-	 * already received is discarded. Declared pauses preserve their buffered audio and do not need reset.
+	 * Interrupt playback, as on a user barge-in: re-anchor the clock and, in live mode, drop all audio
+	 * already received, so the next utterance plays from its own first frame. Utterances that should all
+	 * play need no reset between them. In DVR mode only the decoded audio is flushed, and history reads on.
 	 */
 	reset(): void {
 		this.#player.reset();

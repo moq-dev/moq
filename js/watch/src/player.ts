@@ -754,7 +754,10 @@ export class Player {
 		return collect([this.video, this.audio], this.#rewind.playing.peek().path.peek());
 	}
 
-	/** Interrupt buffered playback and re-anchor at the first frame received afterwards. */
+	/**
+	 * Interrupt playback, as on a user barge-in: re-anchor the clock and, in live mode, drop all audio
+	 * already received. See `Audio.Decoder.reset`.
+	 */
 	reset(): void {
 		this.sync.reset();
 		this.audio.reset();

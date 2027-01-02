@@ -1114,8 +1114,6 @@ export class Sync {
 	readonly out: Readonlys<SyncOutput>;
 
 	readonly #clock: Clock;
-	/** The shared timeline epoch, incremented whenever playback is re-anchored. @internal */
-	readonly epoch: Signal<number>;
 	readonly #policy = new Signal<Delay>("auto");
 	/** The effective delay setting for the audio observer and retention check. @internal */
 	readonly policy: Getter<Delay> = this.#policy;
@@ -1139,7 +1137,6 @@ export class Sync {
 
 	constructor(props?: SyncProps) {
 		this.#clock = new Clock(props);
-		this.epoch = this.#clock.epoch;
 		this.#signals = new Effect();
 		this.in = this.#clock.in;
 		this.mode = this.#clock.in.mode;
@@ -1403,8 +1400,10 @@ export class Sync {
 	#zero: number | undefined;
 
 	/**
-	 * Re-anchor playback to the first frame received after an interruption. Every frame already received
-	 * belongs to the previous timeline. Declared pauses keep their buffered audio and do not call reset.
+	 * Re-anchor playback to the next frame received, so new content plays from its own first frame
+	 * instead of inheriting the previous reference. This moves the clock alone: to interrupt playback, use
+	 * `Player.reset`, which also drops the audio already received. Utterances that should all play need
+	 * neither, since a declared end keeps the clock.
 	 */
 	reset(): void {
 		this.#clock.reset();

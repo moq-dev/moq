@@ -1,9 +1,19 @@
 import * as Browser from "@moq/browser";
-import { Duration, Instant, now, type Wall } from "@moq/clock";
+import { Duration, Instant, now, type Wall, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
-import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import {
+	type Computed,
+	Derived,
+	Effect,
+	type Getter,
+	getter,
+	type Inputs,
+	type Readonlys,
+	race,
+	Signal,
+} from "@moq/signals";
 import { hosted } from "../assets.ts";
 import { resolveContainer } from "../container.ts";
 import { arrivedAt, type Correction, type Counter, type Key, type Received, Tally } from "../feedback.ts";
@@ -37,34 +47,6 @@ import type { Source } from "./source.ts";
 import { Terminal } from "./terminal.ts";
 
 type FrameRead = Extract<Container.Read, { kind: "frame" }>;
-
-// A reset may outlive the attempt that was reading when it happened. Keep only the bounded set of
-// frame identities already observed so a reconnect cannot replay the cancelled cache burst.
-const RESET_IDENTITIES_MAX = 2048;
-type Reset = {
-	after: Instant;
-	pending: Signal<boolean>;
-	path: Moq.Path.Valid;
-	identity: string;
-	broadcast: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
-	track: string;
-	discarded: Set<string>;
-	// DVR frames below this point were already fetched by the cancelled history cursor.
-	past?: Duration;
-	// The first frame was read with zero opening warmup. Restore the configured value before decoding it.
-	opening?: boolean;
-};
-
-function frameIdentity(read: FrameRead): string {
-	return `${read.group}:${read.frame.timestamp.asMicros()}`;
-}
-
-function rememberResetIdentity(reset: Reset, identity: string): void {
-	reset.discarded.add(identity);
-	if (reset.discarded.size <= RESET_IDENTITIES_MAX) return;
-	const first = reset.discarded.values().next().value as string | undefined;
-	if (first !== undefined) reset.discarded.delete(first);
-}
 
 // Ranges this close are adjacent: the tolerance for float precision.
 const ADJACENT = Duration.millis(1);
@@ -192,10 +174,9 @@ const EMPTY: Stats = {
 // What a decode attempt reads, and where its counts go.
 type Attempt = {
 	effect: Effect;
-	terminal: Terminal;
 	active: Signal<boolean>;
-	// Whether a declared end is waiting to hand over. See #yield.
-	yielding?: boolean;
+	// What it decodes into the ring, from the first media it admits until a reset or its own end.
+	utterance?: Utterance;
 	// Catalog-declared exclusive end in microseconds. This is live state and may tighten in place.
 	end?: number;
 	identity: string;
@@ -204,9 +185,7 @@ type Attempt = {
 	origin?: number;
 	// Where a history read starts playing, in microseconds. Audio before it only primes the codec.
 	playhead?: number;
-	resample?: { rate: number; channels: number; converter: Browser.Resampler };
 	frame?: Duration;
-	expected?: Duration;
 	priming: Signal<Duration>;
 
 	config: DecoderConfig;
@@ -215,33 +194,61 @@ type Attempt = {
 	escalate: (error: Error) => void;
 	path: Moq.Path.Valid;
 	key: Key;
-	streamIdentity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
-	track: string;
 	// A live observer can come and go while the ordered delivery subscription stays open.
 	observer?: Getter<Moq.Track.Subscriber | undefined>;
 	read: Moq.Track.Subscriber;
-	consumer?: Container.Consumer;
-	// Where the read started against its join, and the latest group it read.
+	// Where the read started against its join, and the latest frame it read.
 	place: Signal<Container.Place | undefined>;
-	reached?: bigint;
+	reached?: Position;
+	// Live only: what this track dropped, which outlives the attempt. See #drop.
+	cursor?: Cursor;
+	// Whether a reset dropped media this attempt read, so what it admits next has no preroll behind it.
+	cut?: boolean;
+	refill?: Container.ConsumerProps["refill"];
+};
+
+// Everything one utterance owns. A reset closes it, releasing each wait the decode loop is parked in,
+// while the attempt's subscription reads on into the next one.
+type Utterance = {
+	attempt: Attempt;
+	effect: Effect;
+	terminal: Terminal;
+	order: Order<FrameRead>;
+	codec: CodecControl;
+	// Where the PCM written so far ends, in microseconds.
+	written?: number;
+	expected?: Duration;
+	resample?: { rate: number; channels: number; converter: Browser.Resampler };
+	// Whether a declared end is waiting to hand over. See #yield.
+	yielding?: boolean;
 	// While pending, when its first frame arrived, the latest, and the earliest reference among them, in
 	// milliseconds.
 	trail?: { since: number; latest: number; least: number };
-	refill?: Container.ConsumerProps["refill"];
-	// A public reset drains this consumer until the first frame that arrived afterwards.
-	reset?: Reset;
-	interrupt?: (after: Instant) => void;
-	// The most recently read frame identities, copied into a reset that survives this attempt.
-	seen?: string[];
 };
 
 type CodecControl = {
+	config: AudioDecoderConfig;
 	current?: AudioDecoder;
 	restarted?: Error;
 	health?: PlaybackHealth;
-	open: (initial?: boolean) => AudioDecoder | undefined;
+	open: () => AudioDecoder | undefined;
 	fail: (decoder: AudioDecoder, error: unknown) => void;
 	wake?: () => void;
+};
+
+// A frame by its group and how many of the group's frames lead up to and include it, which every
+// subscription to the track counts alike.
+type Position = { group: bigint; frames: number };
+
+// How far one track of one broadcast was received, and what a reset dropped of it.
+type Cursor = {
+	path: Moq.Path.Valid;
+	identity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
+	track: string;
+	received?: Position;
+	// The last reset, and the furthest frame it dropped.
+	reset?: Instant;
+	dropped?: Position;
 };
 
 // The newest container consumer, the path it reads, and its codec, whose estimate a replacement
@@ -320,11 +327,11 @@ export class Decoder {
 	// Only the active attempt owns the shared clock, ring and admission accounting.
 	#active?: Attempt;
 	#pending = new Signal<Attempt | undefined>(undefined);
-	// Audio does not hold the shared startup gate while a public reset waits for its next frame.
-	#resetting = new Signal(false);
-	// Ingress cutoffs remain available to same-rendition attempts opened after a reconnect. At most
-	// the active and pending attempts need a boundary, so this stays bounded across source churn.
-	#resetBoundaries: Reset[] = [];
+	// The latest track read and the one it replaces, kept while neither is, so a reset and the
+	// subscription after it agree on what was dropped.
+	#cursors: Cursor[] = [];
+	// Whether a reset dropped what was received and no frame arrived since.
+	#interrupted = new Signal(false);
 
 	// The live observer's max delay: the shared budget, raised to the delay plus the estimator's ceiling.
 	#observeMaxDelay = new Signal<Duration>(Duration.ZERO);
@@ -411,7 +418,8 @@ export class Decoder {
 			if (!effect.get(this.in.enabled)) return undefined;
 			if (effect.get(this.source.pending)) return null;
 			if (!effect.get(this.source.out.config)) return undefined;
-			if (effect.get(this.#resetting)) return undefined;
+			// Nobody knows when the utterance after a reset comes, so video does not wait for it.
+			if (effect.get(this.#interrupted)) return undefined;
 			// Audio that failed never fills, so nothing else waits for it.
 			if (effect.get(this.#out.error)) return undefined;
 			// A rendition the publisher finished grows no further, so its span is ready however short, and
@@ -687,7 +695,7 @@ export class Decoder {
 			effect.cleanup(() => ring.close());
 			// An end read before the ring existed, such as a cold join during a mute, still declares
 			// the silence.
-			const terminal = this.#active?.terminal;
+			const terminal = this.#active?.utterance?.terminal;
 			if (terminal?.end !== undefined) this.#declare(terminal.end - terminal.delay, ring);
 			effect.set(this.#ring, ring);
 
@@ -880,7 +888,6 @@ export class Decoder {
 		}
 
 		const config = playback.decoder;
-		const mediaTrack = Catalog.track(playback, track);
 		const current = this.#active;
 		// Switching back while a replacement warms simply cancels the pending selection.
 		if (
@@ -906,12 +913,14 @@ export class Decoder {
 			// A seek onto another broadcast already reset the clock, which video may have anchored since.
 			if (previous.origin === stream.origin) this.sync.reset();
 			this.#flush();
+			this.#interrupted.set(false);
 		} else if (previous && phase.kind === "stopped") {
 			// The picture returns at the live edge. Re-join audio to that clock immediately,
 			// rather than stretching the retained ring's lag back over several seconds. A
 			// running rendition swap keeps its seamless handover.
 			this.#flush();
 		}
+		if (dvr) this.#interrupted.set(false);
 
 		const run = new Effect();
 		const failure = new Signal<Error | undefined>(undefined);
@@ -940,7 +949,8 @@ export class Decoder {
 			});
 		};
 		spawnFatal(run, failure, async () => {
-			const props = { broadcast: active, track: mediaTrack, priority: this.in.priority };
+			const media = Catalog.track(playback, track);
+			const props = { broadcast: active, track: media, priority: this.in.priority };
 			const history = dvr ? await subscribeDvr(run, this.sync, { ...props, preroll: warmup(config) }) : undefined;
 			if (run.abort.aborted) return;
 			const priming = new Signal(warmup(config));
@@ -985,7 +995,7 @@ export class Decoder {
 					if (!isAutoDelay(obs.get(this.sync.policy))) return;
 					// One opened after the read caught up observes from what is being read, since its wider
 					// max would otherwise reach back for audio already played.
-					const caught = place.peek()?.settled ? attempt.reached : undefined;
+					const caught = place.peek()?.settled ? attempt.reached?.group : undefined;
 					const sub = subscribeMedia(obs, {
 						...props,
 						place: caught === undefined ? place : new Signal({ group: caught, settled: true }),
@@ -1006,27 +1016,18 @@ export class Decoder {
 				},
 				path: active.path,
 				key: rendition,
-				streamIdentity: stream.identity,
-				track: mediaTrack,
 				observer: history ? undefined : observer,
 				read,
 				place,
+				cursor: history ? undefined : this.#cursor(stream, media),
 				refill: history && { ...history.refill, priming: this.sync.now() === undefined },
 				playhead: history?.playhead.asMicros(),
 				effect: run,
-				terminal: new Terminal(),
 				priming,
 				active: new Signal(false),
 				identity: key,
 				order,
 				origin,
-				reset: this.#resetBoundaries.find(
-					(boundary) =>
-						boundary.path === active.path &&
-						boundary.broadcast === stream.identity &&
-						boundary.track === mediaTrack &&
-						boundary.identity === key,
-				),
 			};
 			if (this.#active) this.#pending.set(attempt);
 			else this.#activate(attempt);
@@ -1039,10 +1040,8 @@ export class Decoder {
 	}
 
 	#stopActive(): void {
-		const active = this.#active;
-		active?.effect.close();
+		this.#active?.effect.close();
 		this.#active = undefined;
-		if (!active?.reset?.pending.peek() && !this.#pending.peek()?.reset?.pending.peek()) this.#resetting.set(false);
 	}
 
 	#activate(attempt: Attempt, least?: number): void {
@@ -1051,26 +1050,20 @@ export class Decoder {
 		this.#stopActive();
 		this.#active = attempt;
 		this.#pending.set(undefined);
-		if (attempt.reset) {
-			this.#resetBoundaries = [
-				attempt.reset,
-				...this.#resetBoundaries.filter((boundary) => boundary !== attempt.reset),
-			].slice(0, 2);
-		}
-		this.#resetting.set(attempt.reset?.pending.peek() === true);
 		this.#phase.set({
 			kind: "running",
 			key: attempt.key,
 			consumer: phase.kind === "failed" ? undefined : phase.consumer,
 		});
 		this.#handover.opened();
-		if (attempt.terminal.end !== undefined) this.#handover.declared(attempt.terminal.end - attempt.terminal.delay);
+		const terminal = attempt.utterance?.terminal;
+		if (terminal?.end !== undefined) this.#handover.declared(terminal.end - terminal.delay);
 		attempt.effect.cleanup(() => this.#finish.set(undefined));
 		attempt.active.set(true);
 	}
 
 	async #decodeTrack(attempt: Attempt): Promise<void> {
-		const { config, effect, terminal, key, failure } = attempt;
+		const { config, effect, key } = attempt;
 		const resolved = await resolveContainer(config, "audio", effect.abort);
 		if (!resolved || effect.abort.aborted) return;
 		const { format, description: header } = resolved;
@@ -1080,13 +1073,9 @@ export class Decoder {
 		const rendition = catalog?.renditions[key.id];
 		const start = Catalog.micros(rendition?.start, rendition?.timescale);
 		const from = start === undefined ? attempt.playhead : Math.max(attempt.playhead ?? 0, start);
-		terminal.clear(preSkip, attempt.reset?.pending.peek() ? 0 : warmup(config).asMicros(), from);
 		tighten(attempt, catalog);
 		const description = decoderDescription(config.codec, header);
-		// Where the PCM written so far ends, in microseconds.
-		let written: number | undefined;
 		const { consumer, read } = this.#consume(effect, format, attempt);
-		attempt.consumer = consumer;
 		await Browser.Libav.polyfill(hosted.url);
 		if (effect.abort.aborted) return;
 
@@ -1096,6 +1085,91 @@ export class Decoder {
 			numberOfChannels: config.numberOfChannels,
 			description,
 		};
+
+		const begin = (): Utterance => {
+			attempt.utterance ??= this.#begin(attempt, decoderConfig, (terminal) =>
+				terminal.clear(preSkip, warmup(config).asMicros(), from, attempt.cut ? 0 : undefined),
+			);
+			return attempt.utterance;
+		};
+		effect.cleanup(() => attempt.utterance?.effect.close());
+		// Reject a config the codec refuses before its media arrives. What a new subscription to an
+		// interrupted track opens on waits for what it skips.
+		if (!attempt.cursor?.reset) begin().codec.open();
+
+		// Report whether to keep reading: a reset ends the utterance, not the attempt.
+		const play = async (reads: (order: Order<FrameRead>) => FrameRead[]): Promise<boolean> => {
+			const { utterance } = attempt;
+			if (!utterance) return true;
+			const released = reads(utterance.order);
+			read.set({ newest: utterance.order.newest(released), buffered: queuedRanges(released, config) });
+			return (await this.#play(utterance, released)) || this.#cancelled(utterance);
+		};
+		const flush = () => play((order) => order.flush());
+		for (;;) {
+			const next = await nextMedia(consumer, effect.abort);
+			if (effect.abort.aborted) return;
+			if (next?.kind !== "frame") {
+				// The track ending, or a gap or end, cuts a held head short.
+				if (!(await flush())) return;
+				if (!next) {
+					if (this.#pending.peek() === attempt) {
+						this.#pending.set(undefined);
+						effect.close();
+					}
+					break;
+				}
+				if (next.kind === "finish") {
+					await this.#onFinish(begin());
+					break;
+				}
+				// A gap ends nothing ahead of an utterance's first media.
+				if (next.kind === "gap" && !attempt.utterance) continue;
+				const utterance = begin();
+				if (!(await this.#apply(utterance, next)) && !this.#cancelled(utterance)) return;
+				continue;
+			}
+			const { frame } = next;
+			const dropped = this.#drop(attempt, next);
+			if (attempt.end !== undefined && frame.timestamp.asMicros() >= attempt.end) {
+				if (!(await flush())) return;
+				this.#declare(attempt.end);
+				await this.#onFinish(begin());
+				break;
+			}
+			if (dropped) continue;
+			this.#interrupted.set(false);
+
+			// Classify ingress before decoder backpressure changes the delivery clock.
+			const timestamp = frame.timestamp;
+			const active = attempt.active.peek();
+			const late = active && this.#track.received(timestamp, frame.arrival);
+			const utterance = begin();
+			if (!active) trail(utterance, frame);
+
+			const duration = packetDuration(config.codec, frame);
+			if (duration !== undefined) {
+				attempt.frame = duration;
+				if (attempt.active.peek()) this.#frame.set(duration);
+			}
+
+			this.#receive(key, frame, timestamp, late);
+
+			if (!(await play((order) => order.push(next)))) return;
+		}
+	}
+
+	// Whether a reset ended the utterance while its attempt reads on.
+	#cancelled({ attempt, effect }: Utterance): boolean {
+		return effect.abort.aborted && !attempt.effect.abort.aborted && !attempt.failure.peek();
+	}
+
+	// Start an utterance, its codec opened by its first packet. `clear` sets its terminal up.
+	#begin(attempt: Attempt, config: AudioDecoderConfig, clear: (terminal: Terminal) => void): Utterance {
+		const effect = new Effect();
+		const terminal = new Terminal();
+		clear(terminal);
+		if (attempt.end !== undefined) terminal.close(attempt.end);
 
 		// History already arrives in key order. A short opening must reach the ring
 		// even when the rest of the window is silence.
@@ -1110,8 +1184,8 @@ export class Decoder {
 				this.#saturated.set(false);
 				this.#ring.peek()?.dropped();
 			}
-			attempt.expected = undefined;
-			attempt.resample = undefined;
+			utterance.expected = undefined;
+			utterance.resample = undefined;
 			terminal.forget();
 			order.reset();
 			terminal.update({ kind: "gap" }, attempt.read);
@@ -1121,7 +1195,7 @@ export class Decoder {
 			}
 			codec.restarted = error;
 			codec.health = undefined;
-			this.#count(key, { errors: 1 }, (stats) => ({ errors: stats.errors + 1 }));
+			this.#count(attempt.key, { errors: 1 }, (stats) => ({ errors: stats.errors + 1 }));
 			console.warn("audio decoder failed, restarting at the next packet", config.codec, error);
 		};
 		effect.cleanup(() => {
@@ -1129,9 +1203,15 @@ export class Decoder {
 			codec.current = undefined;
 			codec.wake?.();
 			if (decoder && decoder.state !== "closed") decoder.close();
-			if (attempt.active.peek()) this.#ring.peek()?.dropped();
+			if (attempt.active.peek()) {
+				this.#saturated.set(false);
+				this.#ring.peek()?.dropped();
+			}
 		});
-		const open = (initial = false): AudioDecoder | undefined => {
+		let opened = false;
+		const open = (): AudioDecoder | undefined => {
+			const initial = !opened;
+			opened = true;
 			const decoder: AudioDecoder = new AudioDecoder({
 				output: (data) => {
 					if (effect.abort.aborted || codec.current !== decoder) {
@@ -1139,9 +1219,9 @@ export class Decoder {
 						return;
 					}
 					try {
-						const landed = this.#emit(data, attempt);
+						const landed = this.#emit(data, utterance);
 						if (landed !== undefined) {
-							written = Math.max(written ?? landed, landed);
+							utterance.written = Math.max(utterance.written ?? landed, landed);
 							if (codec.restarted && codec.current === decoder) {
 								codec.health ??= new PlaybackHealth();
 								if (codec.health.advance(landed)) {
@@ -1151,7 +1231,7 @@ export class Decoder {
 							}
 						}
 					} catch (error) {
-						failure.set(error instanceof Error ? error : new Error(String(error)));
+						attempt.failure.set(error instanceof Error ? error : new Error(String(error)));
 					} finally {
 						data.close();
 					}
@@ -1160,7 +1240,7 @@ export class Decoder {
 			});
 			codec.current = decoder;
 			try {
-				decoder.configure(decoderConfig);
+				decoder.configure(config);
 			} catch (error) {
 				if (initial) {
 					codec.current = undefined;
@@ -1172,118 +1252,51 @@ export class Decoder {
 			}
 			return decoder;
 		};
-		const codec: CodecControl = { open, fail };
-		open(true);
-		const interrupt = (after: Instant) => {
-			const reset =
-				attempt.reset ??
-				({
-					after,
-					pending: new Signal(true),
-					path: attempt.path,
-					identity: attempt.identity,
-					broadcast: attempt.streamIdentity,
-					track: attempt.track,
-					discarded: new Set(attempt.seen ?? []),
-				} satisfies Reset);
-			reset.after = after;
-			reset.pending.set(true);
-			reset.opening = true;
-			attempt.reset = reset;
-			attempt.expected = undefined;
-			attempt.resample = undefined;
-			terminal.clear(preSkip, 0, from);
-			order.reset(true);
-			codec.health = undefined;
-			codec.restarted = undefined;
-			const decoder = codec.current;
-			codec.current = undefined;
-			codec.wake?.();
-			codec.wake = undefined;
-			if (decoder && decoder.state !== "closed") decoder.close();
-			if (attempt.active.peek()) this.#ring.peek()?.dropped();
-		};
-		attempt.interrupt = interrupt;
-		effect.cleanup(() => {
-			if (attempt.interrupt === interrupt) attempt.interrupt = undefined;
-		});
-		const play = (reads: FrameRead[]) => {
-			read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
-			return this.#play(attempt, codec, decoderConfig, order, reads);
-		};
-		for (;;) {
-			const next = await nextMedia(consumer, effect.abort);
-			if (effect.abort.aborted) break;
-			if (next?.kind === "frame") {
-				const identity = frameIdentity(next);
-				if (attempt.seen === undefined) attempt.seen = [];
-				const seen = attempt.seen;
-				seen.push(identity);
-				if (seen.length > RESET_IDENTITIES_MAX) seen.shift();
-				const reset = attempt.reset;
-				// Keep applying the arrival cutoff after the first new frame. A reordered frame that
-				// was already in flight when reset ran still belongs to the cancelled timeline.
-				if (
-					reset &&
-					(reset.discarded.has(identity) ||
-						next.frame.arrival.le(reset.after) ||
-						(reset.past !== undefined && next.frame.timestamp.lt(reset.past)))
-				) {
-					rememberResetIdentity(reset, identity);
-					continue;
-				}
-				if (reset?.pending.peek()) {
-					// Restore the configured warmup after the first post-reset frame. The reset's
-					// opening frame gets no old-epoch preroll, while a later gap still does.
-					reset.pending.set(false);
-					this.#resetting.set(false);
-					reset.opening = true;
-				}
-			}
-			// A public reset drains anything that was already received, including frames replayed from a
-			// relay cache, without handing it to the reorder queue or codec. Ends and gaps from that old
-			// burst carry no boundary for the new timeline either.
-			if (next?.kind !== "frame") {
-				// The track ending, or a gap or end, cuts a held head short.
-				if (!(await play(order.flush()))) return;
-				if (!next) {
-					if (this.#pending.peek() === attempt) {
-						this.#pending.set(undefined);
-						effect.close();
-					}
-					break;
-				}
-				if (next.kind === "finish") {
-					await this.#onFinish(attempt, codec, () => written);
-					break;
-				}
-				if (!(await this.#apply(attempt, codec, decoderConfig, order, next))) return;
-				continue;
-			}
-			const { frame } = next;
-			if (attempt.end !== undefined && frame.timestamp.asMicros() >= attempt.end) {
-				if (!(await play(order.flush()))) return;
-				this.#declare(attempt.end);
-				await this.#onFinish(attempt, codec, () => written);
-				break;
-			}
-			attempt.reached = next.group;
+		const codec: CodecControl = { config, open, fail };
+		const utterance: Utterance = { attempt, effect, terminal, order, codec };
+		return utterance;
+	}
 
-			// Classify ingress before decoder backpressure changes the delivery clock.
-			const timestamp = frame.timestamp;
-			const active = attempt.active.peek();
-			const late = active && this.#track.received(timestamp, frame.arrival);
-			if (!active) trail(attempt, frame);
+	// The cursor of a track about to be read: the one it was read on before, or a new one. The track it
+	// replaces keeps its own.
+	#cursor(stream: Pick<Cursor, "path" | "identity">, track: string): Cursor {
+		const { path, identity } = stream;
+		const cursor = this.#cursors.find(
+			(known) => known.path === path && known.identity === identity && known.track === track,
+		) ?? { path, identity, track };
+		const replaced = this.#active?.cursor ?? this.#cursors.find((known) => known !== cursor);
+		this.#cursors = replaced && replaced !== cursor ? [cursor, replaced] : [cursor];
+		return cursor;
+	}
 
-			const duration = packetDuration(config.codec, frame);
-			if (duration !== undefined) {
-				attempt.frame = duration;
-				if (attempt.active.peek()) this.#frame.set(duration);
-			}
+	// Note a frame read, reporting whether a reset dropped it: it had arrived by then, or it is a copy of
+	// one that had.
+	#drop(attempt: Attempt, { group, frame }: FrameRead): boolean {
+		const { cursor, reached } = attempt;
+		const at = { group, frames: reached?.group === group ? reached.frames + 1 : 1 };
+		attempt.reached = at;
+		if (!cursor) return false;
+		if (past(at, cursor.received)) cursor.received = at;
+		if (!cursor.reset) return false;
+		if (frame.arrival.le(cursor.reset) && past(at, cursor.dropped)) cursor.dropped = at;
+		if (past(at, cursor.dropped)) return false;
+		attempt.cut = true;
+		return true;
+	}
 
-			this.#receive(key, frame, timestamp, late);
-
-			if (!(await play(order.push(next)))) return;
+	// Close a live consumer, first noting what it received and never handed out, which a reset drops too.
+	async #leave(consumer: Container.Consumer, attempt: Attempt): Promise<void> {
+		try {
+			do {
+				// It holds these already: one not read within a task waits on a hole nothing fills now.
+				const read = await race([consumer.next(), yieldNow()]);
+				if (!read) break;
+				if (read.kind === "frame") this.#drop(attempt, read);
+			} while (consumer.buffered.peek().length > 0);
+		} catch {
+			// How the track ended no longer matters.
+		} finally {
+			consumer.close();
 		}
 	}
 
@@ -1294,21 +1307,15 @@ export class Decoder {
 	// A new epoch (a gap, or a later group after a declared end) restarts the codec, never the
 	// timeline: publishers keep timestamps moving forward across a declared end, so the PCM decoded
 	// before it still plays and the shared clock stays anchored.
-	async #play(
-		attempt: Attempt,
-		codec: CodecControl,
-		config: AudioDecoderConfig,
-		order: Order<FrameRead>,
-		reads: FrameRead[],
-	): Promise<boolean> {
+	async #play(utterance: Utterance, reads: FrameRead[]): Promise<boolean> {
+		const { config } = utterance.codec;
 		for (const read of reads) {
-			if (attempt.reset?.pending.peek()) return true;
-			if (!(await this.#apply(attempt, codec, config, order, read))) return false;
-			if (!order.admit(read)) continue;
+			if (!(await this.#apply(utterance, read))) return false;
+			if (!utterance.order.admit(read)) continue;
 			// A frame stating no duration, such as AAC's, runs the codec's frame length, as queuedRanges
 			// counts it.
 			const duration = packetDuration(config.codec, read.frame) ?? frameDuration(config);
-			if (!(await this.#decode(attempt, codec, read.frame, duration))) return false;
+			if (!(await this.#decode(utterance, read.frame, duration))) return false;
 		}
 		return true;
 	}
@@ -1316,27 +1323,19 @@ export class Decoder {
 	// Apply an ordered read, restarting the codec when it ends an epoch, and report whether to keep
 	// going. The decoder first hands over what it holds, mapped on the epoch it was decoded in: a reset
 	// would drop it, and a starved decoder skipping groups can hold everything since the last skip.
-	async #apply(
-		attempt: Attempt,
-		codec: CodecControl,
-		config: AudioDecoderConfig,
-		order: Order<FrameRead>,
-		read: Container.Read,
-	): Promise<boolean> {
-		const { effect, terminal } = attempt;
+	async #apply(utterance: Utterance, read: Container.Read): Promise<boolean> {
+		const { attempt, effect, terminal, codec, expected } = utterance;
 		// Chrome stamps output from the first input. A packet's own duration identifies
 		// a missing interval even when packet sizes change or group keys are sparse.
-		const jump =
-			read.kind === "frame" && attempt.expected && read.frame.timestamp.gt(attempt.expected.add(ADJACENT));
+		const jump = read.kind === "frame" && expected && read.frame.timestamp.gt(expected.add(ADJACENT));
 		const decoder = codec.current;
 		if ((terminal.ends(read) || jump) && decoder?.state === "configured") {
 			try {
-				await decoder.flush();
+				await effect.race([decoder.flush()]);
 			} catch (error) {
 				codec.fail(decoder, error);
 			}
 			if (effect.abort.aborted) return false;
-			if (attempt.reset?.pending.peek()) return true;
 		}
 		// next() preserves unplayed PCM, but a distant second utterance would wrap the
 		// ring over it. Leave room for the new floor, or drain the declared tail first.
@@ -1359,7 +1358,6 @@ export class Decoder {
 					while (!ring.silent.peek() && this.#decodeBuffered.peek().length) {
 						await effect.race([Signal.race(ring.silent, this.#decodeBuffered)]);
 						if (effect.abort.aborted) return false;
-						if (attempt.reset?.pending.peek()) return true;
 					}
 				} finally {
 					this.#draining.set(false);
@@ -1367,18 +1365,13 @@ export class Decoder {
 			}
 		}
 		if (jump && !terminal.ends(read)) terminal.update({ kind: "gap" }, attempt.read);
-		const reset = attempt.reset;
-		const epoch = this.#onRead(attempt, read);
-		if (reset?.opening) {
-			terminal.warmup(warmup(attempt.config).asMicros());
-			reset.opening = false;
-		}
-		if (epoch || jump) this.#reprime(attempt, codec, config, order);
+		if (this.#onRead(utterance, read) || jump) this.#reprime(utterance);
 		return true;
 	}
 
 	// A reset discards queued codec output, so release its accounting without clearing retained PCM.
-	#reprime(attempt: Attempt, codec: CodecControl, config: AudioDecoderConfig, order: Order<FrameRead>): void {
+	#reprime(utterance: Utterance): void {
+		const { attempt, codec, order } = utterance;
 		codec.health = undefined;
 		const decoder = codec.current;
 		if (!decoder) return;
@@ -1388,11 +1381,11 @@ export class Decoder {
 			codec.fail(decoder, error);
 			return;
 		}
-		attempt.expected = undefined;
-		attempt.resample = undefined;
+		utterance.expected = undefined;
+		utterance.resample = undefined;
 		if (attempt.active.peek()) this.#ring.peek()?.dropped();
 		try {
-			decoder.configure(config);
+			decoder.configure(codec.config);
 		} catch (error) {
 			codec.fail(decoder, error);
 			return;
@@ -1403,15 +1396,12 @@ export class Decoder {
 	// Decode one frame once backpressure admits it, behind any pre-roll a gap left, reporting whether
 	// to keep going.
 	async #decode(
-		attempt: Attempt,
-		codec: CodecControl,
+		utterance: Utterance,
 		frame: Container.ReceivedFrame,
 		duration: Duration | undefined,
 	): Promise<boolean> {
-		const { effect, terminal } = attempt;
-		const interrupted = () => attempt.reset?.pending.peek() === true;
+		const { attempt, effect, terminal, codec } = utterance;
 		const running = () => !effect.abort.aborted && !attempt.failure.peek();
-		if (interrupted()) return true;
 		if (!running()) return false;
 		const decoder = codec.current ?? codec.open();
 		if (!decoder) return false;
@@ -1425,7 +1415,6 @@ export class Decoder {
 		};
 		const ring = await this.#ready(effect);
 		if (!ring) return false;
-		if (interrupted()) return true;
 		if (retired()) return running();
 
 		// A deep target keeps the outgoing tail encoded. Let it reach the cut before
@@ -1436,12 +1425,11 @@ export class Decoder {
 			if (!tail || tail.ge(frame.timestamp) || ring.stale(tail.asMicros())) break;
 			// Queued timestamps precede the decoder's pre-skip adjustment. A resampler
 			// can also retain a fraction of a frame for interpolation.
-			const through = tail.add(Duration.micros(this.#active?.terminal.delay ?? 0)).add(ADJACENT);
+			const through = tail.add(Duration.micros(this.#active?.utterance?.terminal.delay ?? 0)).add(ADJACENT);
 			if (!this.#queued.peek()?.some(({ start, end }) => start.lt(frame.timestamp) && end.gt(through))) break;
 			await effect.race([
 				Signal.race(this.#decodeBuffered, this.#queued, this.#finish, this.sync.playing, attempt.active),
 			]);
-			if (interrupted()) return true;
 			if (retired()) return running();
 		}
 
@@ -1450,7 +1438,6 @@ export class Decoder {
 		// playback whose whole target fits the floor.
 		if (attempt.active.peek()) {
 			await ring.wait(frame.timestamp.asMicros(), effect.abort);
-			if (interrupted()) return true;
 			if (retired()) {
 				// The gate may have admitted this packet after the failure released its predecessors.
 				if (!effect.abort.aborted) ring.dropped();
@@ -1461,7 +1448,6 @@ export class Decoder {
 		// gesture unlocks audio. Ring admission bounds that fill. Afterwards wait for resume.
 		while (this.#suspended.peek() && (!this.sync.out.buffered.peek() || this.sync.playing.peek())) {
 			await effect.race([Signal.race(this.#suspended, this.sync.playing)]);
-			if (interrupted()) return true;
 			if (retired()) return running();
 		}
 		while (!effect.abort.aborted && decoder.decodeQueueSize > 0) {
@@ -1479,7 +1465,6 @@ export class Decoder {
 				decoder.addEventListener("dequeue", done);
 				effect.abort.addEventListener("abort", done);
 			});
-			if (interrupted()) return true;
 			if (retired()) return running();
 		}
 		if (attempt.active.peek()) this.#saturated.set(false);
@@ -1501,7 +1486,7 @@ export class Decoder {
 			codec.fail(decoder, error);
 			return running();
 		}
-		attempt.expected = duration && frame.timestamp.add(duration);
+		utterance.expected = duration && frame.timestamp.add(duration);
 		// WebCodecs can still be holding every sample when the window drains.
 		// Probing across a mute then could overwrite unplayed audio in the ring.
 		if (terminal.playable(frame.timestamp, duration)) {
@@ -1550,9 +1535,15 @@ export class Decoder {
 			predecessor: continues ? outgoing.consumer : this.#track.predecessor(path),
 			observer: attempt.observer,
 		});
-		effect.cleanup(() => consumer.close());
+		effect.cleanup(() => {
+			if (attempt.cursor) void this.#leave(consumer, attempt);
+			else consumer.close();
+		});
 		effect.run((inner) => attempt.place.set(inner.get(consumer.place)));
 		const read = new Signal<Queued>({ newest: undefined, buffered: [] });
+		// Nothing received plays until a frame arrives after a reset, `none` of what either one holds.
+		const held = <T>(inner: Effect, from: Getter<T>, none: T) =>
+			inner.get(this.#interrupted) ? none : inner.get(from);
 		effect.run((effect) => {
 			if (!effect.get(attempt.active)) return;
 			this.#phase.set({ kind: "running", key: attempt.key, consumer: { path, codec: config.codec, consumer } });
@@ -1564,15 +1555,10 @@ export class Decoder {
 
 			// Combine network jitter buffer with decode buffer
 			effect.run((inner) => {
-				const network = inner.get(consumer.buffered);
+				const network = held(inner, consumer.buffered, []);
 				const decode = inner.get(this.#decodeBuffered);
-				if (attempt.reset && inner.get(attempt.reset.pending)) {
-					this.#out.buffered.set([]);
-					return;
-				}
 				this.#out.buffered.update(() => Container.mergeBufferedRanges(network, decode));
 			});
-			effect.cleanup(() => this.#out.buffered.set([]));
 
 			// What has arrived but not been decoded is what covers the part of the target held encoded, so
 			// the decode loop's held frame is released once enough is queued behind it. That includes the
@@ -1581,13 +1567,8 @@ export class Decoder {
 			effect.run((inner) => {
 				const ring = inner.get(this.#ring);
 				if (!ring) return;
-				const pending = inner.get(read);
-				const network = inner.get(consumer.buffered);
-				if (attempt.reset && inner.get(attempt.reset.pending)) {
-					inner.set(this.#queued, undefined);
-					ring.queued(undefined);
-					return;
-				}
+				const pending = held<Queued>(inner, read, { newest: undefined, buffered: [] });
+				const network = held(inner, consumer.buffered, []);
 				let newest = pending.newest;
 				// What the consumer holds has arrived too, so its newest end is how far the received audio
 				// reaches, though the gate keeps it encoded.
@@ -1632,7 +1613,6 @@ export class Decoder {
 	// replaces the outgoing one, so its estimate stops holding the buffer open.
 	#retire(failure?: Failure & { maxAge?: Duration }): void {
 		this.#stopActive();
-		this.#resetting.set(false);
 		const phase = this.#phase.peek();
 		if (failure) this.#phase.set({ kind: "failed", failure });
 		else if (phase.kind === "running") this.#phase.set({ kind: "stopped", consumer: phase.consumer });
@@ -1655,20 +1635,21 @@ export class Decoder {
 	// The publisher finished the track. Decode what the codec still holds, then declare the end where
 	// the written audio stops, so the ring runs dry into silence rather than a stall, and mark the
 	// rendition ended once the clock reaches it.
-	async #onFinish(attempt: Attempt, codec: CodecControl, written: () => number | undefined): Promise<void> {
+	async #onFinish(utterance: Utterance): Promise<void> {
 		// A cancelled attempt's cleanup already cleared the finish, which a replacement must not inherit.
+		const { attempt, codec } = utterance;
 		const { effect } = attempt;
 		if (effect.abort.aborted) return;
 		const decoder = codec.current;
 		if (decoder?.state === "configured") {
 			try {
-				await decoder.flush();
+				await utterance.effect.race([decoder.flush()]);
 			} catch (error) {
 				codec.fail(decoder, error);
 			}
 		}
 		if (effect.abort.aborted || attempt.failure.peek()) return;
-		if (codec.restarted && written() === undefined) {
+		if (codec.restarted && utterance.written === undefined) {
 			attempt.escalate(codec.restarted);
 			return;
 		}
@@ -1676,9 +1657,11 @@ export class Decoder {
 		// decoding just because there was no decoded frame to cut over on.
 		if (!attempt.active.peek()) this.#takeover(attempt, Duration.ZERO);
 		this.#finish.set("read");
-		const end = attempt.end === undefined ? written() : Math.min(written() ?? attempt.end, attempt.end);
+		const { written } = utterance;
+		const end = attempt.end === undefined ? written : Math.min(written ?? attempt.end, attempt.end);
 		this.#declare(end ?? 0);
-		if (end !== undefined) await this.#track.wait(Duration.micros(end), effect.abort);
+		// A reset leaves nothing to play out, so the rendition ends at once.
+		if (end !== undefined) await this.#track.wait(Duration.micros(end), utterance.effect.abort);
 		if (effect.abort.aborted) return;
 		this.#finish.set("played");
 		this.#track.finish();
@@ -1691,20 +1674,20 @@ export class Decoder {
 	}
 
 	// Count and place decoded audio, returning where the PCM written ends, in microseconds.
-	#emit(sample: AudioData, attempt: Attempt): number | undefined {
-		const { terminal, key } = attempt;
-		if (attempt.effect.abort.aborted || attempt.failure.peek() || attempt.reset?.pending.peek()) return;
+	#emit(sample: AudioData, utterance: Utterance): number | undefined {
+		const { attempt, terminal } = utterance;
+		if (utterance.effect.abort.aborted || attempt.failure.peek()) return;
 		// Whatever becomes of it, the output answers the frames it was decoded from, so the gate counts
 		// only what still decodes. Reported after any insert, so the gate always counts the frame as
 		// either decoding or in the ring.
 		// Pre-roll output answers no frame: it only primes the decoder, and the warmup trims it. It is
 		// not counted as decoded either, since the frames it came from already were.
 		const preroll = terminal.primes(sample);
-		if (!preroll) this.#count(key, { decoded: 1 });
+		if (!preroll) this.#count(attempt.key, { decoded: 1 });
 		const decoded = sample.timestamp + (sample.numberOfFrames / sample.sampleRate) * 1_000_000;
 		let landed: number | undefined;
 		try {
-			landed = this.#place(sample, attempt);
+			landed = this.#place(sample, utterance);
 		} finally {
 			if (!preroll && attempt.active.peek())
 				this.#ring.peek()?.decoded(decoded, landed === undefined ? undefined : terminal.delay);
@@ -1714,8 +1697,9 @@ export class Decoder {
 
 	// Trim the output and write it to the ring, returning where the PCM written ends.
 	// Microseconds, as the ring takes them.
-	#place(sample: AudioData, attempt: Attempt): number | undefined {
-		let { timestamp, frameOffset, frames } = attempt.terminal.span(sample);
+	#place(sample: AudioData, utterance: Utterance): number | undefined {
+		const { attempt, terminal } = utterance;
+		let { timestamp, frameOffset, frames } = terminal.span(sample);
 		const ring = this.#ring.peek();
 		if (!frames || !ring) return;
 		// Codec preroll may briefly place a sample before media time zero. Clip it before
@@ -1733,7 +1717,7 @@ export class Decoder {
 		const end = timestamp + (frames / sample.sampleRate) * 1_000_000;
 		const stale = ring.stale(end);
 		if (!attempt.active.peek() && (stale || ring.rendered(end))) {
-			this.#overdue(attempt);
+			this.#overdue(utterance);
 			return;
 		}
 		if (stale) return;
@@ -1762,17 +1746,17 @@ export class Decoder {
 		// Hand off to the ring, which transfers the ArrayBuffers.
 		let pcm = { timestamp: Duration.micros(timestamp), channels: channelData };
 		if (sample.sampleRate !== ring.rate) {
-			if (attempt.resample?.rate !== sample.sampleRate || attempt.resample.channels !== channels) {
-				attempt.resample = {
+			if (utterance.resample?.rate !== sample.sampleRate || utterance.resample.channels !== channels) {
+				utterance.resample = {
 					rate: sample.sampleRate,
 					channels,
 					converter: new Browser.Resampler({ from: sample.sampleRate, to: ring.rate, channels }),
 				};
 			}
-			const converted = attempt.resample.converter.push(pcm);
+			const converted = utterance.resample.converter.push(pcm);
 			if (!converted) return;
 			pcm = converted;
-		} else attempt.resample = undefined;
+		} else utterance.resample = undefined;
 		const output = Browser.remix(pcm.channels, ring.channels);
 		// Only usable PCM can take over. A short frame may just fill the filter's lookahead.
 		this.#takeover(attempt, pcm.timestamp);
@@ -1805,8 +1789,7 @@ export class Decoder {
 	// as one trailing by more than its catalog says. Once a whole window of its arrivals has, move the
 	// clock back to where it plays, or keep the outgoing audio if its delay can't reach that far. A
 	// buffered playhead moves for no arrival.
-	#overdue(attempt: Attempt): void {
-		const { trail } = attempt;
+	#overdue({ attempt, trail }: Utterance): void {
 		if (!trail || trail.latest - trail.since < FOLLOW || attempt.refill) return;
 		if (!this.#track.reaches(trail.least, this.sync.policy.peek())) return;
 		this.#activate(attempt, trail.least);
@@ -1817,20 +1800,21 @@ export class Decoder {
 	// resumed. Only what follows tells them apart, so the outgoing audio keeps decoding until the clock
 	// passes where a resumed group could still play, unless PCM takes over first. That span leaves out
 	// the lookahead, which moves when audio arrives, not when it plays.
-	async #yield(attempt: Attempt): Promise<void> {
-		if (attempt.yielding) return;
-		attempt.yielding = true;
+	async #yield(utterance: Utterance): Promise<void> {
+		if (utterance.yielding) return;
+		utterance.yielding = true;
+		const { attempt, effect, terminal } = utterance;
 		const now = this.sync.now();
 		if (now) {
 			const delay = this.sync.out.delay.peek();
 			const held = this.#ring.peek()?.held(delay) ?? delay;
-			await this.#track.wait(now.add(holeWait(held, this.sync.in.stretch.peek())), attempt.effect.abort);
+			await this.#track.wait(now.add(holeWait(held, this.sync.in.stretch.peek())), effect.abort);
 		}
-		attempt.yielding = false;
+		utterance.yielding = false;
 		// A later utterance retires the end, so its PCM takes over instead.
-		const end = attempt.terminal.end;
-		if (attempt.effect.abort.aborted || attempt.active.peek() || end === undefined) return;
-		this.#takeover(attempt, Duration.micros(Math.max(0, end - attempt.terminal.delay)));
+		const { end } = terminal;
+		if (effect.abort.aborted || attempt.active.peek() || end === undefined) return;
+		this.#takeover(attempt, Duration.micros(Math.max(0, end - terminal.delay)));
 	}
 
 	#addDecodeBuffered(start: Duration, end: Duration): void {
@@ -1870,98 +1854,52 @@ export class Decoder {
 		});
 	}
 
-	// Flush only the render and decode accounting. Internal source, seek, and mode transitions use this
-	// without restarting their subscription.
-	#flush(dropQueued = false): void {
-		this.#decodeBuffered.set([]);
-		this.#queued.set(undefined);
-		this.#ring.peek()?.reset(dropQueued);
-	}
-
 	/**
-	 * Flush the audio buffer and re-stall, re-anchoring playback to the first frame received afterwards.
-	 * Every frame already received, including one still held by the active container consumer, is dropped.
+	 * Interrupt playback: in live mode, drop all audio already received, whether decoded, queued, or still
+	 * unread, and play on from the first frame to arrive afterwards. Utterances that should all play need
+	 * no reset between them, since an end the publisher declares keeps the audio before it.
+	 *
+	 * Dropping received media applies to live playback only. In DVR mode this flushes the audio buffer and
+	 * re-anchors, and history reads on from where it was.
 	 */
 	reset(): void {
-		const after = now();
-		const active = this.#active;
-		const pending = this.#pending.peek();
-		const owner = active ?? pending;
-		if (!owner) {
-			this.#flush(true);
-			this.#resetting.set(false);
-			return;
-		}
+		if (this.sync.mode.peek() === "live") this.#interrupt();
+		this.#flush();
+	}
 
-		// A history cursor cannot resume after its fetched window was discarded: its next refill waits
-		// for a playhead that the reset just cleared. Reopen every history cursor at the end of what this
-		// decoder had already received. Sync.seek() tears down both audio and video cursors together.
-		const dvr = this.sync.mode.peek() === "dvr";
-		let past: Duration | undefined;
-		let localPast: Duration | undefined;
-		let fetched = false;
-		if (dvr) {
-			const consider = (ranges: Container.BufferedRanges, transport: boolean) => {
-				for (const range of ranges) {
-					if (past === undefined || range.end.gt(past) || (range.end.eq(past) && transport)) {
-						past = range.end;
-						fetched = transport;
-					}
-					if (!transport && (localPast === undefined || range.end.gt(localPast))) localPast = range.end;
-				}
-			};
-			consider(this.#decodeBuffered.peek(), false);
-			consider(this.#queued.peek() ?? [], false);
-			consider(active?.consumer?.buffered.peek() ?? [], true);
-			consider(pending?.consumer?.buffered.peek() ?? [], true);
+	// End each attempt's utterance, leaving its subscription to read past what was received by now.
+	#interrupt(): void {
+		const reset = now();
+		for (const cursor of this.#cursors) {
+			cursor.reset = reset;
+			cursor.dropped = cursor.received;
 		}
-		const reopen = past?.add(
-			fetched && localPast?.eq(past) ? (this.#frame.peek() ?? Duration.ZERO) : Duration.ZERO,
-		);
+		for (const attempt of [this.#active, this.#pending.peek()]) {
+			if (!attempt?.cursor) continue;
+			attempt.cut = attempt.reached !== undefined;
+			attempt.utterance?.effect.close();
+			attempt.utterance = undefined;
+		}
+		this.#interrupted.set(true);
+	}
 
-		const resets = new Map<Attempt, Reset>();
-		for (const attempt of [active, pending]) {
-			if (!attempt || resets.has(attempt)) continue;
-			const reset: Reset = {
-				after,
-				pending: new Signal(true),
-				path: attempt.path,
-				identity: attempt.identity,
-				broadcast: attempt.streamIdentity,
-				track: attempt.track,
-				discarded: new Set(attempt.seen ?? []),
-				past: dvr ? past : undefined,
-			};
-			while (reset.discarded.size > RESET_IDENTITIES_MAX) {
-				const first = reset.discarded.values().next().value as string | undefined;
-				if (first === undefined) break;
-				reset.discarded.delete(first);
-			}
-			resets.set(attempt, reset);
-		}
-		this.#resetBoundaries = [...resets.values(), ...this.#resetBoundaries].slice(0, 2);
-		for (const [attempt, reset] of resets) {
-			attempt.reset = reset;
-			attempt.interrupt?.(after);
-		}
-		this.#flush(true);
-		this.#out.buffered.set([]);
-		this.#track.reset();
-		if (dvr) {
-			this.sync.seek(reopen ?? this.sync.origin.peek().start);
-		}
-		this.#resetting.set(true);
+	// Flush what was decoded and re-stall the ring, which the decode loop refills from where it is.
+	#flush(): void {
+		this.#decodeBuffered.set([]);
+		this.#queued.set(undefined);
+		this.#ring.peek()?.reset();
 	}
 
 	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a
 	// gap, or a later group after a declared end. The ring learns where a declared silence starts and
 	// that the next utterance follows it; the timeline and the shared clock carry on through both.
-	#onRead(attempt: Attempt, read: Container.Read): boolean {
+	#onRead(utterance: Utterance, read: Container.Read): boolean {
+		const { attempt, effect, terminal } = utterance;
 		// Decoded audio stops a pre-skip short of a declared end when the publisher left its codec's
 		// lookahead unflushed, so the ring takes the end that early.
-		const reset = attempt.terminal.update(read, attempt.read);
+		const reset = terminal.update(read, attempt.read);
 		if (!attempt.active.peek()) {
-			if (read.kind === "end") attempt.effect.spawn(() => this.#yield(attempt));
+			if (read.kind === "end") effect.spawn(() => this.#yield(utterance));
 			return reset;
 		}
 		// A new utterance starts before its own end is declared, which can open its group.
@@ -1969,7 +1907,7 @@ export class Decoder {
 			this.#ring.peek()?.next();
 			this.#handover.declared(undefined);
 		}
-		if (read.kind === "end") this.#declare(read.end.asMicros() - attempt.terminal.delay);
+		if (read.kind === "end") this.#declare(read.end.asMicros() - terminal.delay);
 		return reset;
 	}
 
@@ -1987,16 +1925,21 @@ function tighten(attempt: Attempt, catalog: Catalog.Audio | undefined): boolean 
 	const end = Catalog.micros(config?.end, config?.timescale);
 	if (end === undefined || (attempt.end !== undefined && end >= attempt.end)) return false;
 	attempt.end = end;
-	attempt.terminal.close(end);
+	attempt.utterance?.terminal.close(end);
 	return true;
 }
 
 // Fold a pending replacement's arrival into its trail.
-function trail(attempt: Attempt, { arrival, timestamp }: Container.ReceivedFrame): void {
+function trail(utterance: Utterance, { arrival, timestamp }: Container.ReceivedFrame): void {
 	const at = arrival.since(Instant.ZERO).asMillis();
 	const ref = at - timestamp.asMillis();
-	const { since, least } = attempt.trail ?? { since: at, least: ref };
-	attempt.trail = { since, latest: at, least: Math.min(least, ref) };
+	const { since, least } = utterance.trail ?? { since: at, least: ref };
+	utterance.trail = { since, latest: at, least: Math.min(least, ref) };
+}
+
+// Whether `at` is further along a track than `other`, if that is known.
+function past(at: Position, other: Position | undefined): boolean {
+	return !other || at.group > other.group || (at.group === other.group && at.frames > other.frames);
 }
 
 // How far before where it plays a join reads, so the codec converges first.

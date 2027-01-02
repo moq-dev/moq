@@ -57,6 +57,19 @@ test("warmup trims by timestamp across callback sizes, not ordinary groups or de
 	expect(terminal.span({ timestamp: 3_000_000, sampleRate: 48_000, numberOfFrames: 960 }).frames).toBe(0);
 });
 
+test("an opening that owes no warmup leaves each later gap its own", () => {
+	for (const first of [[], [gap]]) {
+		const terminal = new Terminal();
+		terminal.clear(0, 80_000, undefined, 0);
+		for (const read of first) update(terminal, read);
+		update(terminal, frame(10n, 1_000_000));
+		expect(terminal.span({ timestamp: 1_000_000, sampleRate: 48_000, numberOfFrames: 960 }).frames).toBe(960);
+		update(terminal, gap);
+		update(terminal, frame(12n, 2_000_000));
+		expect(terminal.span({ timestamp: 2_000_000, sampleRate: 48_000, numberOfFrames: 960 }).frames).toBe(0);
+	}
+});
+
 test("Terminal trims a partial packet to the source endpoint", () => {
 	const terminal = new Terminal();
 	update(terminal, end(0n, 17_916));
@@ -220,21 +233,6 @@ test("a gap re-primes the decoder on the warmup before it, so the audio after it
 	expect(terminal.primes(opus(1_000_000))).toBe(false);
 	expect(terminal.span(opus(1_000_000))).toEqual({ timestamp: 993_500, frameOffset: 0, frames: 960 });
 	expect(terminal.span(opus(1_020_000))).toEqual({ timestamp: 1_013_500, frameOffset: 0, frames: 960 });
-});
-
-test("a reset opening can restore gap warmup after its first packet", () => {
-	const terminal = new Terminal();
-	terminal.clear(312, 0);
-	update(terminal, frame(0n, 0));
-	terminal.warmup(80_000);
-	for (let i = 0; i < 6; i++) {
-		if (i > 0) update(terminal, frame(0n, i * 20_000));
-		terminal.decoded(packet(i * 20_000), Duration.micros(20_000));
-	}
-	expect(update(terminal, gap)).toBe(true);
-	update(terminal, frame(2n, 1_000_000));
-	const preroll = terminal.preroll();
-	expect(preroll.map((p) => p.timestamp)).toEqual([920_000, 940_000, 960_000, 980_000]);
 });
 
 // A reader can report a gap where nothing went missing, such as over keys a publisher never used.
