@@ -199,6 +199,33 @@ fn peer_credit_keeps_no_headroom() {
 	assert_eq!(s.conn.fill(s.video, &video), WINDOW);
 }
 
+/// A downshift after the link slows. Only one packet of the old rendition got out
+/// before it filled MAX_DATA. No more credit arrives from the peer.
+#[test]
+fn switching_renditions_releases_unsent_credit() {
+	let mut s = Session::new(Limit::MaxData);
+	let (video, audio) = (Counter::new(), Counter::new());
+	assert_eq!(s.conn.fill(s.video, &video), WINDOW);
+	let mut frames = StreamMetaVec::new();
+	s.conn.state.write_frames(&mut Vec::new(), 0..1200, true, &mut frames);
+	let sent = frames[0].offsets.end;
+	assert!(sent > 0 && sent < WINDOW);
+
+	let low = s.conn.open(Some(&s._groups[1]), 0);
+	assert_eq!(s.conn.poll(s.audio, &audio, 1), 0);
+	assert_eq!(audio.wakes(), 0);
+	s.conn.send(s.video).reset(0u32.into()).unwrap();
+	assert_eq!(audio.wakes(), 1);
+	assert!(!s.conn.state.can_send_data_blocked());
+	assert_eq!(s.conn.poll(s.audio, &audio, 1), 1);
+	assert_eq!(s.conn.poll(low, &video, WINDOW), WINDOW - sent - 1);
+	let resumed = s.conn.send_all();
+	assert_eq!(resumed[0].id, s.audio);
+	assert_eq!(resumed[1].id, low);
+	let old = s.conn.state.send[&s.video].as_ref().unwrap();
+	assert_eq!(u64::from(old.reset_frame(s.video, false).unwrap().final_offset), sent);
+}
+
 /// Freed credit goes to the highest waiting writer, which alone is woken and holds it against a
 /// lower writer that polls first.
 #[test]

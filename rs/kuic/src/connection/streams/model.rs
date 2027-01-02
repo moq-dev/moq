@@ -44,10 +44,11 @@ impl Machine for Sender {
 		let mut prefix = None;
 		let mut finished = false;
 		let mut stopped = false;
-		let mut reset = false;
+		let mut final_size = None;
 		let mut limit = 1;
 		let mut connection = 1;
 		for &event in &self.0 {
+			let reset = final_size.is_some();
 			let mut tx = send::Stream {
 				id,
 				state: &mut s,
@@ -91,20 +92,21 @@ impl Machine for Sender {
 				Event::Reset => {
 					let offset = prefix.unwrap_or_else(|| tx.offset());
 					assert_eq!(tx.reset_at(offset, 0u32.into()).is_ok(), !reset);
-					reset = true;
+					// No packets go out in this model. Only a promised prefix counts.
+					final_size.get_or_insert(u64::from(!stopped && written > 0));
 				}
 			}
 			assert_eq!(s.max_data, connection);
-			assert_eq!(s.data_sent, written);
+			assert_eq!(s.data_sent, final_size.unwrap_or(written));
 			if let Some(send) = s.send[&id].as_deref() {
 				assert_eq!(send.max_data, limit);
 				assert_eq!(s.buffered_data, send.pending.buffered());
 				assert_eq!(send.peer_stopped(), stopped);
-				assert_eq!(send.is_reset(), reset);
-				if reset {
+				assert_eq!(send.is_reset(), final_size.is_some());
+				if let Some(final_size) = final_size {
 					let frame = send.reset_frame(id, true).unwrap();
 					let reliable = u64::from(!stopped && written > 0);
-					assert_eq!(u64::from(frame.final_offset), written);
+					assert_eq!(u64::from(frame.final_offset), final_size);
 					assert_eq!(frame.reliable_size.map_or(0, u64::from), reliable);
 					assert_eq!(send.pending.offset(), reliable);
 				}

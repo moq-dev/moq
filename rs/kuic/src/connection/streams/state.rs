@@ -169,7 +169,7 @@ pub(crate) struct StreamsState {
 	/// The last value of `MAX_DATA` which had been queued for transmission in
 	/// an outgoing `MAX_DATA` frame
 	sent_max_data: VarInt,
-	/// Sum of current offsets of all send streams.
+	/// Sum of written offsets, counting reset streams at their final size.
 	pub(super) data_sent: u64,
 	/// Sum of end offsets of all receive streams. Includes gaps, so it's an upper bound.
 	pub(super) data_recvd: u64,
@@ -633,7 +633,7 @@ impl StreamsState {
 			.expect("an opened stream")
 			.get_or_insert_with(|| Send::new(max_data));
 		// Nothing was written, so the reset goes out at once.
-		let reset = send.reset(code, 0, true);
+		let reset = send.reset(code, 0, true, &mut self.data_sent);
 		send.stopped = Some(Stop::Quiesce(code));
 		self.pending.remove(&mut send.slot);
 		pending
@@ -724,7 +724,7 @@ impl StreamsState {
 		let stopped = stream.try_stop(error_code);
 		let buffered = stream.pending.buffered();
 		let reset = match quiesced {
-			Some(code) => stream.reset(code, 0, self.peer_reset_stream_at && !self.ordered),
+			Some(code) => stream.reset(code, 0, self.peer_reset_stream_at && !self.ordered, &mut self.data_sent),
 			None => stream.abandon_reliable(),
 		};
 		self.buffered_data -= buffered - stream.pending.buffered();
@@ -876,7 +876,7 @@ impl StreamsState {
 
 	/// Whether a `DATA_BLOCKED` frame could be sent
 	pub(crate) fn can_send_data_blocked(&self) -> bool {
-		self.data_blocked_limit == Some(self.max_data)
+		self.data_sent == self.max_data && self.data_blocked_limit == Some(self.max_data)
 	}
 
 	/// Limit to send in a `STREAM_DATA_BLOCKED` frame for stream `id`, if one could be sent
@@ -1071,13 +1071,16 @@ impl StreamsState {
 		// DATA_BLOCKED
 		if pending.data_blocked && buf.len() + 9 < max_size {
 			pending.data_blocked = false;
-			// The peer may have raised the limit since the frame was queued
+			// The peer may have raised the limit or a reset freed credit since queuing.
 			if self.can_send_data_blocked() {
 				retransmits.get_or_create().data_blocked = true;
 				trace!(limit = self.max_data, "DATA_BLOCKED");
 				buf.write(frame::FrameType::DATA_BLOCKED);
 				buf.write_var(self.max_data);
 				stats.data_blocked += 1;
+			} else {
+				// A writer may hit the same limit again after a reset.
+				self.data_blocked_limit = None;
 			}
 		}
 
@@ -2577,6 +2580,8 @@ mod tests {
 		server.max_data = server.data_sent;
 		let written = stream(&mut server, &mut pending, second).try_write(&mut &b"x"[..]);
 		assert_eq!(written, Poll::Pending);
+		// Sent bytes stay charged after a reset, so the limit stays spent.
+		server.write_frames(&mut Vec::new(), 0..1200, true, &mut frame::StreamMetaVec::new());
 		stream(&mut server, &mut pending, first).reset(0u32.into()).unwrap();
 		server.observe_credit(at(3), false);
 		stream(&mut server, &mut pending, second).reset(0u32.into()).unwrap();
@@ -2622,6 +2627,8 @@ mod tests {
 		let written = stream(&mut server, &mut pending, first).try_write(&mut &b"e"[..]);
 		assert_eq!(written, Poll::Pending);
 		server.observe_credit(at(1), false);
+		// Sent bytes stay charged after a reset, so the limit stays spent.
+		server.write_frames(&mut Vec::new(), 0..1200, true, &mut frame::StreamMetaVec::new());
 		stream(&mut server, &mut pending, first).reset(0u32.into()).unwrap();
 		server.observe_credit(at(2), false);
 
@@ -4633,7 +4640,8 @@ mod tests {
 			assert!(send.pending.is_fully_acked());
 			let frame = send.reset_frame(id, reset_stream_at).unwrap();
 			assert_eq!(frame.reliable_size, None);
-			assert_eq!(frame.final_offset, VarInt(11));
+			// Nothing was sent, so the first reset fixed the final size at what it promised
+			assert_eq!(frame.final_offset, VarInt(if reset_stream_at { 4 } else { 0 }));
 			// Abandoned once, so a repeated STOP_SENDING sends nothing more
 			assert_eq!(server.received_stop_sending(id, 9u32.into()), Ok(None));
 		}
@@ -4775,7 +4783,8 @@ mod tests {
 		let send = server.send[&id].as_ref().unwrap();
 		let frame = send.reset_frame(id, true).unwrap();
 		assert_eq!(frame.reliable_size, None);
-		assert_eq!(frame.final_offset, VarInt(11));
+		// Nothing was sent or promised
+		assert_eq!(frame.final_offset, VarInt(0));
 		assert!(send.pending.is_fully_acked());
 		assert_eq!(server.buffered_data, 0);
 	}

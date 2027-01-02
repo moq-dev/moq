@@ -83,6 +83,18 @@ export class Credit {
 		return claimed;
 	}
 
+	/** Credit reserved so far, including a stream's queued frame. */
+	get used(): bigint {
+		return this.#used;
+	}
+
+	/** Release a reservation that never reached the socket. */
+	refund(amount: bigint): void {
+		if (amount === 0n) return;
+		this.#used -= amount;
+		this.#wake();
+	}
+
 	/** Claim up to `limit` units, waiting until credit is available.
 	 *  Rejects if the credit has been closed, or with `signal`'s reason once it
 	 *  aborts. Returns 0n for zero-limit requests. */

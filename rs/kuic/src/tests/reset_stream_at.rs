@@ -445,8 +445,8 @@ fn unsupported_close_before_transmit() {
 	assert!(pair.server_conn_mut(server_ch).is_closed());
 }
 
-/// All the abandoned data still counts against connection flow control until
-/// the peer learns the final size, and then returns.
+/// Abandoned data that was sent, even if lost, still counts against connection flow control
+/// until the peer learns the final size, and then returns.
 #[test]
 fn unsupported_returns_flow_control() {
 	let _guard = subscribe();
@@ -465,6 +465,7 @@ fn unsupported_returns_flow_control() {
 		.open(Dir::Uni, Default::default())
 		.unwrap();
 	let offset = write(&mut pair, client_ch, s);
+	lose_client_packets(&mut pair);
 	pair.client_send(client_ch, s).reset_at(offset, ERROR).unwrap();
 	let next = pair
 		.client_streams(client_ch)
