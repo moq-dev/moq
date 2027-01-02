@@ -90,6 +90,7 @@ export class Credit {
 
 	/** Release a reservation that never reached the socket. */
 	refund(amount: bigint): void {
+		if (amount < 0n || amount > this.#used) throw new RangeError("refund exceeds reserved credit or is negative");
 		if (amount === 0n) return;
 		this.#used -= amount;
 		this.#wake();

@@ -571,8 +571,8 @@ pub(crate) struct Bbr3 {
     /// The RTT-based lossless capacity-drop detector, enabled by [`Config::kbr`], until the peer's
     /// receive timestamps hand `bw_delay` to the delay bound.
     rtt_step_down: Option<RttStepDown>,
-    /// [`Controller::name`], fixed when built, since the delay bound takes `rtt_step_down` away.
-    name: &'static str,
+    /// KBR keeps classifying media losses even when timestamps take over queue detection.
+    kbr: Option<KbrPath>,
     #[cfg(feature = "_ablation")]
     ablation: Ablation,
 }
@@ -582,6 +582,10 @@ pub(crate) struct Bbr3 {
 struct RttStepDown {
     phase: StepDownPhase,
     round: StepDownRound,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct KbrPath {
     /// When the latest sampled ACK arrived, in this round or an earlier one.
     last_ack: Option<Instant>,
     /// The transport smooths samples after removing the peer's reported ACK delay.
@@ -799,8 +803,8 @@ impl Bbr3 {
             delay: config.delay_bound.then(delay::Detector::default),
             bw_delay: f64::INFINITY,
             delay_round_delivered: 0,
-            rtt_step_down: config.rtt_step_down.then(RttStepDown::default),
-            name: if config.rtt_step_down { "kbr" } else { "bbr" },
+            rtt_step_down: config.kbr.then(RttStepDown::default),
+            kbr: config.kbr.then(KbrPath::default),
             #[cfg(feature = "_ablation")]
             ablation: config.ablation.clone(),
         }
@@ -1073,7 +1077,7 @@ impl Bbr3 {
         // Even a shallow FIFO can drop a packet from every frame at base
         // RTT. Count all losses toward leaving Startup's high pacing gain.
         let discounted = self
-            .rtt_step_down
+            .kbr
             .as_mut()
             .map_or(0, |path| u64::from(std::mem::take(&mut path.discounted)));
         let losses = self.loss_events_in_round.saturating_add(discounted);
@@ -1287,7 +1291,6 @@ impl Bbr3 {
         if self.has_elapsed_in_phase(self.bw_probe_wait, now)
             || self.is_reno_coexistence_probe_time()
         {
-            self.bw_probe_fill = ProbeFill::Waiting;
             self.start_probe_bw_refill();
             return true;
         }
@@ -1317,6 +1320,9 @@ impl Bbr3 {
 
     /// equivalent to BBRStartProbeBW_REFILL <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
     fn start_probe_bw_refill(&mut self) {
+        // Down still judges trailing losses from the previous probe. Every
+        // route into Refill starts a new one, subject to the same fill timer.
+        self.bw_probe_fill = ProbeFill::Waiting;
         self.reset_short_term_model();
         self.bw_probe_up_rounds = 0;
         self.bw_probe_up_acked = 0;
@@ -1827,7 +1833,7 @@ impl Bbr3 {
     /// ProbeBW_UP gain on the surviving flight can replace. Round that allowance
     /// up to a whole packet: a fraction of a packet cannot lift a small flight.
     fn app_limited_loss(&self, lost: &Lost, lost_bytes: u64) -> bool {
-        let (Some(path), Some(rs)) = (&self.rtt_step_down, self.rs) else {
+        let (Some(path), Some(rs)) = (&self.kbr, self.rs) else {
             return false;
         };
         // ProbeBW_UP needs non-app-limited samples to detect a plateau.
@@ -1900,7 +1906,7 @@ impl Bbr3 {
         let lost_bytes = lost_total.saturating_sub(lost.packet.lost);
         if !persistent && self.app_limited_loss(lost, lost_bytes) {
             if self.state == BbrState::Startup
-                && let Some(path) = &mut self.rtt_step_down
+                && let Some(path) = &mut self.kbr
             {
                 path.discounted = path.discounted.saturating_add(1);
             }
@@ -2221,6 +2227,28 @@ impl Bbr3 {
         }
     }
 
+    /// Record each sampled ACK for loss classification, regardless of which
+    /// detector owns the delay bound.
+    fn update_kbr_path(&mut self, prior_state: BbrState, now: Instant, smoothed_rtt: Duration) {
+        let (Some(path), Some(rs)) = (&mut self.kbr, self.rs) else {
+            return;
+        };
+        if self.min_rtt == Duration::from_secs(u64::MAX) {
+            return;
+        }
+        if !rs.rtt.is_zero() {
+            path.path_min_rtt = Some(path.path_min_rtt.map_or(rs.rtt, |m| m.min(rs.rtt)));
+        }
+        path.smoothed_rtt = smoothed_rtt;
+        let last_ack = path.last_ack.replace(now);
+        if let Some(detector) = self.rtt_step_down {
+            let gap = last_ack.map_or(rs.rtt, |last| {
+                now.saturating_duration_since(last).min(rs.rtt)
+            });
+            self.update_rtt_step_down(detector, prior_state, now, rs, gap);
+        }
+    }
+
     /// Detects a lossless bottleneck capacity drop from round-level RTT and delivery rate when
     /// peer receive timestamps are unavailable.
     ///
@@ -2246,27 +2274,15 @@ impl Bbr3 {
     /// ran in.
     fn update_rtt_step_down(
         &mut self,
+        mut detector: RttStepDown,
         prior_state: BbrState,
         now: Instant,
-        smoothed_rtt: Duration,
+        rs: Sample,
+        gap: Duration,
     ) {
-        let Some(mut detector) = self.rtt_step_down else {
-            return;
-        };
-        let Some(rs) = self.rs else {
-            return;
-        };
-        if self.min_rtt == Duration::from_secs(u64::MAX) {
-            return;
-        }
         if !rs.rtt.is_zero() {
-            detector.path_min_rtt = Some(detector.path_min_rtt.map_or(rs.rtt, |m| m.min(rs.rtt)));
             detector.round.min_rtt = Some(detector.round.min_rtt.map_or(rs.rtt, |m| m.min(rs.rtt)));
         }
-        detector.smoothed_rtt = smoothed_rtt;
-        let gap = detector.last_ack.replace(now).map_or(rs.rtt, |last| {
-            now.saturating_duration_since(last).min(rs.rtt)
-        });
         detector.round.silence = detector.round.silence.max(gap);
         detector.round.max_bw = detector.round.max_bw.max(rs.delivery_rate);
         detector.round.steady &= match prior_state {
@@ -2403,7 +2419,7 @@ impl Bbr3 {
 
 impl Controller for Bbr3 {
     fn name(&self) -> &'static str {
-        self.name
+        if self.kbr.is_some() { "kbr" } else { "bbr" }
     }
 
     /// equivalent to BBROnTransmit: checks for a restart from idle. The packet's stamp carries
@@ -2524,9 +2540,8 @@ impl Controller for Bbr3 {
             {
                 self.bound_queue_growth(ack.now);
             }
-        } else {
-            self.update_rtt_step_down(prior_state, ack.now, ack.rtt);
         }
+        self.update_kbr_path(prior_state, ack.now, ack.rtt);
         self.update_control_parameters(newly_acked);
     }
 
@@ -2585,7 +2600,9 @@ impl Controller for Bbr3 {
         self.loss_events_in_round = 0;
         if let Some(detector) = &mut self.rtt_step_down {
             detector.round.loss = false;
-            detector.discounted = 0;
+        }
+        if let Some(path) = &mut self.kbr {
+            path.discounted = 0;
         }
         // An earlier signal still stands, and the samples since this episode began followed it.
         self.probe_rtt_congested = self
@@ -2761,7 +2778,7 @@ struct LossMarks {
 pub struct Config {
     initial_window: u64,
     delay_bound: bool,
-    rtt_step_down: bool,
+    kbr: bool,
     #[cfg(feature = "_ablation")]
     ablation: Ablation,
 }
@@ -2817,7 +2834,7 @@ impl Config {
     /// <https://github.com/moq-dev/moq/issues/13929>.
     pub fn kbr() -> Self {
         Self {
-            rtt_step_down: true,
+            kbr: true,
             ..Self::default()
         }
     }
@@ -2860,7 +2877,7 @@ impl Default for Config {
             // RFC 9000 ceiling), which would clamp 14720 up to 9x the intended window.
             initial_window: 14720.clamp(2 * BASE_DATAGRAM_SIZE, 10 * BASE_DATAGRAM_SIZE),
             delay_bound: false,
-            rtt_step_down: false,
+            kbr: false,
             #[cfg(feature = "_ablation")]
             ablation: Ablation::default(),
         }

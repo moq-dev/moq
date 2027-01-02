@@ -25,6 +25,19 @@ describe("Credit basics still work", () => {
 	});
 });
 
+describe("Credit.refund", () => {
+	for (const amount of [-1n, 5n]) {
+		test(`rejects ${amount} against a reservation of 4 without changing credit`, () => {
+			const credit = new Credit(10n);
+			credit.tryClaim(4n);
+			expect(() => credit.refund(amount)).toThrow(RangeError);
+			expect(credit.used).toBe(4n);
+			credit.refund(4n);
+			expect(credit.available).toBe(10n);
+		});
+	}
+});
+
 describe("Credit.claim abort", () => {
 	test("aborting a parked claim rejects with the reason and leaves no waiter", async () => {
 		const credit = new Credit(0n);

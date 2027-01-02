@@ -1451,7 +1451,7 @@ proptest::proptest! {
 		for (op, at, which, rate) in steps {
 			match op {
 				0 => {
-					let sharing = Sharing::opened_by(side(at), &allocator, rate.map(bps));
+					let sharing = Sharing::session(side(at), &allocator, rate.map(bps), at % 2 == 0);
 					let (woken, waiter) = Woken::new();
 					let mut slot = (sharing, woken, waiter, rate, Default::default());
 					slot.0.turn(&slot.2);
@@ -1487,7 +1487,10 @@ proptest::proptest! {
 			let dialed = counting.iter().any(|(side, _)| *side == Side::Dialed);
 			let best = counting.iter()
 				.filter(|(side, _)| !dialed || *side == Side::Dialed)
-				.filter_map(|(_, (_, _, _, estimate, _))| *estimate)
+				.filter_map(|(_, (session, _, _, estimate, _))| {
+					let rate = (*estimate)?;
+					Some(if session._target.is_some() { rate * 4 / 5 } else { rate })
+				})
 				.max();
 			let read = |index: usize| sessions.iter().flatten().any(|(.., readers)| readers[index].is_some());
 			// Every ceiling is alike, so the division is an even one, odd bits to the last served.
@@ -1505,5 +1508,65 @@ proptest::proptest! {
 				}
 			}
 		}
+	}
+}
+
+#[test]
+fn adoption_follows_the_largest_media_budget() {
+	let allocator = Allocator::unlimited();
+	let (_broadcast, video) = track(VIDEO);
+	let reservation = allocator.reserve(&video.demand(), bps(6_000_000));
+	let grant = reservation.consume();
+	let mut quic = Sharing::session(Side::Accepted, &allocator, Some(bps(4_500_000)), true);
+	let mut tcp = Sharing::new(&allocator, Some(bps(4_000_000)));
+	let _first = watched_by(&video, quic.audience);
+	let _second = watched_by(&video, tcp.audience);
+	quic.turn(&kio::Waiter::noop());
+	tcp.turn(&kio::Waiter::noop());
+	assert_eq!(grant.peek(), Some(bps(4_000_000)));
+	assert!(!grant.probed());
+
+	// Retargeting changes which path wins even without another session turn.
+	allocator.set_target(Some(Rate::ZERO));
+	assert_eq!(grant.peek(), Some(bps(4_500_000)));
+	assert!(!grant.probed());
+	allocator.set_target(None);
+	assert_eq!(grant.peek(), Some(bps(4_000_000)));
+	// Keep the unprobed session on a tie, then switch as soon as it falls behind.
+	tcp.estimate.set(Some(bps(3_600_000))).unwrap();
+	tcp.turn(&kio::Waiter::noop());
+	assert_eq!(grant.peek(), Some(bps(3_600_000)));
+	assert!(!grant.probed());
+	tcp.estimate.set(Some(bps(3_599_999))).unwrap();
+	tcp.turn(&kio::Waiter::noop());
+	assert!(grant.probed());
+	drop(tcp);
+	assert_eq!(grant.peek(), Some(bps(3_600_000)));
+	assert!(grant.probed());
+}
+
+#[test]
+fn nested_grants_keep_their_budget_and_probe_status() {
+	let (_broadcast, video) = track(VIDEO);
+	for lowest in [false, true] {
+		let producer = Producer::for_session(true);
+		producer.set(Some(bps(5_000_000))).unwrap();
+		let parent = Allocator::new(producer.consume());
+		let _target = parent.target();
+		let source = if lowest {
+			Allocator::lowest([parent.clone()])
+		} else {
+			parent.clone()
+		};
+		let reservation = source.reserve(&video.demand(), bps(6_000_000));
+		let nested = Allocator::new(reservation.consume());
+		let _nested_target = nested.target();
+		let claim = nested.reserve(&video.demand(), bps(6_000_000));
+		let grant = claim.consume();
+		assert_eq!(grant.peek(), Some(bps(4_000_000)));
+		assert!(grant.probed());
+		parent.set_target(Some(Rate::ZERO));
+		assert_eq!(grant.peek(), Some(bps(5_000_000)));
+		assert!(!grant.probed());
 	}
 }

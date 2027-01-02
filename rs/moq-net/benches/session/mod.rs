@@ -718,7 +718,20 @@ impl Viewer {
 			.scope(path, &moq_net::Prefixes::all())
 			.unwrap()
 			.routes();
-		let event = announced.next().await.expect("announced");
+		let event = kio::wait(|waiter| {
+			if let std::task::Poll::Ready(err) = self._pair.client.poll_closed(waiter) {
+				panic!("session closed while following {path}: {err}");
+			}
+			let event = announced.poll_next(waiter);
+			// A refused request can leave the session open but finish discovery empty.
+			assert!(
+				event.is_ready() || announced.poll_synced(waiter).is_pending(),
+				"discovery finished without announcing {path}"
+			);
+			event
+		})
+		.await
+		.expect("announcement cursor closed");
 		assert!(
 			matches!(
 				event,
@@ -1698,7 +1711,8 @@ pub(crate) fn delivery_watch() -> Vec<Case> {
 /// an announce request on the session, against a fixed route table. A wake for the watched
 /// group should not cost a poll per held request.
 pub(crate) fn delivery_prefixes() -> Vec<Case> {
-	delivery([1, 64, 1024].map(|follow| Shape {
+	// Reserve one of the session's 1,024 discovery streams for the watched broadcast.
+	delivery([1, 64, 1023].map(|follow| Shape {
 		publishers: 1,
 		broadcasts: 1025,
 		viewers: 1,
