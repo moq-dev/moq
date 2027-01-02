@@ -27,11 +27,13 @@ no-interp-reason = "Rust tests connect Node and Tap instances and vary stream de
 # What safe Rust can call.
 exports = [
     "lite08_cases::node::impl-Node::close",
+    "lite08_cases::node::impl-Node::deadline",
     "lite08_cases::node::impl-Node::new",
     "lite08_cases::node::impl-Node::out",
     "lite08_cases::node::impl-Node::take",
     "lite08_cases::session_cases",
     "lite08_cases::tap::impl-Tap::close",
+    "lite08_cases::tap::impl-Tap::deadline",
     "lite08_cases::tap::impl-Tap::new",
     "lite08_cases::tap::impl-Tap::notes",
     "lite08_cases::tap::impl-Tap::out",

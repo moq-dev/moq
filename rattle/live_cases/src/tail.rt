@@ -177,6 +177,16 @@ impl Tail {
         }
     }
 
+    /// The offset of the last held frame of `key` past `key`, advancing by at least one per frame on ties.
+    pub fn last_offset(&self, key: u64) -> Option<u64> {
+        self.track.last_offset(key)
+    }
+
+    /// When `key` has outlived `max_delay` nanoseconds since any later group arrived, even if `key` is below the ring.
+    pub fn stale_after(&self, key: u64, max_delay: u64) -> Option<u64> {
+        nanos(self.track.stale_after(key, Duration::from_nanos(max_delay)))
+    }
+
     /// A piece of a frame's bytes. `None` after the last one, or if the frame is gone.
     pub fn piece(&self, key: u64, index: u64, piece: usize) -> Option<&[u8]> {
         self.store.get(self.frame(key, index)?.payload.piece(piece)?)

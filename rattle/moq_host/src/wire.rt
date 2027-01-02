@@ -220,7 +220,8 @@ impl Wire {
     /// The subscriptions that have something to read on now, though nothing more came.
     pub fn due(&mut self, now: Instant) -> Vec<u64> {
         match self {
-            Wire::Hello { .. } | Wire::Seven(_) | Wire::Eight(_) => Vec::new(),
+            Wire::Hello { .. } | Wire::Seven(_) => Vec::new(),
+            Wire::Eight(peer) => peer.overdue(now),
             Wire::Older(peer) => peer.due(now),
             Wire::Ietf(peer) => peer.overdue(now),
         }
@@ -229,7 +230,8 @@ impl Wire {
     /// When there may be one next.
     pub fn deadline(&self) -> Option<Instant> {
         match self {
-            Wire::Hello { .. } | Wire::Seven(_) | Wire::Eight(_) => None,
+            Wire::Hello { .. } | Wire::Seven(_) => None,
+            Wire::Eight(peer) => peer.deadline(),
             Wire::Older(peer) => peer.deadline(),
             Wire::Ietf(peer) => peer.deadline(),
         }
@@ -283,7 +285,7 @@ impl Wire {
             Wire::Hello { .. } => None,
             Wire::Seven(peer) => peer.request_of(stream),
             Wire::Eight(peer) => peer.request_of(stream),
-            Wire::Ietf(peer) => peer.port.owner_of(stream),
+            Wire::Ietf(peer) => peer.request_of(stream),
             Wire::Older(peer) => peer.request_of(stream),
         }
     }
@@ -407,9 +409,9 @@ impl Wire {
         }
     }
 
-    pub fn pause(&mut self, sub: u64, pause: Pause) {
+    pub fn pause(&mut self, sub: u64, pause: Pause, now: Instant) {
         match self {
-            Wire::Eight(peer) => peer.pause(sub, pause),
+            Wire::Eight(peer) => peer.pause(sub, pause, now),
             Wire::Ietf(peer) => peer.pause(sub, pause),
             Wire::Hello { .. } | Wire::Seven(_) | Wire::Older(_) => {}
         }

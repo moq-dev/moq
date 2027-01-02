@@ -90,3 +90,91 @@ fn from_safe_rust(bytes: &[u8]) -> u64 {
 fn a_store_agrees_from_safe_rust() {
 	cases::agree("store_cases", from_safe_rust);
 }
+
+/// Changing slab size must retire idle lane slabs rather than orphaning them permanently.
+#[test]
+fn set_size_retires_idle_lane_slabs() {
+	let mut store = StreamSlab::new(64, 4);
+	// Leave two free slots ahead of both idle lane slabs. Taking a free slot
+	// before retiring the lane used to make the replaced slab unreachable.
+	let a = store.append(&[1; 64]).unwrap();
+	let b = store.append(&[2; 64]).unwrap();
+	let stream = store.append(b"stream").unwrap();
+	let small = store.append_whole(b"small").unwrap();
+	for slab in [a, b, stream, small] {
+		store.release(slab);
+	}
+	assert_eq!(store.slabs(), 4);
+	store.set_size(128);
+	let mut live = Vec::new();
+	for byte in [3, 4] {
+		store.tail(100).unwrap()[..100].fill(byte);
+		live.push(store.publish(100).unwrap());
+		live.push(store.append_whole(&[byte; 100]).unwrap());
+	}
+	assert_eq!(store.slabs(), 4);
+	assert_eq!(store.allocated(), 4 * 128);
+	for (i, slab) in live.into_iter().enumerate() {
+		assert_eq!(store.get(&slab), Some(&[3 + (i / 2) as u8; 100][..]));
+		store.release(slab);
+	}
+	store.trim();
+	assert_eq!(store.in_use(), 0);
+	assert_eq!(store.allocated(), 0, "idle lane slabs orphaned after set_size");
+
+	// Also verify set_size while a lane slab is still in use: no double-free, bytes remain intact,
+	// and releasing + trim cleans up everything.
+	let live = store.append(b"still-live").expect("live slab");
+	store.set_size(256);
+	let next = store.append(b"bigger").expect("bigger slab");
+	assert_eq!(store.get(&live), Some(&b"still-live"[..]));
+	assert_eq!(store.get(&next), Some(&b"bigger"[..]));
+	store.release(live);
+	store.release(next);
+	store.trim();
+	assert_eq!(store.in_use(), 0);
+	assert_eq!(store.allocated(), 0);
+}
+
+/// `release_and_free` must free earlier warm slabs left in `free` by regular `release()`.
+#[test]
+fn release_and_free_frees_earlier_warm_slabs() {
+	let mut store = StreamSlab::new(64, 8);
+	// Allocate 5 distinct slabs by filling each 64-byte slab completely.
+	let a = store.append(&[1u8; 64]).expect("slab a");
+	let b = store.append(&[2u8; 64]).expect("slab b");
+	let c = store.append(&[3u8; 64]).expect("slab c");
+	let d = store.append(&[4u8; 64]).expect("slab d");
+	let e = store.append(&[5u8; 64]).expect("slab e");
+	assert_eq!(store.allocated(), 5 * 64);
+
+	// Regular releases push warm slabs onto `free` without freeing their buffers.
+	store.release(a);
+	store.release(b);
+	store.release(c);
+	assert_eq!(store.allocated(), 5 * 64);
+
+	// With `e` still live (not idle), release_and_free(d) keeps at most 1 warm slab (`d`) in `free`
+	// and discards all earlier warm slabs (`a`, `b`, `c`).
+	store.release_and_free(d);
+	assert_eq!(store.in_use(), 1);
+	assert_eq!(
+		store.allocated(),
+		2 * 64,
+		"expected 1 warm slab + 1 live slab, got allocated={}",
+		store.allocated()
+	);
+	assert_eq!(store.get(&e), Some(&[5u8; 64][..]));
+
+	// Once the final live ref (`e`, the current `stream` lane slab) is released with release_and_free,
+	// the store is idle so the warm slab in `free` (`d`) is also freed, leaving only `self.stream` (64 B).
+	store.release_and_free(e);
+	assert_eq!(store.in_use(), 0);
+	assert_eq!(
+		store.allocated(),
+		64,
+		"only current stream lane slab should remain warm"
+	);
+	store.trim();
+	assert_eq!(store.allocated(), 0);
+}

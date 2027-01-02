@@ -373,7 +373,7 @@ fn a_group_that_comes_before_its_start_stays_after_another_way_ends() {
 	assert_eq!(reader.groups.len(), 0);
 	// What the second one says of the fetch, and all but the first group.
 	net.holds = [10, 20].map(|key| (ways[1], group_of_fetch(key))).to_vec();
-	net.holds.push((ways[1], vec![4, 3, 0, 1, 0]));
+	net.holds.push((ways[1], vec![4, 6, 0, 1, 2, 30, 0, 1]));
 	net.sever(ways[0]);
 	net.run();
 	assert_eq!(net.held.len(), 6, "{:?}", net.held);
@@ -449,7 +449,7 @@ fn a_fetch_outlives_any_ways() {
 			let mut late: Vec<_> = keys.iter().map(|key| group_of_fetch(*key as u8)).collect();
 			late.retain(|_| random.below(2) == 0);
 			if random.below(2) == 0 {
-				late.extend((0..64).map(|start| vec![4, 3, 0, start, 0]));
+				late.extend((0..64).map(|start| vec![4, 6, 0, start, 2, last as u8, 0, 1]));
 			}
 			net.holds = late.into_iter().map(|start| (*way, start)).collect();
 			for _ in 0..random.below(200) {
@@ -978,4 +978,40 @@ fn a_backfill_fetch_survives_stall_and_penalty_expiry() {
 	reader.finish(&mut it.net, true);
 	assert_eq!(reader.whole(), [(0, 2), (100, next)]);
 	close(it.net);
+}
+
+/// A relay can add a live range to an idle subscription on its downstream.
+/// That range has to use the other upstream, with waiters of its own.
+#[test]
+fn a_range_edit_moves_its_waiter_to_the_other_upstream() {
+	let mut graph = diamond((7, 7));
+	let _reader = graph.net.nodes[4].subscribe("room", "video");
+	graph.group(1, 1);
+	let net = &mut graph.net;
+	net.run();
+	let number = net.nodes[3].origin.number("room", "cam", "video").unwrap();
+	net.deaf.insert(1);
+	// A bounded range for a cached group parks on the existing primary.
+	net.inject(
+		3,
+		graph.first,
+		100,
+		b"\x02\x1a\x0a\x04room\x03cam\0\0\x05video\x01\x80\x01\0\x02\x02\0\0",
+	);
+	net.run();
+	assert_eq!(net.nodes[3].requests(number), 2);
+	// Add a live range. Asking node 1 for its own subscription would loop.
+	net.inject(3, graph.first, 100, &[10, 0, 1, 128, 1, 3, 1, 0, 0, 0, 0]);
+	net.run();
+	let second = net.nodes[2].origin.number("room", "cam", "video").unwrap();
+	assert_eq!(net.nodes[2].requests(second), 1);
+	net.nodes[0].write(graph.number, 100, &[b"via the other upstream"]);
+	net.run();
+	assert!(net.unheard.iter().any(|(to, out)| {
+		*to == 1 && matches!(out, Out::Write { bytes, .. } if bytes == b"via the other upstream")
+	}));
+	net.inject_reset(3, graph.first, 100);
+	net.run();
+	assert_eq!(net.nodes[3].requests(number), 1);
+	close(graph.net);
 }

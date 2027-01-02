@@ -368,10 +368,11 @@ impl RouteNode {
         let Some(claim) = self.names.broadcast(broadcast.0) else { return };
         let ttl = if ttl > PENALTY { PENALTY } else { ttl };
         self.node.avoid(key, &claim, true);
-        let way = Relaxed { id: broadcast.0, peer: key, broadcast: claim };
+        let way = Relaxed { id: broadcast.0, peer: key, broadcast: claim.clone() };
         self.penalties.set(peer.0, way, self.now.saturating_add(ttl));
+        self.touched.insert(claim);
         self.waits.wake(broadcast.0);
-        self.report();
+        self.settle();
     }
 
     /// The peer said that it has no way to `broadcast` itself, or the way loops: ask it no more until the routes that led
@@ -392,8 +393,9 @@ impl RouteNode {
     pub fn forgive(&mut self, peer: PeerId, broadcast: BroadcastId) {
         if let Some(way) = self.penalties.clear((broadcast.0, peer.0)) {
             self.node.avoid(way.peer, &way.broadcast, false);
+            self.touched.insert(way.broadcast);
             self.waits.wake(broadcast.0);
-            self.report();
+            self.settle();
         }
     }
 

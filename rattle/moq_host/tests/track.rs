@@ -1,6 +1,6 @@
 //! What a publisher and its readers here see of a track.
 
-use moq_host::{End, Finish, Got, Order, Origin, Prev, Read, Since, Track, Wake, Want, Wrote};
+use moq_host::{End, Finish, Got, Order, Origin, Peek, Prev, Read, Since, Track, Wake, Want, Wrote};
 
 const NOW: u64 = 1;
 const LIVE: Want = Want {
@@ -246,5 +246,151 @@ fn a_group_that_lost_a_frame_is_never_whole() {
 			end_ts: None
 		}
 	);
+	room.close();
+}
+
+/// `Track::peek_frame` returns frame metadata without copying, inflating, or advancing the cursor across live and cached groups.
+#[test]
+fn peek_frame_is_non_consuming_across_live_and_held() {
+	// Part A: Live group (including deflated track with inflated_size).
+	let mut origin = Origin::new(1, NOW).expect("a node");
+	origin.publish("room", "cam").expect("a broadcast");
+	let number = origin.number("room", "cam", "video").expect("a track");
+	let mut track = Track::new(&mut origin, number, 1 << 20, 4096, 64).expect("a track");
+	assert!(track.publish(&mut origin, 0, 1000, None, true, NOW));
+
+	let reader = track.subscribe(&mut origin, LIVE, NOW).expect("a reader");
+	assert!(track.open(1, Prev::First, NOW));
+	assert_eq!(track.poll(reader, NOW), Got::Group { key: 1, frame: 0 });
+	// Pending before any frame is appended.
+	assert_eq!(track.peek_frame(reader, 1, NOW), Peek::Pending);
+
+	assert_eq!(track.append(1, 42, b"zip", Some(999), NOW), Wrote::Kept);
+	// Repeated peeks return the exact same metadata without advancing past frame 0.
+	let expected = Peek::Frame {
+		index: 0,
+		ts: 42,
+		size: 3,
+		inflated_size: Some(999),
+	};
+	assert_eq!(track.peek_frame(reader, 1, NOW), expected);
+	assert_eq!(track.peek_frame(reader, 1, NOW), expected);
+
+	// Reading still delivers frame 0 intact.
+	let mut bytes = Vec::new();
+	assert_eq!(
+		track.read(reader, 1, NOW, &mut bytes),
+		Read::Frame {
+			index: 0,
+			ts: 42,
+			inflated_size: Some(999)
+		}
+	);
+	assert_eq!(bytes, b"zip");
+	assert_eq!(track.peek_frame(reader, 1, NOW), Peek::Pending);
+
+	track.end(1, Finish::Whole { end_ts: Some(50) }, NOW);
+	let expected_end = Peek::End {
+		is_complete: true,
+		end_ts: Some(50),
+	};
+	assert_eq!(track.peek_frame(reader, 1, NOW), expected_end);
+	assert_eq!(track.peek_frame(reader, 1, NOW), expected_end);
+	bytes.clear();
+	assert_eq!(
+		track.read(reader, 1, NOW, &mut bytes),
+		Read::End {
+			is_complete: true,
+			end_ts: Some(50)
+		}
+	);
+	assert_eq!(track.peek_frame(reader, 1, NOW), Peek::Lost);
+
+	// Part B: Cached (Held) group for a late subscriber.
+	let late = track
+		.subscribe(
+			&mut origin,
+			Want {
+				start: Since::Oldest,
+				..LIVE
+			},
+			NOW,
+		)
+		.expect("late reader");
+	let got = loop {
+		match track.poll(late, NOW) {
+			Got::Again => {}
+			got => break got,
+		}
+	};
+	assert_eq!(got, Got::Group { key: 1, frame: 0 });
+	assert_eq!(track.peek_frame(late, 1, NOW), expected);
+	assert_eq!(track.peek_frame(late, 1, NOW), expected);
+	bytes.clear();
+	assert_eq!(
+		track.read(late, 1, NOW, &mut bytes),
+		Read::Frame {
+			index: 0,
+			ts: 42,
+			inflated_size: Some(999)
+		}
+	);
+	assert_eq!(bytes, b"zip");
+	assert_eq!(track.peek_frame(late, 1, NOW), expected_end);
+	assert_eq!(track.peek_frame(late, 1, NOW), expected_end);
+	bytes.clear();
+	assert_eq!(
+		track.read(late, 1, NOW, &mut bytes),
+		Read::End {
+			is_complete: true,
+			end_ts: Some(50)
+		}
+	);
+	assert_eq!(track.peek_frame(late, 1, NOW), Peek::Lost);
+
+	assert!(track.close(&mut origin, NOW));
+}
+
+/// Repeated unpinned `Origin::number` calls are bounded while open tracks keep their allocated numbers.
+#[test]
+fn origin_number_bounds_unpinned_and_preserves_open_tracks() {
+	let mut origin = Origin::new(1, NOW).expect("a node");
+	origin.publish("room", "cam").expect("a broadcast");
+	let open_num = origin.number("room", "cam", "open").expect("open track number");
+	let mut track = Track::new(&mut origin, open_num, 1 << 20, 4096, 64).expect("open track");
+
+	let mut allocated = Vec::new();
+	for i in 0..100 {
+		let name = format!("unused-{i}");
+		allocated.push(origin.number("room", "cam", &name).expect("unpinned number"));
+	}
+	// The oldest of the last 64 gets a fresh lifetime when looked up again.
+	assert_eq!(origin.latest_number("room", "unused-36"), Some(allocated[36]));
+	origin.number("room", "cam", "another").unwrap();
+	assert_eq!(origin.number("room", "cam", "unused-36"), Some(allocated[36]));
+	// Open track kept its exact number.
+	assert_eq!(origin.number("room", "cam", "open"), Some(open_num));
+	// Most recent unpinned entry is still within the cap and keeps its number.
+	assert_eq!(origin.number("room", "cam", "unused-99"), Some(allocated[99]));
+	// Oldest unpinned entry was retired once unpinned exceeded MAX_UNPINNED (64), so re-asking gives a fresh number.
+	let reallocated = origin.number("room", "cam", "unused-0").expect("reallocated");
+	assert_ne!(
+		reallocated, allocated[0],
+		"oldest unpinned track number must have been retired to bound map growth"
+	);
+	assert!(track.close(&mut origin, NOW));
+}
+
+/// Calling `Track::vet()` repeatedly before draining wakes each reader at most once.
+#[test]
+fn track_vet_deduplicates_woken_readers() {
+	let mut room = Room::new();
+	let reader = room.track.subscribe(&mut room.origin, LIVE, NOW).expect("a reader");
+	// Drain any initial wakes.
+	let _ = room.woken();
+	for _ in 0..8 {
+		room.track.vet();
+	}
+	assert_eq!(room.woken(), [Wake::Reader(reader)]);
 	room.close();
 }

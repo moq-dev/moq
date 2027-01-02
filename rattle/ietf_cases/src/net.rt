@@ -70,7 +70,7 @@ pub enum Op {
     Finish { node: u64, path: String, name: String },
     Send { node: u64, path: String, name: String, datagram: Piece },
 
-    Read { node: u64, reader: u64, path: String, name: String, start: Join, end: Option<u64>, priority: i8 },
+    Read { node: u64, reader: u64, path: String, name: String, start: Join, end: Option<u64>, priority: i8, max_delay_ms: Option<u64> },
     Listen { node: u64, reader: u64, path: String, name: String },
     Stop { node: u64, reader: u64 },
     /// The node lets go of a track that nobody reads there.
@@ -380,7 +380,7 @@ impl Parts {
                 let path = Path::new(&path).ok()?;
                 return Some(Reply::Is(self.node(node)?.hub.send(&path, &name, datagram)));
             }
-            Op::Read { node, reader, path, name, start, end, priority } => {
+            Op::Read { node, reader, path, name, start, end, priority, max_delay_ms } => {
                 let path = Path::new(&path).ok()?;
                 let want = Subscription {
                     start: match start {
@@ -394,7 +394,7 @@ impl Parts {
                     },
                     priority,
                     order: Order::Ascending,
-                    max_delay: None,
+                    max_delay: max_delay_ms.map(|ms| Duration::from_millis(ms)),
                 };
                 self.node(node)?.read(reader, path, name, Some(want));
             }

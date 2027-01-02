@@ -1,9 +1,12 @@
 //! What answers a request of moq-transport for a track: a subscription with its fills, a FETCH, or a TRACK_STATUS.
 
+use std::collections::VecDeque;
+
 use fetch_coalesce::coalesce::Coalescer;
 use fetch_coalesce::inflight::PullStep;
 use fetch_coalesce::span::{End as Until, Order, Span, Start as From};
 use group_cache::group::{Frame, Group, Prev, State};
+use kio::clock::Instant;
 use live_track::reader::{Next, Reader};
 use moq_coding::coding::EncodeError;
 use moq_wire_ietf::{About, Cut, Edge, Facts, Plan, Reply, Serve, Served, edge, fill, is_coming, is_open_ended, plan, priority_of, status};
@@ -103,8 +106,8 @@ struct Behind {
 struct Live {
     serve: Serve,
     behind: Option<Behind>,
-    /// What the peer wants otherwise, until it has its answer.
-    early: Vec<(u64, Params)>,
+    /// The session charges each unanswered update against MAX_REQUEST_UPDATES until updated().
+    updates: VecDeque<(u64, Params)>,
     is_filled: bool,
     is_over: bool,
     fills: Vec<Fetching>,
@@ -150,7 +153,7 @@ impl Object {
         let task = match about {
             About::Subscribe => match Serve::new(id, version, params) {
                 Ok(serve) => {
-                    Task::Live(Live { serve, behind: None, early: Vec::new(), is_filled: false, is_over: false, fills: Vec::new(), waiter })
+                    Task::Live(Live { serve, behind: None, updates: VecDeque::new(), is_filled: false, is_over: false, fills: Vec::new(), waiter })
                 }
                 Err(code) => return Err((code, permit)),
             },
@@ -233,11 +236,19 @@ impl Object {
         match &self.task {
             Task::Live(live) if !live.serve.is_answered() => {
                 // What they want, the datagrams of this name heard already.
-                let updates = live.early.len() as u64;
+                let updates = live.updates.len() as u64;
                 Some((Alone { params: live.serve.params().clone(), updates }, false))
             }
             Task::Status(params) => Some((Alone { params: params.clone(), updates: 0 }, true)),
             Task::Live(_) | Task::Fetch(_) => None,
+        }
+    }
+
+    /// When a live group that it is sending becomes too old for the track's `max_age`.
+    pub(crate) fn stale_at(&self, line: &Line) -> Option<Instant> {
+        match &self.task {
+            Task::Live(live) => live.serve.stale_at(line),
+            Task::Status(_) | Task::Fetch(_) => None,
         }
     }
 
@@ -268,21 +279,16 @@ impl Object {
         }
     }
 
-    /// The peer wants it otherwise. False if that ends it.
-    pub(crate) fn update(&mut self, update: u64, params: Params, stage: &mut Stage<'_, '_>) -> bool {
-        let id = self.id;
+    /// Apply updates when the request can answer. Failure then takes the same terminal path as any other step.
+    pub(crate) fn update(&mut self, update: u64, params: Params, session: &mut Session, port: &mut Port) {
         match &mut self.task {
-            Task::Live(live) => {
-                live.early.push((update, params));
-                live.update(id, stage)
-            }
-            Task::Status(_) => true,
+            Task::Live(live) => live.updates.push_back((update, params)),
+            Task::Status(_) => {}
             Task::Fetch(it) => {
                 if let (Some(reply), Some(priority)) = (&mut it.reply, params.priority) {
-                    reply.update(priority, stage.port);
+                    reply.update(priority, port);
                 }
-                stage.session.updated(id, Ok(None), stage.port);
-                true
+                session.acknowledge(self.id, port);
             }
         }
     }
@@ -316,7 +322,7 @@ impl Object {
     pub(crate) fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>, port: &mut Port) -> Permit {
         let Object { id: _, permit, waiter: _, task } = self;
         match task {
-            Task::Live(Live { mut serve, behind, early: _, is_filled: _, is_over: _, mut fills, waiter: _ }) => {
+            Task::Live(Live { mut serve, behind, updates: _, is_filled: _, is_over: _, mut fills, waiter: _ }) => {
                 serve.close(port);
                 if let Some(it) = behind {
                     it.close(coalescer, desk);
@@ -377,36 +383,36 @@ impl Behind {
 }
 
 impl Live {
-    /// Does what the peer wants otherwise, once it had its answer. False if that ends the request.
-    fn update(&mut self, id: u64, stage: &mut Stage<'_, '_>) -> bool {
-        let Some(line) = stage.line else { return true };
-        if !self.serve.is_answered() {
-            return true;
+    /// Process one update with request credit. Poll again so the bridge sees the new
+    /// priority and a resumed reader runs even if there are no more track events.
+    fn update(&mut self, id: u64, stage: &mut Stage<'_, '_>) -> Option<Served> {
+        let line = stage.line?;
+        if !self.serve.is_answered() || !stage.session.may_update(id, stage.port) {
+            return None;
         }
+        let (update, params) = self.updates.pop_front()?;
         let is_timed = stage.facts.is_some_and(|facts| facts.timescale > 0);
-        for (update, params) in std::mem::take(&mut self.early) {
-            let mut filled = None;
-            let result = match self.serve.update(&params, line, stage.port) {
-                Ok(cut) => match fill(&params, cut, is_timed) {
-                    Ok(Some(_)) if self.fills.len() >= MAX_FILLS => Err(request::EXCESSIVE_LOAD),
-                    Ok(plan) => {
-                        filled = plan;
-                        Ok(cut.map(|cut| cut.location))
-                    }
-                    Err(code) => Err(code),
-                },
+        let mut filled = None;
+        let result = match self.serve.update(&params, line, stage.port) {
+            Ok(cut) => match fill(&params, cut, is_timed) {
+                Ok(Some(_)) if self.fills.len() >= MAX_FILLS => Err(request::EXCESSIVE_LOAD),
+                Ok(plan) => {
+                    filled = plan;
+                    Ok(cut.map(|cut| cut.location))
+                }
                 Err(code) => Err(code),
-            };
-            let is_fine = result.is_ok();
-            stage.session.updated(id, result, stage.port);
-            if !is_fine {
-                return false;
-            }
-            if let Some(plan) = filled {
-                self.fill(update, params, plan);
-            }
+            },
+            Err(code) => Err(code),
+        };
+        let is_fine = result.is_ok();
+        stage.session.updated(id, result, stage.port);
+        if !is_fine {
+            return Some(Served::Over);
         }
-        true
+        if let Some(plan) = filled {
+            self.fill(update, params, plan);
+        }
+        Some(Served::Again)
     }
 
     /// A number at the coalescer that none of its parts has. There are never more than [`MAX_FILLS`] and what is behind, so however
@@ -433,6 +439,11 @@ impl Live {
     }
 
     fn step(&mut self, id: u64, stage: &mut Stage<'_, '_>) -> Served {
+        if !self.updates.is_empty() {
+            if let Some(step) = self.update(id, stage) {
+                return step;
+            }
+        }
         let mut result = Served::Pending;
         if !self.is_over {
             let Some(line) = stage.line else { return Served::Pending };
@@ -461,9 +472,6 @@ impl Live {
                     return Served::Again;
                 }
             }
-        }
-        if !self.early.is_empty() && !self.update(id, stage) {
-            return Served::Over;
         }
         if let Some(it) = &mut self.behind {
             match it.step(&mut self.serve, stage) {

@@ -126,8 +126,10 @@ pub enum Flow {
     Taken,
     /// It has to wait until the peer is [admitted](Session::admit). Nothing was taken of it.
     Later,
-    /// It has objects, which are none of the session's business from now on. These bytes come before whatever is left.
-    Data(Vec<u8>),
+    /// The transport keeps the suffix until more bytes arrive or the host drains its events.
+    Pending,
+    /// It has objects, which are none of the session's business from now on.
+    Data,
 }
 
 /// How far a request is.
@@ -139,13 +141,15 @@ struct Request {
     is_answered: bool,
     /// How many updates have no answer yet.
     updates: u64,
+    /// Empty REQUEST_OKs waiting for write credit, still charged against `updates`.
+    deferred: u64,
     /// We gave it up, and wait for the peer to do the same.
     is_withdrawn: bool,
 }
 
 impl Request {
     fn new(id: u64, kind: Kind, is_ours: bool) -> Request {
-        Request { id, kind, is_ours, is_answered: false, updates: 0, is_withdrawn: false }
+        Request { id, kind, is_ours, is_answered: false, updates: 0, deferred: 0, is_withdrawn: false }
     }
 
     /// Whether the peer is the one that publishes. It answers our updates, and says when that is over.
@@ -164,17 +168,11 @@ enum Role {
     Request(Request),
 }
 
-#[derive(Drop)]
-struct Stream {
-    role: Role,
-    /// The start of a message, or of the stream's type.
-    buf: Vec<u8>,
-}
-
 /// Why a stream has nothing more to say.
 enum Stop {
     /// Only this stream, which is seen to.
     Stream,
+    Request(u64),
     Session(u64),
 }
 
@@ -192,7 +190,7 @@ pub struct Session {
     next_bidi: u64,
     next_uni: u64,
     next_id: u64,
-    streams: BTreeMap<u64, Stream>,
+    streams: BTreeMap<u64, Role>,
     /// The stream of each request, by its id.
     requests: BTreeMap<u64, u64>,
     events: VecDeque<Event>,
@@ -249,9 +247,23 @@ impl Session {
         self.events.pop_front()
     }
 
+    /// Peer events waiting for the host to process them.
+    pub fn pending(&self) -> usize {
+        self.events.len()
+    }
+
     /// Whether the request is still open.
     pub fn has(&self, id: u64) -> bool {
         self.requests.contains_key(&id)
+    }
+
+    /// The track request id answered on this bidirectional stream, if any.
+    pub fn request_of(&self, stream: u64) -> Option<u64> {
+        let Role::Request(request) = self.streams.get(&stream)? else { return None };
+        match request.kind {
+            Kind::Subscribe | Kind::Status | Kind::Fetch => Some(request.id),
+            _ => None,
+        }
     }
 
     // ---- Streams
@@ -279,30 +291,35 @@ impl Session {
     pub fn accepted(&mut self, stream: u64, is_bidi: bool) {
         if !self.is_closed {
             let role = if is_bidi { Role::Blank } else { Role::New };
-            self.streams.insert(stream, Stream { role, buf: Vec::new() });
+            self.streams.insert(stream, role);
         }
     }
 
-    /// Takes what came on a stream that isn't for objects.
-    pub fn recv<T: Transport>(&mut self, stream: u64, bytes: &mut &[u8], out: &mut T) -> Flow {
-        let Some(mut it) = self.streams.remove(&stream) else {
+    /// Read directly from the transport. A partial message and everything past the event limit
+    /// stay there, covered by stream credit. FIN must follow the last consumed message.
+    pub fn recv<T: Transport>(
+        &mut self,
+        stream: u64,
+        bytes: &mut &[u8],
+        is_end: bool,
+        limit: usize,
+        out: &mut T,
+    ) -> Flow {
+        let Some(mut role) = self.streams.remove(&stream) else {
             *bytes = &[];
             return Flow::Taken;
         };
-        if let Role::New = it.role {
-            // The type is short, so this is done after a few bytes.
-            let before = it.buf.len();
-            for byte in bytes.iter().take(9) {
-                it.buf.push(*byte);
-            }
-            let Ok(kind) = Decoder::new(&it.buf, self.version.form()).varint() else {
-                *bytes = &[];
-                self.streams.insert(stream, it);
-                return Flow::Taken;
+        if let Role::New = role {
+            let Ok(kind) = Decoder::new(*bytes, self.version.form()).varint() else {
+                if is_end {
+                    self.close(session::PROTOCOL_VIOLATION, out);
+                    return Flow::Taken;
+                }
+                self.streams.insert(stream, role);
+                return Flow::Pending;
             };
             if is_subgroup(kind) || kind == FETCH {
-                it.buf.truncate(before);
-                return Flow::Data(it.buf);
+                return Flow::Data;
             }
             if kind == PADDING {
                 *bytes = &[];
@@ -313,54 +330,64 @@ impl Session {
                 self.close(session::PROTOCOL_VIOLATION, out);
                 return Flow::Taken;
             }
-            it.buf.truncate(before);
-            it.role = Role::Control;
+            role = Role::Control;
         }
-        if !(self.is_admitted && self.peer.is_some()) && !matches!(it.role, Role::Control) {
-            self.streams.insert(stream, it);
+        if !(self.is_admitted && self.peer.is_some()) && !matches!(role, Role::Control) {
+            self.streams.insert(stream, role);
             return Flow::Later;
         }
-        it.buf.extend_from_slice(*bytes);
-        *bytes = &[];
-        match self.messages(stream, &mut it, out) {
-            Ok(()) => {
-                if !self.is_closed {
-                    self.streams.insert(stream, it);
-                }
+        match self.messages(stream, &mut role, bytes, is_end, limit, out) {
+            Ok(flow) => {
+                self.streams.insert(stream, role);
+                return flow;
             }
             Err(Stop::Stream) => {}
+            Err(Stop::Request(code)) => self.fault(stream, &role, code, out),
             Err(Stop::Session(code)) => self.close(code, out),
         }
+        *bytes = &[];
         Flow::Taken
     }
 
     /// Whether the peer's control stream began.
     fn has_control(&self) -> bool {
-        self.streams.values().any(|it| matches!(it.role, Role::Control))
+        self.streams.values().any(|role| matches!(role, Role::Control))
     }
 
-    fn messages<T: Transport>(&mut self, stream: u64, it: &mut Stream, out: &mut T) -> Result<(), Stop> {
-        let buf = std::mem::take(&mut it.buf);
-        let mut rest = buf.as_slice();
-        for _ in 0..=buf.len() {
-            let raw = match message::split(rest, self.version) {
+    fn messages<T: Transport>(
+        &mut self,
+        stream: u64,
+        role: &mut Role,
+        rest: &mut &[u8],
+        is_end: bool,
+        limit: usize,
+        out: &mut T,
+    ) -> Result<Flow, Stop> {
+        // Each message and FIN can emit one event. Reserve its place before taking it.
+        for _ in 0..=rest.len() {
+            if self.events.len() >= limit && (!rest.is_empty() || is_end) {
+                return Ok(Flow::Pending);
+            }
+            if rest.is_empty() {
+                break;
+            }
+            let raw = match message::split(*rest, self.version) {
                 Ok(Some(raw)) => raw,
-                Ok(None) => break,
-                Err(_) => return Err(VIOLATION),
+                Ok(None) if !is_end => return Ok(Flow::Pending),
+                _ => return Err(VIOLATION),
             };
-            rest = rest.get(raw.len..).unwrap_or(&[]);
+            *rest = rest.get(raw.len..).unwrap_or(&[]);
             match Message::read(raw, self.version) {
-                Ok(message) => self.take(stream, &mut it.role, message, out)?,
+                Ok(message) => self.take(stream, role, message, out)?,
                 Err(Fault::Session(code)) => return Err(Stop::Session(code)),
-                Err(Fault::Request(code)) => return Err(self.fault(stream, &it.role, code, out)),
+                Err(Fault::Request(code)) => return Err(Stop::Request(code)),
             }
         }
-        it.buf = rest.to_vec();
-        Ok(())
+        Ok(Flow::Taken)
     }
 
     /// The request or the update that came last is one that we can't take, though nothing is wrong with the session.
-    fn fault<T: Transport>(&mut self, stream: u64, role: &Role, code: u64, out: &mut T) -> Stop {
+    fn fault<T: Transport>(&mut self, stream: u64, role: &Role, code: u64, out: &mut T) {
         self.send(stream, &Message::Error { code, retry: 0, reason: String::new() }, out);
         if let Role::Request(Request { id, kind, is_ours: false, is_answered, .. }) = role {
             if *kind == Kind::Subscribe && *is_answered {
@@ -371,7 +398,6 @@ impl Session {
         }
         out.finish(stream);
         out.stop(stream, stream::CANCELLED);
-        Stop::Stream
     }
 
     fn take<T: Transport>(&mut self, stream: u64, role: &mut Role, message: Message, out: &mut T) -> Result<(), Stop> {
@@ -379,7 +405,7 @@ impl Session {
             Role::New => Err(VIOLATION),
             Role::Control => self.control(message),
             Role::Blank => {
-                *role = Role::Request(self.asked(stream, message, out)?);
+                *role = Role::Request(self.asked(stream, message)?);
                 Ok(())
             }
             Role::Request(request) if request.is_pull() => self.answered(stream, request, message, out),
@@ -421,7 +447,7 @@ impl Session {
         id < MAX_REQUEST_ID && id % 2 == parity && !self.requests.contains_key(&id)
     }
 
-    fn asked<T: Transport>(&mut self, stream: u64, message: Message, out: &mut T) -> Result<Request, Stop> {
+    fn asked(&mut self, stream: u64, message: Message) -> Result<Request, Stop> {
         let mut missed = None;
         let (id, ask) = match message {
             Message::Subscribe { id, track, params } => (id, Ok(Ask::Subscribe { track, params })),
@@ -458,7 +484,7 @@ impl Session {
                 if let Some(namespace) = missed {
                     self.events.push_back(Event::Missed(namespace));
                 }
-                Err(self.fault(stream, &Role::Blank, code, out))
+                Err(Stop::Request(code))
             }
         }
     }
@@ -471,7 +497,7 @@ impl Session {
                     return Err(Stop::Session(session::INVALID_REQUEST_ID));
                 }
                 if request.updates >= MAX_REQUEST_UPDATES {
-                    return Err(VIOLATION);
+                    return Err(Stop::Request(request::EXCESSIVE_LOAD));
                 }
                 request.updates = request.updates.saturating_add(1);
                 self.events.push_back(Event::Updated { id: request.id, update: id, params });
@@ -560,10 +586,7 @@ impl Session {
     /// The peer finished a stream that isn't for objects.
     pub fn fin<T: Transport>(&mut self, stream: u64, out: &mut T) {
         let Some(it) = self.streams.remove(&stream) else { return };
-        if !it.buf.is_empty() {
-            return self.close(session::PROTOCOL_VIOLATION, out);
-        }
-        match it.role {
+        match it {
             Role::New => {}
             Role::Control | Role::Blank => self.close(session::PROTOCOL_VIOLATION, out),
             Role::Request(request) => {
@@ -579,7 +602,7 @@ impl Session {
                     kind != Kind::Offer && (self.version.since(20) || has_all)
                 };
                 if goes_on {
-                    self.streams.insert(stream, Stream { role: Role::Request(request), buf: Vec::new() });
+                    self.streams.insert(stream, Role::Request(request));
                     return;
                 }
                 self.gone(id);
@@ -601,7 +624,7 @@ impl Session {
             }
             return;
         };
-        match it.role {
+        match it {
             Role::New => {}
             Role::Control => self.close(session::PROTOCOL_VIOLATION, out),
             Role::Blank => out.reset(stream, stream::CANCELLED),
@@ -644,7 +667,7 @@ impl Session {
         let stream = self.open(Open::Request, out);
         out.write(stream, &bytes);
         let request = Request::new(id, kind, true);
-        self.streams.insert(stream, Stream { role: Role::Request(request), buf: Vec::new() });
+        self.streams.insert(stream, Role::Request(request));
         self.requests.insert(id, stream);
         Some(id)
     }
@@ -653,7 +676,7 @@ impl Session {
     /// the update.
     pub fn update<T: Transport>(&mut self, id: u64, params: Params, out: &mut T) -> Option<u64> {
         let stream = *self.requests.get(&id)?;
-        let Some(Stream { role: Role::Request(request), .. }) = self.streams.get_mut(&stream) else { return None };
+        let Some(Role::Request(request)) = self.streams.get_mut(&stream) else { return None };
         if !request.is_pull() || request.is_withdrawn || request.updates > 0 {
             return None;
         }
@@ -668,7 +691,7 @@ impl Session {
     /// Takes a request of the peer. False if that is gone by now.
     pub fn accept<T: Transport>(&mut self, id: u64, answer: Answer, out: &mut T) -> bool {
         let Some(stream) = self.requests.get(&id).copied() else { return false };
-        let Some(Stream { role: Role::Request(request), .. }) = self.streams.get_mut(&stream) else { return false };
+        let Some(Role::Request(request)) = self.streams.get_mut(&stream) else { return false };
         request.is_answered = true;
         let is_offer = request.kind == Kind::Offer;
         let message = match answer {
@@ -699,15 +722,46 @@ impl Session {
     pub fn is_answered(&self, id: u64) -> bool {
         let Some(stream) = self.requests.get(&id) else { return false };
         match self.streams.get(stream) {
-            Some(Stream { role: Role::Request(request), .. }) => request.is_answered,
+            Some(Role::Request(request)) => request.is_answered,
             _ => false,
+        }
+    }
+
+    /// Whether an update reply has room on the request stream.
+    pub fn may_update<T: Transport>(&self, id: u64, out: &T) -> bool {
+        self.requests.get(&id).is_some_and(|stream| !out.is_full(*stream))
+    }
+
+    /// FETCH and datagram-only updates have identical, empty replies. Keep their count
+    /// on the request itself until writable, even if there is no live track reader.
+    pub fn acknowledge<T: Transport>(&mut self, id: u64, out: &mut T) {
+        if self.may_update(id, out) {
+            self.updated(id, Ok(None), out);
+            return;
+        }
+        let Some(stream) = self.requests.get(&id) else { return };
+        if let Some(Role::Request(request)) = self.streams.get_mut(stream) {
+            request.deferred = request.deferred.saturating_add(1);
+        }
+    }
+
+    /// A request stream has write credit again.
+    pub fn writable<T: Transport>(&mut self, stream: u64, out: &mut T) {
+        for _ in 0..MAX_REQUEST_UPDATES {
+            let Some(Role::Request(request)) = self.streams.get_mut(&stream) else { return };
+            if request.deferred == 0 || out.is_full(stream) {
+                return;
+            }
+            let id = request.id;
+            request.deferred = request.deferred.saturating_sub(1);
+            self.updated(id, Ok(None), out);
         }
     }
 
     /// Says what came of an update. If it failed so did the request, whose streams have to go then.
     pub fn updated<T: Transport>(&mut self, id: u64, is_ok: Result<Option<Location>, u64>, out: &mut T) -> bool {
         let Some(stream) = self.requests.get(&id).copied() else { return false };
-        let Some(Stream { role: Role::Request(request), .. }) = self.streams.get_mut(&stream) else { return false };
+        let Some(Role::Request(request)) = self.streams.get_mut(&stream) else { return false };
         request.updates = request.updates.saturating_sub(1);
         let kind = request.kind;
         match is_ok {
@@ -759,7 +813,7 @@ impl Session {
     /// Gives up a request of ours that the next one can't overlap with. It is [`Gone`](Event::Gone) once the peer gave it up too.
     pub fn withdraw<T: Transport>(&mut self, id: u64, out: &mut T) {
         let Some(stream) = self.requests.get(&id).copied() else { return };
-        let Some(Stream { role: Role::Request(request), .. }) = self.streams.get_mut(&stream) else { return };
+        let Some(Role::Request(request)) = self.streams.get_mut(&stream) else { return };
         if std::mem::replace(&mut request.is_withdrawn, true) {
             return;
         }

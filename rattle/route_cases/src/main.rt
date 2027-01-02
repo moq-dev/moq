@@ -65,6 +65,10 @@ pub fn exclusion_checks() -> u64 {
     exclusions::checks()
 }
 
+pub fn penalty_checks() -> u64 {
+    exclusions::penalty_checks()
+}
+
 /// What didn't hold of scripted prefix-scoped hidden exclusions, relay links, and dynamic scopes: a bit each.
 pub fn exclusion_faults(bytes: &[u8]) -> u64 {
     exclusions::run(bytes)
@@ -80,6 +84,7 @@ fn main() -> u8 {
         | own_faults(&bytes)
         | health_faults(&bytes)
         | exclusion_checks()
+        | penalty_checks()
         | exclusion_faults(&bytes)
         == 0
         && route_cases(&bytes) != health_cases(&bytes)

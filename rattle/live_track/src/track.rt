@@ -156,11 +156,11 @@ impl LiveTrack {
     {
         let place = self.ring.admit(id, now, fate)?;
         if !place.evicts {
-            self.bodies.insert(place.index, Body::new(first, self.window));
+            self.bodies.insert(place.index, Body::new(id.key(), first, self.window));
             return Ok(());
         }
         shed(&mut self.bodies, store);
-        self.bodies.insert(place.index, Body::new(first, self.window));
+        self.bodies.insert(place.index, Body::new(id.key(), first, self.window));
         Ok(())
     }
 
@@ -432,6 +432,20 @@ impl LiveTrack {
     /// From when on a reader that waits so long at most no longer wants this group, if a later one came.
     pub fn stale_at(&self, key: u64, max_delay: Duration) -> Option<Instant> {
         self.ring.stale_at(key, max_delay)
+    }
+
+    /// From when on `key` has outlived `max_delay` since any later group arrived, even if `key` is no longer in the ring.
+    pub fn stale_after(&self, key: u64, max_delay: Duration) -> Option<Instant> {
+        self.ring.stale_after(key, max_delay)
+    }
+
+    /// The offset of the last held frame of `key` past `key`, advancing by at least one per frame on ties.
+    pub fn last_offset(&self, key: u64) -> Option<u64> {
+        let at = self.ring.find(key)?;
+        if self.ring.heads[at].fate == Fate::Skipped {
+            return None;
+        }
+        self.bodies[at].last_offset()
     }
 }
 

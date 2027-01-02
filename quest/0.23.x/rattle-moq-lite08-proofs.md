@@ -43,7 +43,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) - immediate `0.23` bug fixes that this quest proves mechanically in MIR
 - [Deduplicate moq_lite08::Serve onto track_reader::TrackReader](/quest/0.23.x/moq-lite08-serve-via-track-reader.md) - shrinks `moq_lite08::Serve`'s proof surface
 - [Prove track_reader Past, fetch_coalesce InFlight, and Shard::live_back in Rattle MIR](/quest/0.23.x/rattle-past-and-coalescer-proofs.md) - sibling Rattle MIR spec closure
 

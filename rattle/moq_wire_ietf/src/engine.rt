@@ -1,6 +1,7 @@
 //! What takes in the tracks that a peer has.
 
 use fetch_coalesce::handler::Answer;
+use kio::clock::Instant;
 use live_datagrams::Datagram;
 use live_track::frame::Frame;
 use live_track::id::Id;
@@ -27,6 +28,8 @@ pub trait Table {
 /// [`TrackBridge`](track_bridge::TrackBridge) with the same name does, or that of [`LiveDatagrams`](live_datagrams::LiveDatagrams),
 /// or hands on the next [`Answer`] to a fetch.
 pub trait Engine {
+    fn now(&self) -> Instant;
+
     /// Where the bytes are of whichever track [is at hand](Engine::has).
     fn slab(&mut self) -> &mut StreamSlab;
 

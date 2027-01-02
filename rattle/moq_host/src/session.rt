@@ -437,6 +437,12 @@ impl Session {
         if !was_full || self.wire.is_full(stream) {
             return None;
         }
+        if let Some((link, port)) = self.wire.ietf().and_then(|ietf| ietf.split()) {
+            link.session.writable(stream, port);
+            if port.is_full(stream) {
+                return None;
+            }
+        }
         if let Some((number, reader)) = self.listings.get(&stream).copied() {
             return Some(Freed::Lister { number, reader: reader? });
         }
@@ -843,6 +849,18 @@ impl Session {
 
     /// Reads on what waited for this track.
     pub fn resume(&mut self, track: &mut Track, origin: &mut Origin, now: u64) {
+        if let Wire::Eight(eight) = &mut self.wire {
+            eight.timeout(Lend {
+                uses: &self.uses,
+                arrived: &mut self.arrived,
+                conn: self.conn,
+                now: Instant::from_nanos(now),
+                track: lent(Some(track)),
+                routes: None,
+                is_answer: false,
+            });
+            return;
+        }
         if let Wire::Ietf(ietf) = &mut self.wire {
             ietf.give_up(Lend {
                 uses: &self.uses,

@@ -276,6 +276,8 @@ impl RouteNode {
         self.node.timeout(self.now);
         for way in self.penalties.expire(self.now) {
             self.node.avoid(way.peer, &way.broadcast, false);
+            self.listing = None;
+            self.touched.insert(way.broadcast);
             self.waits.wake(way.id);
         }
         self.settle();
@@ -340,6 +342,12 @@ impl RouteNode {
             (claim : _) (id : ℕ) → specs.In claim self.old.touched → specs.Covers self.old.names claim id
             → specs.Told self.old.waits self.new.waits self.new.events id
         }
+        ensures woken {
+            (ticket : ℕ) → specs.Has ticket self.old.waits.woken → specs.Has (specs.Woken ticket) self.new.events
+        }
+        ensures cleared {
+            (id : ℕ) → specs.waiting self.old.waits.pending id ≡ [] → specs.waiting self.new.waits.pending id ≡ []
+        }
     {
         // Confirming one way may release another, which confirms nothing.
         'moved: for _ in 0..u64::MAX {
@@ -354,6 +362,9 @@ impl RouteNode {
         'news: for broadcast in self.node.changed() {
             self.listing = None;
             self.touch(broadcast);
+        }
+        if !self.touched.is_empty() {
+            self.listing = None;
         }
         self.tell();
         self.report();

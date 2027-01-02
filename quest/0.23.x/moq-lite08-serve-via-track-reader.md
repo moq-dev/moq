@@ -30,7 +30,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) - immediate `0.23` fixes for `moq_lite08::Serve` before cutover
 - [Split oversized Rattle .rt modules into focused submodules](/quest/0.23.x/rattle-split-monolith-modules.md) - sibling Rattle modularity work
 - [Prove moq_lite08 span accounting, stream credit, liveness, and host bounds in Rattle MIR](/quest/0.23.x/rattle-moq-lite08-proofs.md) - becomes much smaller and cleaner once `Serve` reuses `TrackReader`
 

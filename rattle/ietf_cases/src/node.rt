@@ -1,6 +1,7 @@
 //! One relay or one client, with a session for each of its peers.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use fetch_coalesce::span::{End as Until, Order, Span, Start as From};
 use group_cache::group::{Group, Prev, State};
@@ -440,7 +441,7 @@ impl Node {
             let of = link.pull.of_stream(stream);
             let is_known = of.is_some();
             let is_taken = turn == 0 && !is_resumed && rest.is_empty()
-                || link.recv(stream, &mut rest, &mut self.hub.lend(of), &mut peer.port);
+                || link.recv(stream, &mut rest, is_fin, usize::MAX, &mut self.hub.lend(of), &mut peer.port);
             if is_taken {
                 if is_fin {
                     let of = link.pull.of_stream(stream);
@@ -516,9 +517,10 @@ impl Node {
 
     /// Time passed, so whatever stream was still on its way is lost.
     pub fn tire(&mut self) {
+        let late = self.hub.now.saturating_add(Duration::from_secs(60));
         for peer in self.peers.values_mut() {
             let Some(link) = &mut peer.link else { continue };
-            for id in link.pull.waiting() {
+            for id in link.pull.overdue(late) {
                 let of = link.pull.about(id);
                 link.pull.give_up(id, &mut self.hub.lend(of), &mut link.session, &mut peer.port);
             }

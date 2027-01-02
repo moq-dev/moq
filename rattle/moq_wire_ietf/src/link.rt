@@ -105,16 +105,18 @@ impl Link {
     // ---- What the transport got
 
     /// Takes what came on a stream. False if the rest of `bytes` has to stay in the transport until the stream is
-    /// [`resumed`](Link::resumed).
+    /// [`resumed`](Link::resumed), more bytes arrive, or the host makes room for another event.
     pub fn recv<E: Engine, T: Transport>(
         &mut self,
         stream: u64,
         bytes: &mut &[u8],
+        is_end: bool,
+        event_limit: usize,
         engine: &mut E,
         out: &mut T,
     ) -> bool {
         if !self.pull.has(stream) {
-            match self.session.recv(stream, bytes, out) {
+            match self.session.recv(stream, bytes, is_end, event_limit, out) {
                 Flow::Taken => return true,
                 Flow::Later => {
                     if !self.early.contains(&stream) {
@@ -122,7 +124,8 @@ impl Link {
                     }
                     return false;
                 }
-                Flow::Data(first) => self.pull.begin(stream, first),
+                Flow::Pending => return false,
+                Flow::Data => self.pull.begin(stream),
             }
         }
         self.pull.recv(stream, bytes, engine, &mut self.session, out) != Flow::Later

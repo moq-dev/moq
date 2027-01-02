@@ -56,7 +56,7 @@ use crate::port::Port;
 use crate::pulls::{By, Call, Pulls};
 use crate::request::Request;
 use crate::session::{Aside, Session, Use};
-use crate::viewer::{Got, Read, Viewer, Want};
+use crate::viewer::{Got, Peek, Read, Viewer, Want};
 use crate::wire::Wire;
 
 /// More than one step does, so that whoever waits for the lock gets it.
@@ -150,6 +150,13 @@ impl Readers {
     /// The number of the next one.
     fn next(&mut self) -> usize {
         self.free.pop().unwrap_or(self.places.len())
+    }
+
+    /// Recycles a slot returned by `next` that was never `put` into `places`.
+    fn cancel(&mut self, at: usize) {
+        if at < self.places.len() {
+            self.free.push(at);
+        }
     }
 
     fn put(&mut self, at: usize, place: Place) -> Option<Place> {
@@ -321,8 +328,8 @@ pub(crate) struct Parts {
     /// Whether an answer to what someone asked may be there.
     is_due: bool,
     woken: Vec<Owed>,
-    /// Those that a fetch has something for.
-    polled: Vec<u64>,
+    /// Those that a fetch or control change has something for.
+    polled: BTreeSet<usize>,
     /// The readers that have to look again at some time.
     timers: BTreeSet<(u64, usize)>,
 }
@@ -499,7 +506,7 @@ impl Parts {
             errands: VecDeque::new(),
             is_due: false,
             woken: Vec::new(),
-            polled: Vec::new(),
+            polled: BTreeSet::new(),
             timers: BTreeSet::new(),
         })
     }
@@ -685,7 +692,7 @@ impl Parts {
             if let Some(Some(place)) = self.readers.places.get_mut(reader) {
                 place.due = None;
             }
-            self.polled.push((reader as u64).saturating_mul(WAITERS));
+            self.polled.insert(reader);
         }
         self.give_up_late(now);
     }
@@ -697,8 +704,14 @@ impl Parts {
             Reading::Here(_) => Which::Primary,
             Reading::Peer(serve) => match serve.attached {
                 Some((which, _)) => which,
-                // Only a fetch has something for it.
-                None => return true,
+                // Bounded legacy subscriptions may salvage an open group from `Primary`; park there if it exists.
+                None => {
+                    if self.bridge.line(Which::Primary).is_some() {
+                        Which::Primary
+                    } else {
+                        return true;
+                    }
+                }
             },
         };
         let Some(line) = self.bridge.line_mut(which) else { return false };
@@ -714,6 +727,7 @@ impl Parts {
 
     fn remove(&mut self, reader: usize, session: Option<&mut Session>, origin: &mut Origin, now: Instant) -> Option<(u64, u64)> {
         let Place { reading, seat, due } = self.readers.take(reader)?;
+        self.polled.remove(&reader);
         if let Some(due) = due {
             self.timers.remove(&(due, reader));
         }
@@ -738,10 +752,11 @@ impl Parts {
                     Some(Wire::Ietf(ietf)) => ietf.unserved(request),
                     _ => {}
                 }
+                let seat_which = attached.map_or(Which::Primary, |(which, _)| which);
+                if let (Some(seat), Some(line)) = (seat, self.bridge.line_mut(seat_which)) {
+                    line.waiters().leave(seat);
+                }
                 if let Some((which, ask)) = attached {
-                    if let (Some(seat), Some(line)) = (seat, self.bridge.line_mut(which)) {
-                        line.waiters().leave(seat);
-                    }
                     self.bridge.detach(which, Some(peer), ask, &mut origin.routes, &mut desk);
                 }
                 Some((conn, request))
@@ -764,6 +779,16 @@ impl Parts {
         self.retune(reader);
         // Nothing changes while the track is lent, so it can't have missed anything.
         if got == Got::Pending && !self.park(reader, now) { Got::Again } else { got }
+    }
+
+    fn peek_frame(&mut self, reader: usize, key: u64, now: Instant) -> Peek {
+        let Some(Some(Place { reading: Reading::Here(viewer), .. })) = self.readers.places.get_mut(reader) else { return Peek::Lost };
+        let Some(line) = self.bridge.line(Which::Primary) else { return Peek::Lost };
+        let peek = viewer.peek_frame(key, line, &mut self.coalescer, &mut self.slab, now);
+        if peek == Peek::Pending {
+            self.park(reader, now);
+        }
+        peek
     }
 
     fn read(&mut self, reader: usize, key: u64, now: Instant, out: &mut Vec<u8>) -> Read {
@@ -801,7 +826,7 @@ impl Parts {
             let readers = &mut self.readers;
             'readers: for reader in 0..readers.places.len() {
                 if readers.peer(reader).is_some_and(|serve| serve.attached.is_none()) {
-                    self.polled.push((reader as u64).saturating_mul(WAITERS));
+                    self.polled.insert(reader);
                 }
             }
         }
@@ -1008,7 +1033,7 @@ impl Parts {
                 if let Some(serve) = self.readers.peer(at) {
                     if serve.over.is_none() {
                         serve.over = Some(Did::Failed);
-                        self.polled.push((at as u64).saturating_mul(WAITERS));
+                        self.polled.insert(at);
                     }
                 }
             }
@@ -1127,7 +1152,7 @@ impl Parts {
                         self.gone(session, stream, origin, now);
                     }
                 }
-                self.polled.push((reader as u64).saturating_mul(WAITERS));
+                self.polled.insert(reader);
             }
             Event::Refresh { stream: _, key } => {
                 self.want_group(key);
@@ -1137,7 +1162,7 @@ impl Parts {
                 if let Some(Serve { serving: Answering::Ranges { serving, .. }, .. }) = self.readers.peer(reader) {
                     serving.finish();
                 }
-                self.polled.push((reader as u64).saturating_mul(WAITERS));
+                self.polled.insert(reader);
             }
             Event::Gone { stream } => self.gone(session, stream, origin, now),
             Event::Stopped { stream, group } => {
@@ -1145,7 +1170,7 @@ impl Parts {
                 if let Some(Serve { serving: Answering::Ranges { serving, .. }, .. }) = self.readers.peer(reader) {
                     serving.stopped(group, &mut self.coalescer, &mut self.slab);
                 }
-                self.polled.push((reader as u64).saturating_mul(WAITERS));
+                self.polled.insert(reader);
             }
             Event::Info { sub, info } => {
                 if self.asked == Some((conn, Some(sub))) {
@@ -1209,7 +1234,7 @@ impl Parts {
             self.remove(at, Some(session), origin, now);
             return Err(Refusal::NotSupported);
         }
-        self.polled.push((at as u64).saturating_mul(WAITERS));
+        self.polled.insert(at);
         Ok(())
     }
 
@@ -1312,8 +1337,8 @@ impl Parts {
         }
         let line = match serve.attached {
             Some((which, _)) => self.bridge.line(which),
-            // What it wants may be one that its publisher here is yet to end.
-            None => if self.local.is_some() { self.bridge.line(Which::Primary) } else { None },
+            // On a warm relay or local publisher, an active primary line may hold open/closed groups not yet in cache.
+            None => self.bridge.line(Which::Primary).filter(|line| line.status() != Status::Failed),
         };
         let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
         let (closes, coalescer) = (&self.closes, &mut self.coalescer);
@@ -1358,7 +1383,7 @@ impl Parts {
         if serve.over.is_none() {
             serve.over = Some(Did::Failed);
             serve.why = Some(why);
-            self.polled.push((reader as u64).saturating_mul(WAITERS));
+            self.polled.insert(reader);
         }
     }
 
@@ -1382,7 +1407,7 @@ impl Parts {
     /// Has the live track come for a peer that wants it.
     fn attach(&mut self, reader: usize, origin: &mut Origin, now: Instant) {
         let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
-        let Some(serve) = self.readers.peer(reader) else { return };
+        let Some(Some(Place { reading: Reading::Peer(serve), seat, .. })) = self.readers.places.get_mut(reader) else { return };
         let (None, Some(ask)) = (serve.attached, serve.serving.ask()) else { return };
         let from = match &serve.serving {
             Answering::Eight(it) => it.serve.wants_live(),
@@ -1391,6 +1416,12 @@ impl Parts {
         let hint = from.map(|key| (key, 0));
         match self.bridge.attach(Some(serve.peer), ask, hint, &mut origin.routes, self.monitor.as_mut(), &mut desk) {
             Attached::To(which) => {
+                // Before attaching, a bounded reader may have parked on the warm primary.
+                if which == Which::Secondary {
+                    if let (Some(seat), Some(line)) = (seat.take(), self.bridge.line_mut(Which::Primary)) {
+                        line.waiters().leave(seat);
+                    }
+                }
                 serve.attached = Some((which, ask));
                 if let (Some(from), Answering::Eight(it)) = (from, &mut serve.serving) {
                     it.serve.attach_live(from);
@@ -1435,9 +1466,15 @@ impl Parts {
     /// Brings those who wait for a fetch and whoever answers it together.
     fn bring(&mut self, now: Instant) {
         let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        let mut woke = Vec::new();
         'pump: for _ in 0..MAX_STEPS {
-            if !pump(&mut self.readers, &mut self.coalescer, &mut self.pulls, &mut self.polled, &mut desk) {
+            if !pump(&mut self.readers, &mut self.coalescer, &mut self.pulls, &mut woke, &mut desk) {
                 break;
+            }
+        }
+        'woke: for waiter in woke {
+            if let Ok(reader) = usize::try_from(waiter / WAITERS) {
+                self.polled.insert(reader);
             }
         }
         'calls: for _ in 0..MAX_STEPS {
@@ -2025,10 +2062,14 @@ impl Parts {
                 session.uses.insert(sub, Use { number, fetch: Some(fetch), probe: None, is_cast: false });
                 self.fetching.insert(fetch, (conn, sub, session.peer));
                 // Those of this very peer have to know, if any came to wait for it since.
-                self.polled.append(&mut self.coalescer.readers(fetch));
+                for waiter in self.coalescer.readers(fetch) {
+                    if let Ok(reader) = usize::try_from(waiter / WAITERS) {
+                        self.polled.insert(reader);
+                    }
+                }
             }
             Errand::Bound { sub, range } => session.wire.bound(sub, range),
-            Errand::Pause { sub, pause } => session.wire.pause(sub, pause),
+            Errand::Pause { sub, pause } => session.wire.pause(sub, pause, now),
             Errand::Ask { node } => {
                 if self.asked != Some((conn, None)) {
                     return;
@@ -2186,7 +2227,11 @@ impl Parts {
             return;
         }
         // Those of this very peer have to know, if any came to wait for it since.
-        self.polled.append(&mut self.coalescer.readers(fetch));
+        for waiter in self.coalescer.readers(fetch) {
+            if let Ok(reader) = usize::try_from(waiter / WAITERS) {
+                self.polled.insert(reader);
+            }
+        }
     }
 
     fn unsubscribe(&mut self, number: u32, session: &mut Session, sub: u64, now: Instant) {
@@ -2336,7 +2381,9 @@ impl Parts {
     pub(crate) fn path(&mut self, conn: u64, sub: u64, path: RelayPath) {
         self.paths.insert((conn, sub), path);
         'places: for at in 0..self.readers.places.len() {
-            self.polled.push((at as u64).saturating_mul(WAITERS));
+            if self.readers.places[at].is_some() {
+                self.polled.insert(at);
+            }
         }
     }
 
@@ -2428,7 +2475,7 @@ impl Parts {
                     let facts = self.about.as_ref().map(|about| &about.facts);
                     on!(any, session => it.serve.update(&update, facts, &mut self.coalescer, &mut session.streams, port));
                 }
-                self.polled.push((reader as u64).saturating_mul(WAITERS));
+                self.polled.insert(reader);
             }
             Note::Gone { stream } => self.gone(session, stream, origin, now),
             Note::Lost { sub, loss } => {
@@ -2479,26 +2526,11 @@ impl Parts {
             }
             Note::Retune { id, update, params } => {
                 let Some((_, Some(reader))) = session.requests.get(&id).copied() else { return };
-                let Some(Serve { serving: Answering::Object(it), attached, .. }) = self.readers.peer(reader) else { return };
-                let line = attached.and_then(|(which, _)| self.bridge.line(which));
+                let Some(Serve { serving: Answering::Object(it), .. }) = self.readers.peer(reader) else { return };
                 let Some(ietf) = session.wire.ietf() else { return };
                 let Some((link, port)) = ietf.split() else { return };
-                let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
-                let mut stage = Stage {
-                    line,
-                    facts: self.about.as_ref().map(|about| &about.objects),
-                    joined: None,
-                    coalescer: &mut self.coalescer,
-                    desk: &mut desk,
-                    session: &mut link.session,
-                    port,
-                };
-                if it.update(update, params, &mut stage) {
-                    self.polled.push((reader as u64).saturating_mul(WAITERS));
-                    return;
-                }
-                session.requests.remove(&id);
-                self.remove(reader, Some(session), origin, now);
+                it.update(update, params, &mut link.session, port);
+                self.polled.insert(reader);
             }
             _ => {}
         }
@@ -2525,7 +2557,7 @@ impl Parts {
             Ok(object) => object,
             Err((code, permit)) => {
                 origin.dismiss(permit);
-                self.readers.free.push(at);
+                self.readers.cancel(at);
                 session.requests.remove(&id);
                 if let Some(ietf) = session.wire.ietf() {
                     ietf.refuse(id, code);
@@ -2548,7 +2580,7 @@ impl Parts {
         // A free place has nobody.
         self.seat(at, serve, origin);
         session.requests.insert(id, (number, Some(at)));
-        self.polled.push(waiter);
+        self.polled.insert(at);
     }
 
     /// Takes a step for a peer of moq-transport.
@@ -2677,7 +2709,7 @@ impl Parts {
             Some((half, eight.base(), eight.says_paths()))
         }) else {
             origin.dismiss(permit);
-            self.readers.free.push(at);
+            self.readers.cancel(at);
             if let Some((which, ask)) = attached {
                 let (bridge, _, mut desk) = self.desk(now);
                 bridge.detach(which, Some(peer), ask, &mut origin.routes, &mut desk);
@@ -2706,7 +2738,7 @@ impl Parts {
             self.end_reading(reading, origin, now);
         }
         session.requests.insert(request, (number, Some(at)));
-        self.polled.push(waiter);
+        self.polled.insert(at);
         Ok(())
     }
 
@@ -2742,7 +2774,6 @@ impl Parts {
                 it.said = Some(path);
             }
         }
-        let is_freed = !tidings.is_empty();
         let Some((any, port)) = eight.split() else { return Served::Gone };
         'tidings: for tiding in tidings {
             on!(any, session => {
@@ -2772,9 +2803,6 @@ impl Parts {
             desk: &mut desk,
         };
         let served = on!(any, session => it.serve.next(routes, &mut stock, &mut session.streams, port));
-        if is_freed {
-            eight.freed();
-        }
         match served {
             Served08::Again => Served::Again,
             Served08::Pending => {
@@ -2939,7 +2967,7 @@ impl Track {
         'woken: for _ in 0..usize::MAX {
             let reader = match parts.woken.pop() {
                 Some(owed) => usize::try_from(owed.settle()).ok()?,
-                None => usize::try_from(parts.polled.pop()? / WAITERS).ok()?,
+                None => parts.polled.pop_first()?,
             };
             match parts.readers.places.get(reader) {
                 Some(Some(Place { reading: Reading::Here(_), .. })) => return Some(Wake::Reader(reader)),
@@ -3061,7 +3089,9 @@ impl Track {
     pub fn vet(&mut self) {
         let Some(parts) = self.parts() else { return };
         'places: for at in 0..parts.readers.places.len() {
-            parts.polled.push((at as u64).saturating_mul(WAITERS));
+            if parts.readers.places[at].is_some() {
+                parts.polled.insert(at);
+            }
         }
     }
 
@@ -3349,7 +3379,7 @@ impl Track {
         let Some(Some(Place { reading: Reading::Here(viewer), .. })) = parts.readers.places.get_mut(reader) else { return };
         viewer.reader.update(priority, order, max_delay.map(Duration::from_nanos), &mut parts.coalescer);
         parts.retune(reader);
-        parts.polled.push((reader as u64).saturating_mul(WAITERS));
+        parts.polled.insert(reader);
     }
 
     /// A reader here wants no more.
@@ -3367,6 +3397,15 @@ impl Track {
         match self.parts() {
             Some(parts) => parts.poll(reader, Instant::from_nanos(now)),
             None => Got::Failed,
+        }
+    }
+
+    /// Metadata of the next frame of a group that a reader got, without copying, inflating, or advancing past it.
+    /// One that gets [`Peek::Pending`] is told of the next change by [`Track::woken`].
+    pub fn peek_frame(&mut self, reader: usize, key: u64, now: u64) -> Peek {
+        match self.parts() {
+            Some(parts) => parts.peek_frame(reader, key, Instant::from_nanos(now)),
+            None => Peek::Lost,
         }
     }
 

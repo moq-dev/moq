@@ -5,12 +5,13 @@ mod far;
 
 use std::collections::BTreeSet;
 
-use air::{Air, CHAT, Cut, DRAFTS, How, Join, Op, Reply, State, VIDEO, few, piece, untimed};
+use air::{Act, Air, CHAT, Cut, DRAFTS, How, Join, Op, Reply, State, VIDEO, few, piece, untimed};
 use far::*;
 
 const PROTOCOL_VIOLATION: u64 = 0x3;
 const INVALID_REQUEST_ID: u64 = 0x4;
 const DUPLICATE_TRACK_ALIAS: u64 = 0x5;
+const EXCESSIVE_LOAD: u8 = 0x9;
 
 /// A relay with a publisher and a viewer of its own, and a peer.
 struct Scene {
@@ -299,9 +300,13 @@ fn updates_have_a_limit() {
 		for at in 1..=17 {
 			bytes.extend(message(draft, REQUEST_UPDATE, &[at * 2, 1, 0x20, at]));
 		}
-		peer.ask(air, &bytes);
+		let stream = peer.ask(air, &bytes);
+		// Only that request is over.
+		let other = peer.ask(air, &subscribe(draft, 36));
 		peer.look(air);
-		assert_eq!(air.code(peer.wire), Some(PROTOCOL_VIOLATION), "draft {draft}");
+		assert_eq!(peer.refused(stream), Some(EXCESSIVE_LOAD), "draft {draft}");
+		assert!(peer.refused(other).is_none(), "draft {draft}");
+		assert_eq!(air.code(peer.wire), None, "draft {draft}");
 		scene.others_are_fine();
 	}
 }
@@ -1761,6 +1766,156 @@ fn two_relay_mesh_bare_fin_and_reset_between_frames() {
 
 		assert_eq!(air.code(up.wire), None, "draft {draft}");
 		assert_eq!(air.code(down.wire), None, "draft {draft}");
+		air.close();
+	}
+}
+
+/// A slow moq-transport subscriber that stops draining its send window caps live open sending streams at `MAX_SENDING` (32)
+/// and resets stalled streams with `DELIVERY_TIMEOUT` once `max_age` elapses.
+#[test]
+fn slow_subscriber_caps_live_sending_streams_and_honors_max_age() {
+	for draft in few(DRAFTS) {
+		let mut air = Air::empty(draft);
+		air.node(false);
+		let mut shape = air::untimed();
+		shape.max_age = Some(500);
+		air.make(VIDEO, shape);
+		air.publish();
+		let mut peer = Peer::new(&mut air, 0, draft, true, false);
+		let sub = peer.ask(&mut air, &subscribe(draft, 0));
+		peer.look(&mut air);
+		assert_eq!(peer.kinds(sub), [SUBSCRIBE_OK], "draft {draft}");
+
+		// A local reader with a delay lets the ring grow past its default 32 groups.
+		// Otherwise eviction alone also limits the number of stalled streams to 32.
+		air.does(Op::Read {
+			node: 0,
+			reader: 1,
+			path: air::PATH.into(),
+			name: VIDEO.into(),
+			start: Join::Latest,
+			end: None,
+			priority: 0,
+			max_delay_ms: Some(500),
+		});
+		air.run();
+		let big = vec![0xab; 300];
+		let mut max_concurrent = 0usize;
+		let mut active = BTreeSet::new();
+		for key in 1..=48u64 {
+			air.open(key);
+			air.write(key, piece(key, &big, None));
+			air.run();
+		}
+
+		// Inspect queued acts: concurrent open streams at any point must never exceed MAX_SENDING (32).
+		let Reply::Peer { streams, .. } = air.op(Op::PeerGot { wire: peer.wire }) else {
+			panic!()
+		};
+		for (s, act) in &streams {
+			match act {
+				Act::Open { is_bidi: false } => {
+					active.insert(*s);
+					max_concurrent = max_concurrent.max(active.len());
+				}
+				Act::Finish | Act::Reset(_) => {
+					active.remove(s);
+				}
+				_ => {}
+			}
+		}
+		assert_eq!(active.len(), 32, "draft {draft}");
+		assert_eq!(max_concurrent, 32, "draft {draft}");
+
+		// Now advance past max_age (500ms) while keeping streams stalled, then open group 49.
+		// Stalled streams must reset with DELIVERY_TIMEOUT (0x2) instead of waiting for send credit.
+		air.op(Op::Advance(600));
+		air.open(49);
+		air.write(49, piece(49, b"fresh", None));
+		air.run();
+		let Reply::Peer { streams: after, .. } = air.op(Op::PeerGot { wire: peer.wire }) else {
+			panic!()
+		};
+		let resets: Vec<u64> = after
+			.iter()
+			.filter_map(|(_, act)| match act {
+				Act::Reset(code) => Some(*code),
+				_ => None,
+			})
+			.collect();
+		assert!(
+			resets.contains(&0x2),
+			"draft {draft}: expected DELIVERY_TIMEOUT (0x2) reset on stalled max_age stream, got {resets:?}"
+		);
+		air.close();
+	}
+}
+
+/// `SUBSCRIBE_OK` on a timed track reports `largest` object ID computed in O(1) via `last_offset`,
+/// matching tied timestamps and jumps accurately.
+#[test]
+fn timed_track_subscribe_ok_largest_handles_tied_timestamps() {
+	for draft in few(DRAFTS) {
+		let mut air = Air::empty(draft);
+		air.node(false);
+		air.make(VIDEO, air::timed());
+		air.publish();
+		air.open(10);
+		// 20 frames all tied at ts=10 (deltas = 0..19), then a jump to ts=100 (delta=90), then 5 ties at ts=100 (91..95).
+		for _ in 0..20 {
+			air.write(10, piece(10, b"a", None));
+		}
+		for _ in 0..6 {
+			air.write(10, piece(100, b"b", None));
+		}
+		let mut peer = Peer::new(&mut air, 0, draft, true, false);
+		let sub = peer.ask(&mut air, &subscribe(draft, 0));
+		peer.look(&mut air);
+		let msgs = peer.messages(sub);
+		assert_eq!(msgs.len(), 1, "draft {draft}");
+		assert_eq!(msgs[0].0, SUBSCRIBE_OK, "draft {draft}");
+		// Expected largest object ID: (100 - 10) + 5 = 95 = 0x5f (group = 10 = 0x0a).
+		let body = &msgs[0].1;
+		assert!(
+			body.windows(2).any(|w| w == [10, 95]),
+			"draft {draft}: expected largest location (group=10, object=95) in SUBSCRIBE_OK body {body:x?}"
+		);
+		air.close();
+	}
+}
+
+#[test]
+fn a_full_stream_expires_even_after_the_last_frame_was_queued() {
+	for draft in few(DRAFTS) {
+		let mut air = Air::empty(draft);
+		air.node(false);
+		air.make(
+			VIDEO,
+			air::Shape {
+				max_age: Some(500),
+				..untimed()
+			},
+		);
+		air.publish();
+		let mut peer = Peer::new(&mut air, 0, draft, true, false);
+		let sub = peer.ask(&mut air, &subscribe(draft, 0));
+		peer.look(&mut air);
+		assert_eq!(peer.kinds(sub), [SUBSCRIBE_OK]);
+		air.open(1);
+		air.write(1, piece(1, &[0xab; 200], None));
+		air.run();
+		air.end(1, air::Finish::Whole { end_ts: None });
+		air.open(2);
+		air.run();
+		air.op(Op::Advance(501));
+		air.run();
+		let Reply::Peer { streams, .. } = air.op(Op::PeerGot { wire: peer.wire }) else {
+			panic!()
+		};
+		assert!(
+			streams.iter().any(|(_, act)| matches!(act, Act::Reset(2))),
+			"{streams:?}"
+		);
 		air.close();
 	}
 }

@@ -4,7 +4,6 @@
 //! it. Its requests have numbers of their own, which stand here for what moq-lite calls the stream of a request.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::Duration;
 
 use fetch_coalesce::handler::Answer;
 use fetch_coalesce::inflight::Pause;
@@ -29,11 +28,8 @@ use track_bridge::{Ask, Dropped, Finish, Opening, Start, Took};
 
 use crate::about::About;
 use crate::lend::{Lend, Loss};
-use crate::note::{CONNECTION, Note};
+use crate::note::{CONNECTION, MAX_NOTES, Note};
 use crate::port::Port;
-
-/// For how long it waits for a stream that the peer opened before it ended a subscription. Nobody can tell if it was lost.
-const GRACE: Duration = Duration::from_secs(5);
 
 /// One of these has room for any datagram.
 const SCRATCH: u32 = 4096;
@@ -64,6 +60,8 @@ pub(crate) struct Ietf {
     link: Option<Link>,
     pub(crate) port: Port,
     notes: VecDeque<Note>,
+    /// Incoming streams paused because `notes` reached [`MAX_NOTES`].
+    note_paused: BTreeSet<u64>,
     /// Stands in for the track that isn't there.
     spare: StreamSlab,
     /// Where a datagram is until its track has it.
@@ -85,8 +83,6 @@ pub(crate) struct Ietf {
     stopped: BTreeMap<u64, Vec<u64>>,
     /// The requests that have to be looked at again.
     due: BTreeSet<u64>,
-    /// When it gives up what it [waits](moq_wire_ietf::Pull::waiting) for.
-    waiting: BTreeMap<u64, Instant>,
     /// The token of the peer's SETUP, until someone said what its holder may do.
     opening: Option<u64>,
 }
@@ -109,6 +105,7 @@ impl Ietf {
             link: None,
             port: Port::new(),
             notes: VecDeque::new(),
+            note_paused: BTreeSet::new(),
             spare: StreamSlab::new(16, 0),
             scratch: StreamSlab::new(SCRATCH, 2),
             casts: BTreeMap::new(),
@@ -121,7 +118,6 @@ impl Ietf {
             resumed: VecDeque::new(),
             stopped: BTreeMap::new(),
             due: BTreeSet::new(),
-            waiting: BTreeMap::new(),
             opening: None,
         }
     }
@@ -187,10 +183,28 @@ impl Ietf {
         Some(number(self.link.as_ref()?.pull.of_stream(stream)?))
     }
 
+    /// The peer's track request id answered on `stream` (data uni stream or bidi request stream).
+    pub(crate) fn request_of(&self, stream: u64) -> Option<u64> {
+        if let Some(request) = self.port.owner_of(stream) {
+            return Some(request);
+        }
+        self.link.as_ref()?.session.request_of(stream)
+    }
+
+    /// Request events wait in the wire session until turn() can borrow the routes.
+    /// Count those alongside the notes delivered directly by the data streams.
+    fn is_backlogged(&self) -> bool {
+        self.notes.len().saturating_add(self.link.as_ref().map_or(0, |link| link.session.pending())) >= MAX_NOTES
+    }
+
     /// How many of these bytes it took. Those that are left have to come again, with all that follows them, once
     /// [`resumed`](Ietf::resumed) says so or the track of the stream is there.
     pub(crate) fn recv(&mut self, stream: u64, bytes: &[u8], is_end: bool, lend: Lend<'_>) -> usize {
         self.start();
+        if self.is_backlogged() {
+            self.note_paused.insert(stream);
+            return 0;
+        }
         if let Some(sub) = self.sub_of(stream).filter(|sub| self.paused.contains(sub)) {
             self.stalled.insert(stream, sub);
             return 0;
@@ -199,18 +213,24 @@ impl Ietf {
         let Ietf { link: Some(link), port, notes, spare, .. } = self else { return 0 };
         let mut hands = Hands { lend, notes, spare, table: () };
         let mut rest = bytes;
-        let is_taken = rest.is_empty() && !is_resumed || link.recv(stream, &mut rest, &mut hands, port);
+        let limit = MAX_NOTES.saturating_sub(hands.notes.len());
+        let is_taken = rest.is_empty() && !is_resumed || link.recv(stream, &mut rest, is_end, limit, &mut hands, port);
         if is_taken {
             if is_end {
                 link.fin(stream, &mut hands, port);
             }
             return bytes.len();
         }
-        self.again.insert(stream);
+        if link.session.pending() >= limit {
+            self.note_paused.insert(stream);
+        } else {
+            self.again.insert(stream);
+        }
         bytes.len().saturating_sub(rest.len())
     }
 
     pub(crate) fn reset(&mut self, stream: u64, lend: Lend<'_>) {
+        self.note_paused.remove(&stream);
         self.again.remove(&stream);
         self.stalled.remove(&stream);
         let Ietf { link: Some(link), port, notes, spare, .. } = self else { return };
@@ -245,6 +265,11 @@ impl Ietf {
 
     /// A stream to offer again, with whatever is left of it.
     pub(crate) fn resumed(&mut self) -> Option<u64> {
+        if !self.is_backlogged() {
+            if let Some(stream) = self.note_paused.pop_first() {
+                return Some(stream);
+            }
+        }
         if let Some(stream) = self.resumed.pop_front() {
             return Some(stream);
         }
@@ -262,7 +287,9 @@ impl Ietf {
     /// Goes on until there is a note, or nothing to do. What the peer said of a track comes only once that is lent.
     pub(crate) fn turn(&mut self, lend: Lend<'_>, routes: &mut RouteNode) {
         self.start();
-        let now = lend.now;
+        if self.notes.len() >= MAX_NOTES {
+            return;
+        }
         let Ietf { link: Some(link), port, notes, spare, opening, .. } = self else { return };
         let want = link.next(&mut Hands { lend, notes, spare, table: &mut *routes }, port);
         match want {
@@ -279,42 +306,21 @@ impl Ietf {
                     notes.push_back(note);
                 }
             }
-            None => self.watch(now),
+            None => {}
         }
-    }
-
-    /// Keeps the time of what the peer ended and still owes a stream of.
-    fn watch(&mut self, now: Instant) {
-        let Some(link) = &self.link else { return };
-        let waiting = link.pull.waiting();
-        if waiting.is_empty() && self.waiting.is_empty() {
-            return;
-        }
-        let mut next = BTreeMap::new();
-        for id in waiting {
-            let at = self.waiting.get(&id).copied().unwrap_or(now.checked_add(GRACE).unwrap_or(now));
-            next.insert(id, at);
-        }
-        self.waiting = next;
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        let mut first: Option<Instant> = None;
-        for at in self.waiting.values() {
-            first = Some(first.map_or(*at, |first| first.min(*at)));
-        }
-        first
+        self.link.as_ref()?.pull.deadline()
     }
 
     /// The subscriptions whose time is up.
     pub(crate) fn overdue(&self, now: Instant) -> Vec<u64> {
         let mut subs = Vec::new();
         let Some(link) = &self.link else { return subs };
-        for (id, at) in self.waiting.iter() {
-            if *at <= now {
-                if let Some(of) = link.pull.about(*id) {
-                    subs.push(number(of));
-                }
+        for id in link.pull.overdue(now) {
+            if let Some(of) = link.pull.about(id) {
+                subs.push(number(of));
             }
         }
         subs
@@ -323,17 +329,12 @@ impl Ietf {
     /// Waits no more for what is overdue of the track that is lent.
     pub(crate) fn give_up(&mut self, lend: Lend<'_>) {
         let now = lend.now;
-        let Ietf { link: Some(link), port, notes, spare, waiting, .. } = self else { return };
+        let Ietf { link: Some(link), port, notes, spare, .. } = self else { return };
         let mut hands = Hands { lend, notes, spare, table: () };
-        let mut over = Vec::new();
-        for (id, at) in waiting.iter() {
-            if *at <= now && link.pull.about(*id).is_none_or(|of| hands.lend.has(number(of))) {
-                over.push(*id);
+        for id in link.pull.overdue(now) {
+            if link.pull.about(id).is_none_or(|of| hands.lend.has(number(of))) {
+                link.pull.give_up(id, &mut hands, &mut link.session, port);
             }
-        }
-        for id in over {
-            waiting.remove(&id);
-            link.pull.give_up(id, &mut hands, &mut link.session, port);
         }
     }
 
@@ -369,7 +370,7 @@ impl Ietf {
         };
         let Some(carrier) = carrier else { return false };
         'updates: for _ in 0..alone.as_ref().map_or(0, |alone| alone.updates) {
-            link.session.updated(id, Ok(None), port);
+            link.session.acknowledge(id, port);
         }
         self.casts.insert(id, (carrier, alone.is_some()));
         true
@@ -434,7 +435,7 @@ impl Ietf {
             return;
         }
         if let Some((link, port)) = self.split() {
-            link.session.updated(id, Ok(None), port);
+            link.session.acknowledge(id, port);
         }
     }
 
@@ -662,6 +663,10 @@ impl Table for Hands<'_, &mut RouteNode> {
 }
 
 impl<R: Tabled> Engine for Hands<'_, R> {
+    fn now(&self) -> Instant {
+        self.lend.now
+    }
+
     fn slab(&mut self) -> &mut StreamSlab {
         self.lend.slab(self.spare)
     }

@@ -418,3 +418,97 @@ fn times_go_their_own_way() {
 	}
 	assert!(matches!(times.next_frame(&mut cursor, 0, None), live_cases::Time::Pending));
 }
+
+/// `last_offset` matches the exact linear `Places::place` recurrence across ties, backward timestamps,
+/// sliding-window frame eviction (including evicting peak frames), and `u64::MAX` saturation.
+#[test]
+fn last_offset_matches_linear_oracle_across_ties_evictions_and_saturation() {
+	let linear_oracle = |key: u64, held_ts: &[u64]| -> Option<u64> {
+		let mut last: Option<u64> = None;
+		for &ts in held_ts {
+			let delta = ts.saturating_sub(key);
+			last = Some(match last {
+				Some(prev) => delta.max(prev.saturating_add(1)),
+				None => delta,
+			});
+		}
+		last
+	};
+
+	// Small window so frames slide out every few appends (~4 frames fit in 4*(64+128)=768 bytes).
+	let mut tail = Tail::new(false, 4, 4 * (64 + 128), 4096, 64).unwrap();
+	let key = 100;
+	tail.open(id(key), 0, 0).unwrap();
+	assert_eq!(tail.last_offset(key), None);
+
+	let pattern: Vec<u64> = vec![
+		// Initial ties at key
+		100, 100, 100, 100,
+		// Jump forward, then ties, then backward timestamps
+		500, 500, 120, 100, 50,
+		// Slide past the 500 peak so the peak is evicted from the window!
+		110, 110, 110, 110, 110, 110,
+		// Another spike followed by ties and lower values
+		2000, 150, 150, 150, 150, 150, 150,
+		// Rising faster than +1 per frame
+		200, 210, 250, 251, 251, 251,
+		// Saturation at u64::MAX
+		u64::MAX, u64::MAX, 100, 100,
+	];
+	let mut all_ts = Vec::new();
+	for (idx, ts) in pattern.into_iter().enumerate() {
+		tail.append(key, ts, &[idx as u8; 64], None, None).unwrap();
+		all_ts.push(ts);
+		let (first, next) = tail.frames(key).unwrap();
+		assert_eq!(next as usize, all_ts.len());
+		let held = &all_ts[first as usize..next as usize];
+		assert_eq!(
+			tail.last_offset(key),
+			linear_oracle(key, held),
+			"mismatch at step {idx} (first={first}, next={next}, held={held:?})"
+		);
+	}
+
+	// Also verify saturation reaches u64::MAX when key == 0 and ts == u64::MAX.
+	tail.open(id(0), 0, 1).unwrap();
+	tail.append(0, u64::MAX - 1, b"a", None, None).unwrap();
+	assert_eq!(tail.last_offset(0), Some(u64::MAX - 1));
+	tail.append(0, u64::MAX - 1, b"b", None, None).unwrap();
+	assert_eq!(tail.last_offset(0), Some(u64::MAX));
+	tail.append(0, 0, b"c", None, None).unwrap();
+	assert_eq!(tail.last_offset(0), Some(u64::MAX));
+	tail.close();
+}
+
+/// `stale_after` uses strict `> max_delay` (+1ns) and the earliest `arrived_at` across all non-skipped groups
+/// strictly above `key`, even when groups arrive out of order or `key` has slid below a full ring.
+#[test]
+fn stale_after_uses_earliest_later_arrival_and_strict_delay() {
+	// Ring holds 2 groups; groups 10 and 20 arrive out of order.
+	let mut tail = Tail::new(false, 2, MIB, 4096, 8).unwrap();
+	tail.open(id(10), 0, 100).unwrap();
+	tail.open(id(20), 0, 50).unwrap();
+
+	// Below-ring key 5 sees both 10 (at 100) and 20 (at 50); earliest arrival strictly above 5 is 50 -> 50 + 30 + 1 = 81.
+	assert_eq!(tail.stale_after(5, 30), Some(81));
+	// In-ring key 10 sees 20 (at 50) -> 50 + 30 + 1 = 81.
+	assert_eq!(tail.stale_after(10, 30), Some(81));
+	// Highest live key 20 has no later non-skipped group -> None.
+	assert_eq!(tail.stale_after(20, 30), None);
+
+	// A skipped group above 20 does not make 20 stale.
+	let mut tail2 = plain();
+	tail2.open(id(10), 0, 10).unwrap();
+	tail2.skip(id(15), 20).unwrap();
+	assert_eq!(tail2.stale_after(10, 5), None);
+	// Out-of-order group 30 at t=100, then group 20 at t=40: group 10's deadline tightens to 40 + 5 + 1 = 46.
+	tail2.open(id(30), 0, 100).unwrap();
+	assert_eq!(tail2.stale_after(10, 5), Some(106));
+	tail2.open(id(20), 0, 40).unwrap();
+	assert_eq!(tail2.stale_after(10, 5), Some(46));
+	// Exact boundary check against next_frame: at 45 it is NOT stale; at 46 it IS stale.
+	assert_eq!(tail2.next_frame(&mut Cursor::new(10, 0), 45, Some(5)).0, Read::Pending);
+	assert_eq!(tail2.next_frame(&mut Cursor::new(10, 0), 46, Some(5)).0, Read::Stale);
+	tail.close();
+	tail2.close();
+}

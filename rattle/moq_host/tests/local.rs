@@ -2,7 +2,7 @@
 
 mod net;
 
-use moq_host::{End, Finish, Got, Out, Prev, Request, Since, Wrote};
+use moq_host::{End, Finish, Got, Out, Peek, Prev, Read, Request, Since, Wrote};
 use net::{Deflater, KIXEL, Net, VERSIONS, few, inflate, moqt};
 
 /// A publisher that has a broadcast and none of its tracks yet, a relay, and two subscribers.
@@ -441,6 +441,50 @@ fn a_handler_brings_the_rest_of_a_fetch() {
 /// The first bytes of a fetched group in moq-lite-07.
 fn group_start(key: u8) -> Vec<u8> {
 	vec![0, 3, 1, key, 0]
+}
+
+/// Metadata stays available until the reader takes the frame, even before the handler ends the group.
+#[test]
+fn peek_frame_works_on_pulled_groups() {
+	let mut net = Net::new(1);
+	let node = &mut net.nodes[0];
+	node.cache = 0;
+	node.origin.publish("room", "cam").unwrap();
+	let track = node.create("room", "cam", "video", false);
+	node.with(track, |track, _, _| track.handle(true));
+	node.passed(track, 30);
+	node.write(track, 40, &[b"live"]);
+	let reader = node.subscribe_from("room", "video", Since::Oldest, End::BeforeKey(1));
+	assert_eq!(node.poll(reader), Got::Pending);
+	let asked = node.asked();
+	let [(_, Request::Open { fetch, .. })] = asked[..] else {
+		panic!("{asked:?}")
+	};
+	node.with(track, |track, _, now| {
+		assert_eq!(track.open_past(fetch, 0, Prev::First, 0, now), Wrote::Kept);
+		assert_eq!(track.append_past(fetch, 0, 0, b"first", None, now), Wrote::Kept);
+	});
+	assert_eq!(node.poll(reader), Got::Group { key: 0, frame: 0 });
+	let peek = |node: &mut net::Node| node.with(track, |track, _, now| track.peek_frame(reader.1, 0, now));
+	for index in 0..2 {
+		let mut bytes = Vec::new();
+		let wanted = Peek::Frame { index, ts: index, size: 5 + index as u32, inflated_size: None };
+		assert_eq!(peek(node), wanted);
+		assert_eq!(peek(node), wanted);
+		assert_eq!(node.read(reader, 0, &mut bytes), Read::Frame { index, ts: index, inflated_size: None });
+		assert_eq!(bytes, if index == 0 { &b"first"[..] } else { b"second" });
+		assert_eq!(peek(node), Peek::Pending);
+		node.with(track, |track, _, now| {
+			if index == 0 {
+				assert_eq!(track.append_past(fetch, 0, 1, b"second", None, now), Wrote::Kept);
+			} else {
+				track.end_past(fetch, 0, Finish::Whole { end_ts: Some(2) }, now);
+				track.end_fetch(fetch, false, now);
+			}
+		});
+	}
+	assert_eq!(peek(node), Peek::End { is_complete: true, end_ts: Some(2) });
+	close(net);
 }
 
 /// A reader that takes nothing holds its handler back before a group is whole here, and it goes on once there is room again.

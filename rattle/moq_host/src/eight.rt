@@ -10,6 +10,7 @@ use std::time::Duration;
 use fetch_coalesce::handler::Answer;
 use fetch_coalesce::inflight::Pause;
 use fetch_coalesce::span::Span;
+use kio::clock::Instant;
 use kixel_moq::{Mesh, On};
 use moq_coding::coding::Encoder;
 use kixel_net::{Identity, NodeId, Path, Prefix, Prefixes};
@@ -36,7 +37,7 @@ use track_bridge::{Ask, Dropped, Finish, Start as From, Took};
 use crate::about::About;
 use crate::lend::{Lend, Loss};
 use crate::listing::heard;
-use crate::note::{CONNECTION, Note, Want};
+use crate::note::{CONNECTION, MAX_NOTES, Note, Want};
 use crate::origin::Kind;
 use crate::port::Port;
 
@@ -81,6 +82,8 @@ pub(crate) struct Eight {
     is_open: bool,
     pub(crate) port: Port,
     notes: VecDeque<Note>,
+    /// Incoming streams paused because `notes` reached [`MAX_NOTES`].
+    note_paused: BTreeSet<u64>,
     /// Stands in for the track that isn't there.
     spare: StreamSlab,
     /// The stream of each subscription of this side, and what it asks for: whether the newest group goes first, and what else.
@@ -125,6 +128,7 @@ impl Eight {
             is_open: true,
             port: Port::new(),
             notes: VecDeque::new(),
+            note_paused: BTreeSet::new(),
             spare: StreamSlab::new(16, 0),
             streams: BTreeMap::new(),
             subs: BTreeMap::new(),
@@ -212,7 +216,7 @@ impl Eight {
     /// The request of the peer that a stream of this side answers.
     pub(crate) fn request_of(&self, stream: u64) -> Option<u64> {
         if !is_uni(stream) {
-            return Some(stream);
+            return if self.ids.contains_key(&stream) { Some(stream) } else { None };
         }
         if !self.is_open {
             return None;
@@ -230,11 +234,16 @@ impl Eight {
         let Eight { parts, port, notes, spare, subs, .. } = self;
         let Parts { any, halves } = parts.get_mut();
         let mut node = Node { lend, notes, halves, spare, subs };
-        on!(any, it => it.recv(stream, bytes, is_end, &mut node, port))
+        let taken = on!(any, it => it.recv(stream, bytes, is_end, &mut node, port));
+        if node.is_backlogged() && (taken < bytes.len() || is_end) {
+            self.note_paused.insert(stream);
+        }
+        taken
     }
 
     /// The peer gave up a stream.
     pub(crate) fn reset(&mut self, stream: u64, code: u32, lend: Lend<'_>) {
+        self.note_paused.remove(&stream);
         if !self.is_open {
             return;
         }
@@ -279,7 +288,6 @@ impl Eight {
                 if let Some((any, _)) = self.split() {
                     on!(any, it => it.acked(stream));
                 }
-                self.freed();
             }
         }
     }
@@ -288,7 +296,6 @@ impl Eight {
         if let Some((any, _)) = self.split() {
             on!(any, it => it.set_uni_limit(limit));
         }
-        self.freed();
     }
 
     fn tell(&mut self, request: u64, tiding: Tiding) {
@@ -304,13 +311,19 @@ impl Eight {
     }
 
     pub(crate) fn tidings(&mut self, request: u64) -> Vec<Tiding> {
-        self.tidings.remove(&request).unwrap_or(Vec::new())
+        let tidings = self.tidings.remove(&request).unwrap_or(Vec::new());
+        if tidings.iter().any(|it| matches!(it, Tiding::Preempted(_))) {
+            self.preempted = None;
+        }
+        tidings
     }
 
-    /// There may be credit for whoever waits for that.
-    pub(crate) fn freed(&mut self) {
-        self.preempted = None;
+    /// A timeout, a peer action or a limit change can let another request through.
+    fn wake_waiters(&mut self) {
         let Some((any, _)) = self.split() else { return };
+        if !on!(any, it => it.streams.take_freed()) {
+            return;
+        }
         for owner in on!(any, it => it.streams.waiting()) {
             if let Some(request) = self.requests.get(&owner) {
                 self.due.insert(*request);
@@ -319,7 +332,8 @@ impl Eight {
     }
 
     /// How many requests have to be looked at, but for one that has to give up a group.
-    pub(crate) fn dues(&self) -> usize {
+    pub(crate) fn dues(&mut self) -> usize {
+        self.wake_waiters();
         self.due.len()
     }
 
@@ -340,8 +354,48 @@ impl Eight {
 
     /// A stream to offer again, with whatever is left of it.
     pub(crate) fn resumed(&mut self) -> Option<u64> {
+        if self.notes.len() >= MAX_NOTES {
+            return None;
+        }
+        if let Some(stream) = self.note_paused.pop_first() {
+            return Some(stream);
+        }
         let (any, _) = self.split()?;
         on!(any, it => it.resumed())
+    }
+
+    /// Earliest post-`FIN` grace deadline on outgoing bounded subscriptions.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        if !self.is_open {
+            return None;
+        }
+        on!(&self.parts.get().any, it => it.deadline())
+    }
+
+    /// Outgoing subscription numbers whose post-`FIN` grace deadline elapsed at `now`.
+    pub(crate) fn overdue(&self, now: Instant) -> Vec<u64> {
+        let mut subs = Vec::new();
+        if !self.is_open {
+            return subs;
+        }
+        for of in on!(&self.parts.get().any, it => it.overdue(now)) {
+            match of {
+                Of::Source(sub) | Of::Pull(sub) => subs.push(sub),
+            }
+        }
+        subs
+    }
+
+    /// Fails overdue outgoing bounded subscriptions whose track is currently lent.
+    pub(crate) fn timeout(&mut self, lend: Lend<'_>) {
+        if !self.is_open {
+            return;
+        }
+        let now = lend.now;
+        let Eight { parts, port, notes, spare, subs, .. } = self;
+        let Parts { any, halves } = parts.get_mut();
+        let mut node = Node { lend, notes, halves, spare, subs };
+        on!(any, it => it.timeout(now, &mut node, port));
     }
 
     pub(crate) fn note(&mut self) -> Option<Note> {
@@ -376,8 +430,7 @@ impl Eight {
         }
         self.tidings.remove(&stream);
         self.due.remove(&stream);
-        // It gave back what it had.
-        self.freed();
+        self.preempted = None;
     }
 
     /// Refuses a request that nobody serves yet.
@@ -541,10 +594,10 @@ impl Eight {
         }
     }
 
-    pub(crate) fn pause(&mut self, sub: u64, pause: Pause) {
+    pub(crate) fn pause(&mut self, sub: u64, pause: Pause, now: Instant) {
         let Some((stream, _, _)) = self.streams.get(&sub).copied() else { return };
         if let Some((any, _)) = self.split() {
-            on!(any, it => it.pause(stream, pause));
+            on!(any, it => it.pause(stream, pause, now));
         }
     }
 
@@ -725,6 +778,14 @@ fn loss_of(error: &StreamError) -> Loss {
 }
 
 impl Engine for Node<'_> {
+    fn is_backlogged(&self) -> bool {
+        self.notes.len() >= MAX_NOTES
+    }
+
+    fn now(&self) -> Instant {
+        self.lend.now
+    }
+
     fn slab(&mut self) -> &mut StreamSlab {
         self.lend.slab(self.spare)
     }
@@ -909,4 +970,28 @@ impl Engine for Node<'_> {
 
     /// Nobody here measures anything, which is a fine answer.
     fn probe(&mut self, _stream: u64, _probe: Probe) {}
+}
+
+/// Exercise write-credit routing on both kinds of bidirectional stream in the MIR program.
+pub(crate) fn credit() -> bool {
+    use crate::origin::Origin;
+    use crate::session::{Freed, Session as Host};
+    use moq_wire_lite::stream::MAX_UNSENT;
+
+    let Some(mut origin) = Origin::new(1, 0) else { return false };
+    let Some(mut host) = Host::new(&mut origin, 1, vec![8], false, false, 1, 1) else { return false };
+    host.accept(1);
+    host.accept(5);
+    let Some(eight) = host.wire.eight() else { return false };
+    eight.port.out.write(1, vec![0; MAX_UNSENT]);
+    eight.port.out.write(5, vec![0; MAX_UNSENT]);
+    eight.ids.insert(5, 0);
+    eight.requests.insert(0, 5);
+    host.requests.insert(5, (2, Some(3)));
+    let free = host.wrote(1, MAX_UNSENT);
+    let taken = host.wrote(5, MAX_UNSENT);
+    host.requests.remove(&5);
+    host.leave(&mut origin);
+    host.end();
+    free == Some(Freed::Announce) && taken == Some(Freed::Reader { number: 2, reader: 3 })
 }

@@ -2,7 +2,7 @@
 //!
 //! Only the [governor](crate::governor)'s lock is taken after this one. Only what sets up or moves something writes here, and what sends a frame reads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use kio::clock::Instant;
@@ -46,6 +46,9 @@ pub(crate) enum Whom {
     List(u32),
 }
 
+/// Maximum unpinned track numbers kept alive without an open part or pin, preventing unbounded map growth.
+const MAX_UNPINNED: usize = 64;
+
 /// What a track is known by.
 type Title = (Broadcast, String, Kind);
 
@@ -73,6 +76,8 @@ pub struct Origin {
     changed: BTreeSet<u32>,
     /// How many requests wait to be heard by the track of each number, which has to be made for them if it is gone.
     pins: BTreeMap<u32, usize>,
+    /// Recently allocated numbers that have neither an open part nor a pin, bounded by [`MAX_UNPINNED`].
+    unpinned: VecDeque<u32>,
     next: u32,
 }
 
@@ -142,6 +147,7 @@ impl Origin {
             listening: BTreeMap::new(),
             changed: BTreeSet::new(),
             pins: BTreeMap::new(),
+            unpinned: VecDeque::new(),
             next: 0,
         })
     }
@@ -237,42 +243,72 @@ impl Origin {
 
     /// The number of a track, which stays the same for as long as there is a [`Track`](crate::track::Track) of it. If the last one
     /// is closed before the next is made, that one takes a new number.
+    /// Open it before looking up 64 other unopened tracks or lists. Only the 64 most recently
+    /// requested unpinned numbers are retained across all four lookup methods.
     pub fn number(&mut self, path: &str, identity: &str, track: &str) -> Option<u32> {
         let path = Path::new(path).ok()?;
         let identity: Identity = identity.parse().ok()?;
-        Some(self.numbered(((path, identity), String::from(track), Kind::Groups)))
+        self.numbered_unpinned(((path, identity), String::from(track), Kind::Groups))
     }
 
-    /// The number of a track of whichever broadcast is at this path now.
+    /// As [`number`](Origin::number), for whichever broadcast is at this path now.
     pub fn latest_number(&mut self, path: &str, track: &str) -> Option<u32> {
         let path = Path::new(path).ok()?;
         let identity = self.latest(&path, None)?;
-        Some(self.numbered(((path, identity), String::from(track), Kind::Groups)))
+        self.numbered_unpinned(((path, identity), String::from(track), Kind::Groups))
     }
 
-    /// The number of the list of a broadcast's tracks. The same goes for that and [`List`](crate::list::List).
+    /// As [`number`](Origin::number), for the [`List`](crate::list::List) of a broadcast's tracks.
     pub fn list_number(&mut self, path: &str, identity: &str) -> Option<u32> {
         let path = Path::new(path).ok()?;
         let identity: Identity = identity.parse().ok()?;
-        Some(self.numbered(((path, identity), String::new(), Kind::Lists)))
+        self.numbered_unpinned(((path, identity), String::new(), Kind::Lists))
     }
 
     /// The same for whichever broadcast is at this path now.
     pub fn latest_list_number(&mut self, path: &str) -> Option<u32> {
         let path = Path::new(path).ok()?;
         let identity = self.latest(&path, None)?;
-        Some(self.numbered(((path, identity), String::new(), Kind::Lists)))
+        self.numbered_unpinned(((path, identity), String::new(), Kind::Lists))
     }
 
-    fn numbered(&mut self, title: Title) -> u32 {
-        if let Some(number) = self.numbers.get(&title) {
-            return *number;
+    fn numbered_unpinned(&mut self, title: Title) -> Option<u32> {
+        if let Some(&number) = self.numbers.get(&title) {
+            if self.unpinned.contains(&number) {
+                self.unpinned.retain(|&it| it != number);
+                self.unpinned.push_back(number);
+            }
+            return Some(number);
         }
-        let number = self.next;
-        self.next = number.wrapping_add(1);
-        self.numbers.insert(title.clone(), number);
-        self.titles.insert(number, title);
-        number
+        if self.unpinned.len() >= MAX_UNPINNED {
+            if let Some(old) = self.unpinned.pop_front() {
+                self.retire(old);
+            }
+        }
+        let number = self.numbered(title)?;
+        self.unpinned.push_back(number);
+        Some(number)
+    }
+
+    fn numbered(&mut self, title: Title) -> Option<u32> {
+        if let Some(number) = self.numbers.get(&title) {
+            return Some(*number);
+        }
+        if self.titles.len() > u32::MAX as usize {
+            return None;
+        }
+        let probes = self.titles.len().saturating_add(1);
+        let mut number = self.next;
+        'probe: for _ in 0..probes {
+            if !self.titles.contains_key(&number) {
+                self.next = number.wrapping_add(1);
+                self.numbers.insert(title.clone(), number);
+                self.titles.insert(number, title);
+                return Some(number);
+            }
+            number = number.wrapping_add(1);
+        }
+        None
     }
 
     pub(crate) fn title(&self, number: u32) -> Option<Title> {
@@ -295,6 +331,7 @@ impl Origin {
             return None;
         };
         self.open.insert((number, part));
+        self.unpinned.retain(|&it| it != number);
         Some(Names { broadcast, track })
     }
 
@@ -302,6 +339,7 @@ impl Origin {
     pub(crate) fn pin(&mut self, number: u32) {
         let pins = self.pins.get(&number).copied().unwrap_or(0);
         self.pins.insert(number, pins.saturating_add(1));
+        self.unpinned.retain(|&it| it != number);
     }
 
     pub(crate) fn unpin(&mut self, number: u32) {
@@ -319,6 +357,7 @@ impl Origin {
         if is_open || self.pins.contains_key(&number) {
             return;
         }
+        self.unpinned.retain(|&it| it != number);
         if let Some(title) = self.titles.remove(&number) {
             self.numbers.remove(&title);
         }
@@ -345,6 +384,7 @@ impl Origin {
         }
         let name = self.routes.open(broadcast.0.clone(), broadcast.1.clone())?;
         self.open.insert((number, Part::List));
+        self.unpinned.retain(|&it| it != number);
         Some((broadcast, name))
     }
 
@@ -476,7 +516,7 @@ impl Origin {
             Kind::Times | Kind::Sizes if self.is_direct(&broadcast, peer, Kind::Sizes) => Kind::Sizes,
             _ => Kind::Groups,
         };
-        Ok(self.numbered((broadcast, wanted.track.clone(), kind)))
+        self.numbered((broadcast, wanted.track.clone(), kind)).ok_or(Refusal::Internal)
     }
 
     /// The list that a peer's request is about.
@@ -489,7 +529,7 @@ impl Origin {
             Some(identity) => identity,
             None => self.latest(&path, Some(peer)).ok_or(Refusal::Unroutable)?,
         };
-        Ok(self.numbered(((path, identity), String::new(), Kind::Lists)))
+        self.numbered(((path, identity), String::new(), Kind::Lists)).ok_or(Refusal::Internal)
     }
 
     /// Whether what `peer` asks for comes from a session that can bring this kind.
@@ -547,4 +587,16 @@ impl Origin {
         self.dismissed(permit.id());
         self.routes.end_permit(permit);
     }
+}
+
+/// The program's wraparound case. Keep the counter private to the allocator.
+pub(crate) fn wraps() -> bool {
+    let Some(mut origin) = Origin::new(1, 0) else { return false };
+    let Some(zero) = origin.number("room", "cam", "open") else { return false };
+    origin.pin(zero);
+    let title = origin.title(zero);
+    origin.next = u32::MAX;
+    let last = origin.number("room", "cam", "last");
+    let next = origin.number("room", "cam", "next");
+    last == Some(u32::MAX) && next == Some(1) && origin.title(zero) == title
 }

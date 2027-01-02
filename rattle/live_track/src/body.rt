@@ -7,9 +7,13 @@ use std::collections::VecDeque;
 
 #[derive(Drop)]
 pub struct Body {
+    /// The group's key, for measuring frame timestamps past it.
+    key: u64,
     /// How many frames are gone, or were never here.
     first: u64,
     frames: VecDeque<Frame>,
+    /// Sliding-window maximum over `(frame_index, ts.saturating_sub(key))` for O(1) strictly-increasing offset queries.
+    peaks: VecDeque<(u64, u64)>,
     weight: u64,
     /// What they may weigh, unless there is just one.
     window: u32,
@@ -26,10 +30,10 @@ impl Body {
     }
 
     /// Of a group that starts at this frame here.
-    pub(crate) fn new(first: u64, window: u32) -> Body
+    pub(crate) fn new(key: u64, first: u64, window: u32) -> Body
         ensures { (result.first ≡ first) × (result.frames ≡ []) × (result.window ≡ window) }
     {
-        Body { first, frames: VecDeque::new(), weight: 0, window }
+        Body { key, first, frames: VecDeque::new(), peaks: VecDeque::new(), weight: 0, window }
     }
 
     /// The first frame that is still here.
@@ -63,6 +67,14 @@ impl Body {
         Some(&self.frames[(frame - self.first) as usize])
     }
 
+    /// The offset of the last held frame past `key`, advancing by at least one per frame on ties.
+    /// `None` if no frames are held.
+    pub fn last_offset(&self) -> Option<u64> {
+        let &(index, delta) = self.peaks.front()?;
+        let last = self.next().checked_sub(1)?;
+        Some(delta.saturating_add(last.saturating_sub(index)))
+    }
+
     /// Adds a frame, and lets go of the oldest that are too many.
     pub(crate) fn push(&mut self, frame: Frame, store: &mut StreamSlab)
         requires small { specs.Small frame }
@@ -73,12 +85,18 @@ impl Body {
               (specs.pieces self.new.frames)
         }
     {
+        let index = self.next();
+        let delta = frame.ts.saturating_sub(self.key);
+        push_peak(&mut self.peaks, index, delta);
         self.weight += frame.weight();
         self.frames.push_back(frame);
         'shed: while self.weight > self.window as u64 && self.frames.len() > 1 {
             let Some(oldest) = self.frames.pop_front() else { return };
             self.weight -= oldest.weight();
             self.first += 1;
+            if self.peaks.front().is_some_and(|&(i, _)| i < self.first) {
+                self.peaks.pop_front();
+            }
             oldest.release(store);
         }
     }
@@ -88,12 +106,26 @@ impl Body {
         ensures empty { self.new.frames ≡ [] }
         ensures frees { specs.Frees store.old.slabs (specs.pieces self.old.frames) store.new.slabs }
     {
+        self.peaks.clear();
         'frames: while let Some(frame) = self.frames.pop_front() {
             self.weight -= frame.weight();
             self.first += 1;
             frame.release(store);
         }
     }
+}
+
+/// Updates the monotonic sliding-window maximum deque with `(index, delta)`.
+fn push_peak(peaks: &mut VecDeque<(u64, u64)>, index: u64, delta: u64) {
+    'peaks: for _ in 0..peaks.len() {
+        let Some(&(prev_i, prev_d)) = peaks.back() else { break };
+        if prev_d.saturating_add(index.saturating_sub(prev_i)) <= delta {
+            peaks.pop_back();
+        } else {
+            break;
+        }
+    }
+    peaks.push_back((index, delta));
 }
 
 /// The same, but only when each frame is, in ticks after the group's key.

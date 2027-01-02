@@ -3,7 +3,7 @@
 //! It has the number of the other track of its name. Its lock comes after that one's, and no frame of a group takes it. A session
 //! of moq-lite-05 or -06 has both on one subscription, so there it [rides](Cast::rides) on the other one's.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::slot::{self as room, Slot};
 use std::time::Duration;
 
@@ -149,7 +149,7 @@ struct Parts {
     is_unpaired: bool,
     woken: Vec<Owed>,
     /// Those that have to look again though no datagram came.
-    polled: Vec<usize>,
+    polled: BTreeSet<usize>,
 }
 
 /// It has to be closed, or what it holds leaks.
@@ -207,7 +207,7 @@ impl Parts {
             is_due: false,
             is_unpaired: false,
             woken: Vec::new(),
-            polled: Vec::new(),
+            polled: BTreeSet::new(),
         })
     }
 
@@ -270,13 +270,14 @@ impl Parts {
             }
             None => self.places.push(place),
         }
-        self.polled.push(at);
+        self.polled.insert(at);
         at
     }
 
     fn remove(&mut self, at: usize, origin: &mut Origin) -> Option<(u64, u64)> {
         let Place { who, priority: _, reader: _, seat, over: _ } = self.places.get_mut(at)?.take()?;
         self.free.push(at);
+        self.polled.remove(&at);
         self.is_due = true;
         if let Some(seat) = seat {
             self.live.waiters().leave(seat);
@@ -318,7 +319,9 @@ impl Parts {
 
     fn wake_all(&mut self) {
         'places: for at in 0..self.places.len() {
-            self.polled.push(at);
+            if self.places[at].is_some() {
+                self.polled.insert(at);
+            }
         }
     }
 
@@ -467,7 +470,7 @@ impl Parts {
             };
             if is_meant && !is_served && place.over.is_none() {
                 place.over = Some(Over::Refused(why));
-                self.polled.push(at);
+                self.polled.insert(at);
             }
         }
         if peer.is_none() {
@@ -607,7 +610,11 @@ impl Parts {
         let mut held = None;
         'holds: for at in 0..self.holds.len() {
             if self.holds[at].conn == conn {
-                held = Some(self.holds.remove(at).reader);
+                let hold = self.holds.remove(at);
+                session.views.remove(&hold.stream);
+                let mut reader = hold.reader;
+                reader.max_delay = max_delay;
+                held = Some(reader);
                 break;
             }
         }
@@ -631,7 +638,7 @@ impl Parts {
                         viewer.is_described &= session.wire.ietf().is_none();
                     }
                     self.is_due = true;
-                    self.polled.push(at);
+                    self.polled.insert(at);
                 }
                 _ => self.view(number, session, request, priority, None, false, origin),
             },
@@ -671,7 +678,7 @@ impl Parts {
                     }
                 }
                 self.is_due = true;
-                self.polled.push(at);
+                self.polled.insert(at);
             }
             Aside::Gone { request } => self.gone(session, request, origin),
             Aside::Info { sub, info, ext } => {
@@ -1049,7 +1056,7 @@ impl Cast {
         'woken: for _ in 0..usize::MAX {
             let reader = match parts.woken.pop() {
                 Some(owed) => usize::try_from(owed.settle()).ok()?,
-                None => parts.polled.pop()?,
+                None => parts.polled.pop_first()?,
             };
             match parts.places.get(reader) {
                 Some(Some(Place { who: Who::Here, .. })) => return Some(Wake::Reader(reader)),

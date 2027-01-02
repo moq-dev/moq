@@ -66,10 +66,9 @@ node-impl-RouteNode-report-wakes-preserved known =
 pub decide-impl-RouteNode-penalize-returns {𝓁} : needs.decide-impl-RouteNode-penalize-returns-goal {𝓁}
 decide-impl-RouteNode-penalize-returns known =
     let told = known.wake.ensures in
-    let said = known.report.ensures in
+    let said = known.settle.ensures in
     let id = known.args.broadcast.field-0 in
     let waits = known.args.self.old.waits in
-    let none : waiting known.args.self.new.waits.pending id ≡ [] =
-      ap (λ (pending : _). waiting pending id) said.pending ∙ told.none in
+    let none : waiting known.args.self.new.waits.pending id ≡ [] = said.cleared id told.none in
     inr (none, λ ticket has.
       said.woken ticket (subst⁻¹ (Has ticket) told.told (has-back waits.woken (waiting waits.pending id) has)))

@@ -14,6 +14,9 @@ use route_node::RelayPath;
 
 use crate::lend::Loss;
 
+/// Backlog at which a peer must wait for the host to drain events before reading more messages.
+pub(crate) const MAX_NOTES: usize = 4096;
+
 /// What a verdict on the connection itself is for, rather than one on a token.
 pub(crate) const CONNECTION: u64 = u64::MAX;
 

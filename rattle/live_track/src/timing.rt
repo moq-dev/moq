@@ -229,4 +229,9 @@ impl Timing {
     pub fn stale_at(&self, key: u64, max_delay: Duration) -> Option<Instant> {
         self.ring.stale_at(key, max_delay)
     }
+
+    /// From when on `key` has outlived `max_delay` since any later group arrived, even if `key` is no longer in the ring.
+    pub fn stale_after(&self, key: u64, max_delay: Duration) -> Option<Instant> {
+        self.ring.stale_after(key, max_delay)
+    }
 }

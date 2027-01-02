@@ -273,6 +273,11 @@ impl Coalescer {
         self.inflight.detach_on(waiter, fetch, key, slab);
     }
 
+    /// Peeks the next frame of an in-flight pulled group for `waiter` without advancing its cursor or detaching.
+    pub fn peek_pull_frame<'a>(&'a self, waiter: u64, key: u64) -> PullStep<'a> {
+        self.inflight.peek_frame(waiter, key)
+    }
+
     /// Reads the next frame of an in-flight pulled group for `waiter`.
     pub fn next_pull_frame<'a>(&'a mut self, waiter: u64, key: u64, slab: &mut StreamSlab) -> PullStep<'a> {
         self.inflight.next_frame(waiter, key, slab)

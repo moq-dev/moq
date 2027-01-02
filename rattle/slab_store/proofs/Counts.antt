@@ -196,9 +196,9 @@ pub store-impl-StreamSlab-vacant-invariant_of-self-2 {𝓁} : store-impl-StreamS
 store-impl-StreamSlab-vacant-invariant_of-self-2 known =
     let mid = known.borrow-reuse-2.new.slabs in
     let t = known.in_ok-slab.field-0 in
-    let grown : known.borrow-try_push-2.new ≡ mid ++ [ t ] =
-      grind (known.try_push-2.ensures.value, known.ok.ensures.value, known.in_ok-ok.is) in
+    let grown : known.borrow-try_push.new ≡ mid ++ [ t ] =
+      grind (known.try_push.ensures.value, known.ok.ensures.value, known.in_ok-ok.is) in
     let few : length mid + 1 < 2 ^ 32 = omega (known.len-index.ensures.value, known.if-index.is) in
-    let before = known.ranges-returned-self-2.self-invariant in
+    let before = known.ranges-returned-self-4.self-invariant in
     let counted = one_more mid t known.borrow-reuse-2.new.in_use (known.new-slab.ensures.value t known.in_ok-slab.is).2 few (before.counted, before.few) in
     record { counted = counted.0 ∙ ap in_use (sym grown); few = subst (λ slabs. length slabs < 2 ^ 32) (sym grown) counted.1; }

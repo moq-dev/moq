@@ -195,6 +195,30 @@ impl Ring {
         later_at.checked_add(max_delay)?.checked_add(Duration::from_nanos(1))
     }
 
+    /// When the earliest non-skipped group with key strictly above `key` arrived.
+    pub(crate) fn later_after(&self, key: u64) -> Option<Instant> {
+        let next = key.checked_add(1)?;
+        let start = self.below(next);
+        let mut first: Option<Instant> = None;
+        'later: for at in start..self.heads.len() {
+            let Some(head) = self.heads.get(at) else { break };
+            if head.fate == Fate::Skipped {
+                continue;
+            }
+            first = Some(match first {
+                Some(first) => first.min(head.arrived_at),
+                None => head.arrived_at,
+            });
+        }
+        first
+    }
+
+    /// The first moment at which `key` has outlived `max_delay` since any later group arrived, even if `key` is not in the ring.
+    pub(crate) fn stale_after(&self, key: u64, max_delay: Duration) -> Option<Instant> {
+        let later_at = self.later_after(key)?;
+        later_at.checked_add(max_delay)?.checked_add(Duration::from_nanos(1))
+    }
+
     /// How many groups have a lower key.
     fn below(&self, key: u64) -> usize
         ensures fits { result ≤ length self.now.heads }

@@ -470,13 +470,7 @@ impl Sending {
         now: Instant,
         out: &mut T,
     ) -> Going {
-        // Check Max Delay expiration and live retraction BEFORE flow control or buffered payload pieces,
-        // because stream resets (`OLD` / `SKIP`) do not consume send credit.
-        if let (Some(delay), Some(src)) = (max_delay, source) {
-            if is_expired(self.key, delay, src, now) {
-                return Going::Lost(StreamError::Old);
-            }
-        }
+        // A retraction can reset a stream even when no more payload fits.
         if matches!(self.feed, Feed::Live) && (self.half.is_full(out) || !self.left.is_empty()) {
             if let Some(src) = source {
                 if matches!(src.next_frame(self.key, self.at.next, now, max_delay), Got::Skipped) {
@@ -696,27 +690,16 @@ impl Sending {
 }
 
 /// When `key` has outlived `delay` since a later group arrived at this hop. `None` for the latest group, which never expires.
-fn expires_at(key: u64, delay: Duration, track: &LiveTrack) -> Option<Instant> {
-    if track.frames(key).is_some() {
-        return track.stale_at(key, delay);
+fn expires_at(key: u64, delay: Duration, source: &Source<'_>) -> Option<Instant> {
+    match source {
+        Source::Line(line) => line.track()?.stale_after(key, delay),
+        Source::Timing { track, .. } => track.stale_after(key, delay),
     }
-    // It is below the live ring, so what counts is when the earliest group above it arrived.
-    let later = track.key_from(key.checked_add(1)?)?;
-    track.arrived_at(later)?.checked_add(delay)
 }
 
 /// Whether `key` has outlived `delay` since a later group arrived at this hop. The latest group never expires.
 fn is_expired(key: u64, delay: Duration, source: &Source<'_>, now: Instant) -> bool {
-    match source {
-        Source::Line(line) => {
-            let Some(track) = line.track() else { return false };
-            expires_at(key, delay, track).is_some_and(|at| now >= at)
-        }
-        Source::Timing { track, .. } => match track.stale_at(key, delay) {
-            Some(at) => now >= at,
-            None => false,
-        },
-    }
+    expires_at(key, delay, source).is_some_and(|at| now >= at)
 }
 
 /// A unified subscription of a peer (live, cached, historical, timing, or `Mode::Info`).
@@ -726,6 +709,15 @@ fn is_expired(key: u64, delay: Duration, source: &Source<'_>, now: Instant) -> b
 pub struct Serve {
     permit: Permit,
     work: Work,
+}
+
+/// After the live reader passes a bounded end, keep draining held groups even if grace elapsed
+/// while waiting for stream credit. Only a running grace needs a timer.
+#[derive(Clone, Copy, Drop)]
+enum Stop {
+    Ahead,
+    Waiting(Instant),
+    Elapsed,
 }
 
 struct Work {
@@ -786,8 +778,7 @@ struct Work {
     upgrade_live: Option<u64>,
     /// Set by `attach_live` until we verify whether the newly attached live line starts above `boundary` and needs a gap pull.
     live_gap_pending: bool,
-    /// When the first group at or past bounded `resolved_end` arrived while earlier keys remained unproven.
-    stop_passed_at: Option<Instant>,
+    stop: Stop,
     /// Lowest key `<= resolved_end` above which every key up to `resolved_end` is proven empty by a group's `Prev`.
     stop_proven_floor: Option<u64>,
     ghost few: { length sending ≤ types.serve-MAX_SENDING },
@@ -859,7 +850,7 @@ impl Serve {
             track_ended: None,
             upgrade_live: None,
             live_gap_pending: false,
-            stop_passed_at: None,
+            stop: Stop::Ahead,
             stop_proven_floor: None,
         };
         Serve { permit, work }
@@ -1010,13 +1001,10 @@ impl Serve {
 
     /// When to [step](Serve::next) it again though nothing happens before: a group of its own is too old then, or it no longer
     /// waits for one that comes late.
-    pub fn due(&self, line: &Line) -> Option<Instant> {
+    pub fn deadline(&self, source: Option<Source<'_>>) -> Option<Instant> {
         let work = &self.work;
-        let mut first = match work.stop_passed_at {
-            Some(at) if !work.live_done => Some(at.saturating_add(work.stop_grace())),
-            _ => None,
-        };
-        let Some(track) = line.track() else { return first };
+        let mut first = work.stop_deadline();
+        let Some(src) = source else { return first };
         let mut keys = Vec::new();
         for sending in work.sending.iter() {
             if !sending.is_historical_live {
@@ -1024,13 +1012,20 @@ impl Serve {
             }
         }
         if let Some(ready) = &work.pending_live {
-            keys.push(ready.key);
+            if !ready.is_historical_live {
+                keys.push(ready.key);
+            }
+        }
+        if let Some(ready) = &work.pending_past {
+            if !ready.is_historical_live {
+                keys.push(ready.key);
+            }
         }
         if let Some((id, _)) = &work.parked_live {
             keys.push(id.key());
         }
         for key in keys {
-            let Some(at) = work.max_delay_for(key).and_then(|delay| expires_at(key, delay, track)) else { continue };
+            let Some(at) = work.max_delay_for(key).and_then(|delay| expires_at(key, delay, &src)) else { continue };
             if first.is_none_or(|first| at < first) {
                 first = Some(at);
             }
@@ -1107,7 +1102,7 @@ impl Serve {
             track_ended: _,
             upgrade_live: _,
             live_gap_pending: _,
-            stop_passed_at: _,
+            stop: _,
             stop_proven_floor: _,
         } = work;
         if let Some(streams) = streams {
@@ -1160,7 +1155,7 @@ impl Work {
         self.tail_proven.clear();
         self.tail_unproven = None;
         self.live_gap_pending = false;
-        self.stop_passed_at = None;
+        self.stop = Stop::Ahead;
         self.stop_proven_floor = None;
         if let Some(ready) = self.pending_live.take() {
             ready.release(coalescer, slab);
@@ -1201,6 +1196,13 @@ impl Work {
         match self.resolved_end {
             Some(stop) => self.max_delay_for(stop.saturating_sub(1)).unwrap_or(STOP_GRACE),
             None => STOP_GRACE,
+        }
+    }
+
+    fn stop_deadline(&self) -> Option<Instant> {
+        match self.stop {
+            Stop::Waiting(at) if !self.live_done => Some(at.saturating_add(self.stop_grace())),
+            _ => None,
         }
     }
 
@@ -1288,7 +1290,7 @@ impl Work {
             self.live_done = true;
             return;
         }
-        if self.stop_passed_at.is_some() {
+        if !matches!(self.stop, Stop::Ahead) {
             let proven_floor = self.stop_proven_floor.unwrap_or(stop);
             if self.ledger.is_done(boundary, proven_floor) || self.settled.is_done(boundary, proven_floor) {
                 self.live_done = true;
@@ -1411,8 +1413,8 @@ impl Work {
                 None => cap,
             });
         }
-        if self.stop_passed_at.is_none() {
-            self.stop_passed_at = Some(now);
+        if matches!(self.stop, Stop::Ahead) {
+            self.stop = Stop::Waiting(now);
         }
         self.recheck_live_done();
     }
@@ -1439,6 +1441,53 @@ impl Work {
         Served::Again
     }
 
+    /// Release a stale stream without spending control credit. Its drop waits with the other
+    /// bounded notifications until the subscription stream is writable.
+    fn expire<T: Transport>(&mut self, stock: &mut Stock<'_, '_>, streams: &mut Streams, out: &mut T) -> bool {
+        let Some(source) = stock.source else { return false };
+        if self.max_delay.is_none() || self.live_threshold.is_none() || self.end.is_snapshot() {
+            return false;
+        }
+        let now = stock.desk.now;
+        let live_low = self.live.as_ref().map(|r| r.low());
+        let expired = self.sending.iter().position(|it| !it.is_historical_live && self.expired(it.key, &source, now));
+        if let Some(at) = expired {
+            if let Some(sending) = self.sending.remove(at) {
+                let (half, key, prev, _) = sending.release_data(stock.coalescer, stock.desk.slab);
+                streams.release(half.stream());
+                half.reset(&StreamError::Old, out);
+                self.drop_group(prev, key, Reason::Retryable, live_low);
+                return true;
+            }
+        }
+        for live in [true, false] {
+            let pending = if live { &self.pending_live } else { &self.pending_past };
+            if pending.as_ref().is_some_and(|it| !it.is_historical_live && self.expired(it.key, &source, now)) {
+                let pending = if live { self.pending_live.take() } else { self.pending_past.take() };
+                if let Some(ready) = pending {
+                    let key = ready.key;
+                    let prev = ready.prev;
+                    ready.release(stock.coalescer, stock.desk.slab);
+                    streams.clear_wait_tier(self.id, live);
+                    self.drop_group(prev, key, Reason::Retryable, live_low);
+                    return true;
+                }
+            }
+        }
+        if let Some((id, _)) = self.parked_live {
+            if self.expired(id.key(), &source, now) {
+                self.parked_live = None;
+                self.drop_group(wire_prev(id.prev()), id.key(), Reason::Retryable, live_low);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn expired(&self, key: u64, source: &Source<'_>, now: Instant) -> bool {
+        self.max_delay_for(key).is_some_and(|delay| is_expired(key, delay, source, now))
+    }
+
     fn next<T: Transport>(
         &mut self,
         pass: &Pass<'_>,
@@ -1446,8 +1495,16 @@ impl Work {
         streams: &mut Streams,
         out: &mut T,
     ) -> Served {
+        if self.stop_deadline().is_some_and(|at| stock.desk.now >= at) {
+            self.stop = Stop::Elapsed;
+        }
+        if self.expire(stock, streams, out) {
+            return Served::Again;
+        }
         let Some(half) = &self.half else { return Served::Over };
         if half.is_full(out) || self.waits {
+            // A reader blocked on its own control stream cannot claim shared credit.
+            streams.clear_wait(self.id);
             return Served::Pending;
         }
         if let Some(message) = self.ahead.take() {
@@ -2149,13 +2206,6 @@ impl Work {
         if let Some((id, first)) = self.parked_live {
             let key = id.key();
             let live_low = self.live.as_ref().map(|r| r.low());
-            if let Some(delay) = self.max_delay_for(key) {
-                if is_expired(key, delay, &source, stock.desk.now) {
-                    self.parked_live = None;
-                    self.drop_group(wire_prev(id.prev()), key, Reason::Retryable, live_low);
-                    return Served::Again;
-                }
-            }
             let track = source.track();
             match track.and_then(|t| t.frames(key)) {
                 Some((_, next)) if next >= first => {
@@ -2334,10 +2384,9 @@ impl Work {
                 }
                 // If a group past `stop` arrived earlier and left unproven lower keys, wait until the grace period elapses
                 // (or `LiveTrack`'s ring moves past `stop`) before settling remaining gaps as `Retryable`.
-                if let Some(passed_at) = self.stop_passed_at {
-                    let grace = self.stop_grace();
+                if !matches!(self.stop, Stop::Ahead) {
                     let past_ring = live_low.is_some_and(|low| low >= stop);
-                    if past_ring || stock.desk.now.saturating_duration_since(passed_at) >= grace {
+                    if past_ring || matches!(self.stop, Stop::Elapsed) {
                         let proven_floor = self.stop_proven_floor.unwrap_or(stop);
                         if boundary < proven_floor {
                             self.add_tail_unproven(boundary, proven_floor);
@@ -2451,6 +2500,7 @@ impl Work {
     ) -> bool {
         let cap = if ready.is_live { MAX_SENDING } else { self.past_sending_cap() };
         if self.sending.len().saturating_add(self.unread.len()) >= cap {
+            streams.clear_wait_tier(self.id, ready.is_live);
             self.park_ready(ready, coalescer, slab);
             return false;
         }

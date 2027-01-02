@@ -769,6 +769,10 @@ impl Entry {
 }
 
 impl Engine for Hub {
+    fn now(&self) -> Instant {
+        self.now
+    }
+
     fn slab(&mut self) -> &mut StreamSlab {
         &mut self.slab
     }
@@ -920,6 +924,10 @@ impl Table for Lending<'_> {
 }
 
 impl Engine for Lending<'_> {
+    fn now(&self) -> Instant {
+        self.hub.now
+    }
+
     fn slab(&mut self) -> &mut StreamSlab {
         if self.lent.as_ref().map_or(false, |lent| lent.is_empty()) { &mut self.hub.spare } else { &mut self.hub.slab }
     }
