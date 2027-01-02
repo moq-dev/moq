@@ -1,0 +1,45 @@
+# [M] Add strict decode mode to moq-json/@moq/json and raw UTF-8 decode hook in @moq/json
+
+## Goal
+
+Add an opt-in fail-closed decode-error policy (`strict`) to `moq-json` and `@moq/json` snapshot consumers (failing closed on corrupt frames, invalid deltas, or `max_size` violations while still letting transport group loss rejoin normally), and add a raw UTF-8 decode hook `(bytes: Uint8Array) => T` in `@moq/json` for lossless 64-bit integer decoding that stays compatible with the upcoming `rattle/moq_json` WASM cutover.
+
+Non-goals: breaking default skip-and-log snapshot consumer behavior; threading JavaScript `BigInt` through `@moq/json`'s `merge`, `diff`, `stringify`, or duplicate-key `check` internals; changing wire or RFC 7396 delta formats.
+
+## Plan
+
+Decided 2027-01-02 (afk, /quest-afk): add opt-in `strict` fail-closed mode on `snapshot::Consumer` (leaving transport group loss to normal rejoin) plus a raw UTF-8 decode hook `(bytes: Uint8Array) => T` in `@moq/json` rather than polluting JS `merge`/`diff`/`stringify`/`check` with `BigInt` - keeps `@moq/json`'s JSON core simple and directly compatible with the upcoming `rattle/moq_json` WASM cutover while giving control/fencing tracks lossless `u64` decoding and fail-closed safety (alternatives: full JS `BigInt` + ES2025 `context.source` reviver throughout `@moq/json`, or `strict`-only forcing callers onto string IDs).
+
+### Verified baseline on `main`
+
+- `rs/moq-json/src/snapshot/consumer.rs:19-30,198-226`: `Config` has `max_size` and `subscription`, and `snapshot::Consumer` logs a warning and skips any group whose frame fails to decode, fails to apply a delta, or exceeds `max_size`.
+- `js/json/src/snapshot/consumer.ts:27-30,205-250`: mirrors Rust's skip-and-warn behavior on corrupt frames, duplicate keys, invalid deltas, and `maxSize` violations.
+- `js/json/src/parse.ts:16-26,103-117`: decodes UTF-8 and runs plain `JSON.parse(text)` with colon-count duplicate-key verification, losing precision on 64-bit integers above `2^53 - 1`.
+
+### Implementation steps
+
+1. **Opt-in `strict` mode in `rs/moq-json` and `js/json`:**
+   - Add an additive `strict: bool` (default `false`) option/builder on `moq_json::snapshot::Config` and `@moq/json` `Snapshot.Consumer` props (`strict?: boolean`, default `false`).
+   - When `strict` is enabled, any decode error (invalid UTF-8, malformed JSON, duplicate key, invalid RFC 7396 delta, or `max_size`/`maxSize` violation on either raw frame or reconstructed JSON) immediately fails closed and surfaces an error on the consumer (marking the consumer closed/errored with clean teardown and zero stranded waiters) instead of warning and skipping the group.
+   - Keep transport-level group loss/gaps (e.g. a dropped or evicted group from the network/relay) triggering normal snapshot rejoin even in `strict` mode so transient packet loss does not falsely trip the corrupt-peer guard.
+2. **Raw UTF-8 decode hook `(bytes: Uint8Array) => T` in `@moq/json`:**
+   - Add an additive decode hook (e.g. `decode?: (bytes: Uint8Array) => T`) on `@moq/json` `Snapshot.Consumer` (and `parse`/stream decode surfaces where appropriate) that runs on the reconstructed compact JSON UTF-8 bytes (after RFC 7396 merge/validation or full-snapshot framing) so callers can parse 64-bit integers (`u64::MAX`, `2^53 + 1`, `BigInt`, custom schema parsers) without precision loss and without forcing `BigInt` into internal `merge`/`diff`/`stringify`/`check`.
+   - Ensure RFC 7396 delta reconstruction preserves exact raw integer token text when `decode` is provided (or document/verify how merged snapshots produce lossless UTF-8 bytes ready for the upcoming `rattle/moq_json` WASM core rather than round-tripping through lossy `JSON.parse` -> `JSON.stringify` on `Number`!). Specifically: verify whether delta-applied snapshots would lose precision if merged via JS `JSON.parse` first, and either apply raw-token-preserving delta merge / raw UTF-8 re-serialization or validate that `decode` receives exact unrounded integer digits on both full snapshots and delta updates.
+   - Enforce `maxSize` and duplicate-key / malformed-JSON checks before invoking the hook, and surface hook errors as decode errors (respecting `strict`).
+3. **Verification & negative controls:**
+   - Add negative-control tests in `rs/moq-json` and `js/json`:
+     - With `strict: true`, a corrupt JSON frame, duplicate key, invalid delta, or frame exceeding `max_size` / `maxSize` fails closed immediately (verified to silently skip when `strict: false`).
+     - With `strict: true`, a transport-dropped group still rejoins cleanly on the next valid snapshot group without erroring.
+     - With `@moq/json`'s raw UTF-8 decode hook, values containing `u64::MAX` (`18446744073709551615`) and `2^53 + 1` (`9007199254740993`) round-trip losslessly from a Rust producer (both full snapshot and subsequent delta update), verified to lose precision under default `JSON.parse`.
+   - Update `js/json/api/index.api.md` and docs; run `just api-diff --deny --changed=origin/main`, `just rs fast moq-json`, `just js fast json`, and `just ci`.
+
+Public API: additive (`strict` option on `moq_json::snapshot::Config` and `@moq/json` `Snapshot.Consumer`; raw UTF-8 `decode` hook in `@moq/json`). Wire: none.
+
+## Closes
+
+- [#15262](https://github.com/moq-dev/moq/issues/15262)
+
+## Related
+
+- [Spike Rattle moq-json core](/quest/0.23.x/rattle-moq-json-spike.md) - shares the raw-UTF-8 decode boundary with the upcoming `rattle/moq_json` WASM core
+- [Graduate Hang streaming and MSF/JSON tracks to native Rattle](/quest/0.24/rattle-mux/hang-streaming-and-msf-json.md) - `0.24` Rattle graduation carrying `strict` and raw-bytes decode forward
