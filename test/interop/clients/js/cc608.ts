@@ -168,7 +168,7 @@ try {
 	if (values.tail) checkTail(samples);
 	else checkSamples(samples);
 	// A pause in the captions is a run of starts the publisher skipped, not a loss.
-	const gaps = errors.warnings.filter((warning) => warning.startsWith("skipping missing groups"));
+	const gaps = errors.warnings.filter((warning) => /^skipping (?!slow)\S+ groups:/.test(warning));
 	check(gaps.length === 0, "no caption pause read as a gap", () => gaps.join("\n"));
 	throwPageErrors(errors);
 	console.log(

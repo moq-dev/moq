@@ -6,7 +6,7 @@ use ::hang::catalog::{AudioCodec, VideoCodec};
 use moq_mux::container::flv::Import;
 use std::time::Duration;
 
-const AV1C: [u8; 20] = [
+pub(super) const AV1C: [u8; 20] = [
 	0x81, 0x08, 0x0d, 0x00, 0x0a, 0x0e, 0x00, 0x00, 0x00, 0x42, 0xab, 0xbf, 0xc3, 0x70, 0x08, 0x74, 0x40, 0x40, 0x40,
 	0x49,
 ];
@@ -1497,4 +1497,35 @@ async fn a_zero_stamped_mid_stream_sequence_header_does_not_refuse_import() {
 	assert_eq!(crate::support::media::live_names(&catalog.snapshot()).1.len(), 1);
 	let _finished = importer.finish().unwrap();
 	catalog.finish().unwrap();
+}
+
+/// The sequence header that changes codec declares the new track's start, even
+/// when the first frame arrives later. Zero is an unset start in either epoch.
+#[tokio::test(start_paused = true)]
+async fn sequence_header_timestamp_unwraps_after_coded_wrap() {
+	use crate::support::flv::{AAC_AUDIO_TAG_HEADER, AAC_RAW, AAC_SEQUENCE_HEADER, TAG_AUDIO};
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	let mut data = flv_header(0x04);
+	let header = |asc: [u8; 2]| [AAC_AUDIO_TAG_HEADER, AAC_SEQUENCE_HEADER, asc[0], asc[1]];
+	let sample = [AAC_AUDIO_TAG_HEADER, AAC_RAW, 0xde, 0xad];
+	write_tag(&mut data, TAG_AUDIO, 0, &header(ASC));
+	write_tag(&mut data, TAG_AUDIO, 0xffff_ff00, &sample);
+	write_tag(&mut data, TAG_AUDIO, 0, &header(ASC_48K));
+	write_tag(&mut data, TAG_AUDIO, 0xffff_ff80, &sample);
+	write_tag(&mut data, TAG_AUDIO, 0x100, &header(ASC));
+	write_tag(&mut data, TAG_AUDIO, 0x180, &sample);
+	importer.decode(&data).unwrap();
+	let _finished = importer.finish().unwrap();
+	catalog.finish().unwrap();
+	let changes = crate::support::media::live_snapshots(&consumer).await;
+	let starts: Vec<_> = changes
+		.into_iter()
+		.filter_map(|(at, live)| (live == 1).then_some(at))
+		.collect();
+	assert_eq!(starts[0], 0xffff_ff00);
+	assert!(starts[1] < 0x1_0000_0000, "unset header acquired an epoch: {starts:?}");
+	assert_eq!(starts[2], 0x1_0000_0100);
 }

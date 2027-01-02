@@ -54,6 +54,9 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(cd .. && pwd)/target/ffi}"
 # A source build checks formatting first; the release jobs that pass an input
 # check a build of sources already gated.
 if [[ -z "$archive" && -z "$ffi_dir" ]]; then
+    if [[ "${GITHUB_WORKFLOW:-}" == Queue ]]; then
+        bash ../sh/cpp/in-tree/toolchain.sh
+    fi
     bash ../sh/clang-format.sh --check cpp/moq
 fi
 

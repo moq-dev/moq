@@ -2,9 +2,14 @@ use crate::run;
 use anyhow::{Context, Result, ensure};
 use std::{env, fs, process::Command, sync::Mutex, thread};
 
+/// Fails on a call that mutates the process environment. Git starts a thread per
+/// CPU, which on a large host spend more time on locks than on the search.
+pub(crate) const ENV_MUTATION: &str = r#"rc=0
+git -c grep.threads=8 grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -- 'rs/*.rs' || rc=$?
+[[ $rc == 1 ]] || { echo 'Pass environment down or use test_env::Env' >&2; exit 1; }"#;
+
 #[derive(usage_rs::Subcommands)]
 pub(crate) enum Pool {
-	Check,
 	Test {
 		#[usage(trailing_var_arg, allow_hyphen_values)]
 		args: Vec<String>,
@@ -42,40 +47,33 @@ impl Pool {
 		let budget = worker_budget()?;
 		let default = match &self {
 			Self::Test { .. } => budget.min(16),
-			_ => budget,
+			Self::Lint { .. } => budget,
 		};
 		let limit = caller_limit(default)?;
 		let mut jobs = Vec::new();
 		match self {
-			Self::Check | Self::Test { .. } => {
-				let list = match &self {
-					Self::Test { args } => {
-						ensure!(
-							matches!(args.len(), 1 | 2),
-							"jobs test takes a changed-file list or --all, then an optional group"
-						);
-						tooling_tests(["--list"].into_iter().chain(args[1..].iter().map(String::as_str)))?
-					}
-					_ => fs::read_to_string("sh/gh/check.txt")?,
-				};
+			Self::Test { args } => {
+				ensure!(
+					matches!(args.len(), 1 | 2),
+					"jobs test takes a changed-file list or --all, then an optional group"
+				);
+				let list = tooling_tests(["--list"].into_iter().chain(args[1..].iter().map(String::as_str)))?;
 				let mut lines: Vec<_> = list.lines().collect();
-				if let Self::Test { args } = &self {
-					let files = lines
-						.iter()
-						.flat_map(|line| line.split_whitespace())
-						.filter(|word| word.contains(".test."))
-						.map(|word| word.trim_start_matches("./"))
-						.collect::<Vec<_>>();
-					let selected = tooling_tests([args[0].as_str()].into_iter().chain(files.iter().copied()))?;
-					let picked = selected.lines().collect::<std::collections::HashSet<_>>();
-					eprintln!("gh test: running {} of {} test files", picked.len(), files.len());
-					lines.retain(|line| {
-						line.split_whitespace()
-							.any(|word| picked.contains(word.trim_start_matches("./")))
-					});
-					if lines.is_empty() {
-						return Ok(());
-					}
+				let files = lines
+					.iter()
+					.flat_map(|line| line.split_whitespace())
+					.filter(|word| word.contains(".test."))
+					.map(|word| word.trim_start_matches("./"))
+					.collect::<Vec<_>>();
+				let selected = tooling_tests([args[0].as_str()].into_iter().chain(files.iter().copied()))?;
+				let picked = selected.lines().collect::<std::collections::HashSet<_>>();
+				eprintln!("gh test: running {} of {} test files", picked.len(), files.len());
+				lines.retain(|line| {
+					line.split_whitespace()
+						.any(|word| picked.contains(word.trim_start_matches("./")))
+				});
+				if lines.is_empty() {
+					return Ok(());
 				}
 				for line in lines {
 					let mut words = line.split_whitespace();
@@ -113,11 +111,7 @@ impl Pool {
 				};
 				lint("python3 sh/rs/stats-docs.py");
 				lint("python3 sh/protocol-registry.py");
-				lint(
-					r#"rc=0
-git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -- 'rs/*.rs' || rc=$?
-[[ $rc == 1 ]] || { echo 'Pass environment down or use test_env::Env' >&2; exit 1; }"#,
-				);
+				lint(ENV_MUTATION);
 				if strict || touches(&[".rustfmt.toml", "rust-toolchain.toml", "flake.lock"]) {
 					lint("cargo fmt --all --check");
 				} else if changed.is_some() {

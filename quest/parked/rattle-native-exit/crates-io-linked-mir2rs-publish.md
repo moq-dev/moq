@@ -17,8 +17,9 @@ Decided 2027-01-01 (maintainer, `/quest-plan` full off-Rust Rattle/snek roadmap)
    - Adopt `kixel-ai/snek#945` in `snek release` (`release-rs.yml`, preserving `environment: publish` OIDC) so crates with no hand-written Rust shell publish directly from `rattle/` without checked-in `rs/` boilerplate (retaining only genuinely Rust-facing thin adapters like `moq-tokio` if still needed).
 2. **Retire Rust harness & monorepo crates:**
    - Move `rs/moq-net-tests`, `rs/test-env`, `rs/moq-interop`, and `rs/xtask` coverage onto native Rattle test/bench runners (`kixel-ai/snek#936`), `snek fuzz` (`kixel-ai/snek#958`), and a minimal external-consumer `crates.io` Rust smoke harness (`test/interop/clients/rs/`).
+   - Decided 2027-01-02 (maintainer, 24h PR audit `/quest-plan`): ✅ retire the former `quest/0.24/strict-tests/` epic (2026-12-22 Vango `vango test` rewrite of ~472 Rust tests across `cli`/`media`/`relay`/`tokio`/`uring`) because the committed full zero-Rust Rattle/snek exit extracts `moq-uring` to `moq-dev/kuic` and replaces those Rust suites with native Rattle tests under `kixel-ai/snek#936` here; any remaining deterministic-clock rules stay in `quest/0.22.0/test-flakes-16/README.md` (and `kixel-ai/rust2`'s recipe switch no longer waits on a Rust `strict-tests` sweep in `moq-dev/moq`).
    - Delete `rs/workspace-hack`, `rs/workspace-features`, `rs/xtask`, `rs/test-env`, `rs/moq-net-tests`, and `rs/moq-interop` once no remaining Cargo crate requires them, updating `quest.toml`, `sh/dispatch.d/`, and `justfile`.
-3. **Verify:** Run `snek prove --check`, `snek upload --check`, `snek release plan`, `snek rs verify-package` across every published crate, `just test interop --all`, and `just ci`.
+3. **Verify:** Run `snek prove --check`, `snek upload --check`, `snek release plan`, `snek rs verify-package` across every published crate, `just test interop --changed origin/main`, and `just ci`.
 
 Public API: none (published `crates.io` crates remain compatible and offline-buildable). Wire: none.
 
@@ -30,7 +31,7 @@ Public API: none (published `crates.io` crates remain compatible and offline-bui
 
 - kixel-ai/snek: land pure-Rattle `crates.io` publishing without a Cargo workspace (`#945`), cross-crate `mir2rs` dependency linking (`#960`), native Rattle test/bench runner (`#936`), and `snek fuzz` (`#958`). Check that `#936`, `#945`, `#958`, and `#960` are closed and published in the pinned `snek` release.
 
-## Related
+## Required
 
 - [Adopt snek release to replace release-plz](/quest/0.23.x/snek-release/README.md) - prerequisite `snek release` adoption
 - [Shrink rs/moq-tokio to a thin optional crates.io Rust-Tokio adapter](/quest/0.24/rattle-relay-and-client-cores/moq-tokio-thin-adapter.md) - thin Rust-Tokio adapter kept for external Tokio consumers

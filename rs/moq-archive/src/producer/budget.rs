@@ -274,12 +274,6 @@ impl Share {
 			ticket,
 		}
 	}
-
-	/// Wait in line for `bytes`, as [`claim`](Self::claim) does.
-	pub(super) async fn charge(&self, bytes: usize) -> Charge {
-		let mut claim = self.claim(bytes);
-		kio::wait(|waiter| claim.poll(waiter)).await
-	}
 }
 
 /// A place in line for room, given up when dropped.
@@ -292,8 +286,13 @@ pub(super) struct Claim {
 }
 
 impl Claim {
-	pub(super) fn bytes(&self) -> usize {
-		self.bytes
+	/// Keep a frame's place until its size changes. A ticket can already own its
+	/// bytes before the next poll, so release it before requesting another.
+	pub(super) fn for_frame(slot: &mut Option<Self>, bytes: usize, request: impl FnOnce(usize) -> Self) -> &mut Self {
+		if slot.as_ref().is_some_and(|claim| claim.bytes != bytes) {
+			*slot = None;
+		}
+		slot.get_or_insert_with(|| request(bytes))
 	}
 
 	/// The charge, once it is admitted. A claim admitted but not polled since holds its bytes.

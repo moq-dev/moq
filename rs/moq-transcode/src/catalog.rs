@@ -1,7 +1,7 @@
 //! Derivative catalog construction: pick the source rendition, size the ladder
 //! against it, and fill the output catalog with rung + passthrough entries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use hang::catalog::{AV1, Container, Video, VideoCodec, VideoConfig};
 use moq_net::path::Relative;
@@ -23,8 +23,8 @@ pub(crate) struct Resolved {
 	pub size: moq_video::Size,
 	/// The bitrate it encodes at: the configured one, or less under a [`Cap`].
 	pub bitrate: moq_net::bandwidth::Rate,
-	/// The ceiling that [`Cap`] held the rung under, which the next resolve keeps while it fits.
-	pub ceiling: Option<moq_net::bandwidth::Rate>,
+	/// Per-codec scale held across catalog updates.
+	pub cap: Option<Cap>,
 	/// The codec the rung encodes.
 	pub codec: moq_video::encode::Codec,
 	/// The output frame rate: the source's, divided by the [`cadence`](Self::cadence).
@@ -61,7 +61,7 @@ impl Resolved {
 		self.short_side == other.short_side
 			&& self.size == other.size
 			&& self.bitrate == other.bitrate
-			&& self.ceiling == other.ceiling
+			&& self.cap == other.cap
 			&& self.codec == other.codec
 			&& self.framerate == other.framerate
 			&& self.cadence == other.cadence
@@ -149,16 +149,34 @@ pub(crate) fn paces(rung: &Resolved, interval: Option<std::time::Duration>) -> b
 	span >= u128::from(divisor.get()) * u128::from(source.denominator()) * 1_000_000_000
 }
 
+fn progressive(deinterlace: Deinterlace, source: &VideoConfig) -> bool {
+	deinterlace == Deinterlace::Always || (source.interlaced && deinterlace == Deinterlace::Auto)
+}
+
 /// Whether a serving `rung` still encodes what it advertises from `source`, the rendition it
 /// decodes, under `context`: it is no larger than the source's known size, so it never upscales,
 /// a smaller one still undercuts the source's known bitrate, the source's groups still span a
 /// capped rung's divisor, and its cadence is still the one the source's current rate gives. Checked on every snapshot before any resolve, which a failed probe
 /// can abandon, so a rung never outlives the snapshot that broke it.
-pub(crate) fn holds(ladder: &Ladder, rung: &Resolved, source: &VideoConfig, context: &Context) -> bool {
+pub(crate) fn holds(
+	ladder: &Ladder,
+	deinterlace: Deinterlace,
+	rung: &Resolved,
+	source: &VideoConfig,
+	context: &Context,
+) -> bool {
 	let upscales = dimensions(source)
 		.is_some_and(|(width, height)| u64::from(rung.size.width) > width || u64::from(rung.size.height) > height);
-	let smaller = dimensions(source).is_some_and(|(width, height)| u64::from(rung.short_side) < width.min(height));
-	let costlier = smaller && !rung.fallback && source.bitrate.is_some_and(|rate| rung.bitrate.as_bps() >= rate);
+	let costlier = !rung.fallback
+		&& dimensions(source)
+			.zip(source.bitrate)
+			.is_some_and(|((width, height), rate)| {
+				if u64::from(rung.short_side) == width.min(height) {
+					!progressive(deinterlace, source) && rung.bitrate.as_bps() > rate
+				} else {
+					rung.bitrate.as_bps() >= rate
+				}
+			});
 	if upscales || costlier || !paces(rung, context.interval) {
 		return false;
 	}
@@ -470,7 +488,14 @@ pub(crate) fn resolve_rungs_with_fallback(
 	source_name: &str,
 	source: &VideoConfig,
 ) -> Result<Vec<Resolved>, Error> {
-	let resolved = resolve_configured(ladder, deinterlace, codec_fallback, source_name, source, None)?;
+	let resolved = resolve_configured(
+		ladder,
+		deinterlace,
+		codec_fallback,
+		source_name,
+		source,
+		&HashMap::new(),
+	)?;
 	Ok(resolved.into_iter().filter_map(|(_, rung)| rung.ok()).collect())
 }
 
@@ -507,12 +532,19 @@ const MIN_CAPPED: u64 = 32_000;
 /// the source is picked over it, and an HLS ladder runs backwards. Every smaller rung is scaled by
 /// one factor instead, which keeps their order and relative spacing, and puts the costliest at the
 /// `ceiling`.
-#[derive(Clone, Copy, Debug)]
-struct Cap {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cap {
 	/// What the costliest smaller rung encodes at, below the source's bitrate.
 	ceiling: u64,
 	/// What it is configured at.
 	top: u64,
+}
+
+pub(crate) fn held<'a>(rungs: impl IntoIterator<Item = &'a Resolved>) -> HashMap<moq_video::encode::Codec, Cap> {
+	rungs
+		.into_iter()
+		.filter_map(|rung| Some((rung.codec, rung.cap?)))
+		.collect()
 }
 
 impl Cap {
@@ -522,12 +554,12 @@ impl Cap {
 	/// A new bitrate is a new rung under a new name, so the ceiling moves in steps rather than with
 	/// the source. The one `held` stays until the source falls to it or passes twice it, past
 	/// the next step, so a source drifting across a step renames the rungs at most once.
-	fn new(source: u64, top: u64, held: Option<u64>) -> Option<Self> {
-		let held = held.filter(|held| *held < source && source <= held.saturating_mul(2));
-		let ceiling = match held {
-			Some(held) => held,
+	fn new(source: u64, top: u64, held: Option<Self>) -> Option<Self> {
+		let held = held.filter(|cap| cap.ceiling < source && source <= cap.ceiling.saturating_mul(2));
+		let (ceiling, top) = match held {
+			Some(cap) => (cap.ceiling, top.max(cap.top)),
 			None if top < source => return None,
-			None => step(source),
+			None => (step(source), top),
 		};
 		(ceiling < top).then_some(Self { ceiling, top })
 	}
@@ -558,14 +590,14 @@ pub(crate) type Configured<'a> = (&'a Rung, Result<Resolved, Withheld>);
 /// Rungs the source has no room for are absent. [`Withheld::ShortGroups`] is left to the caller,
 /// which knows the source's groups.
 ///
-/// `held` is the [ceiling](Resolved::ceiling) the ladder is published under, if any.
+/// `held` retains each codec's configured top and cap ceiling from the ladder previously served.
 pub(crate) fn resolve_configured<'a>(
 	ladder: &'a Ladder,
 	deinterlace: Deinterlace,
 	codec_fallback: bool,
 	source_name: &str,
 	source: &VideoConfig,
-	held: Option<moq_net::bandwidth::Rate>,
+	held: &HashMap<moq_video::encode::Codec, Cap>,
 ) -> Result<Vec<Configured<'a>>, Error> {
 	let Some((source_width, source_height)) = dimensions(source) else {
 		return Err(Error::SourceDimensions(source_name.to_string()));
@@ -580,7 +612,7 @@ pub(crate) fn resolve_configured<'a>(
 	let color = moq_video::Color::from_catalog(source);
 
 	let source_side = source_width.min(source_height);
-	let progressive = deinterlace == Deinterlace::Always || (source.interlaced && deinterlace == Deinterlace::Auto);
+	let progressive = progressive(deinterlace, source);
 
 	let mut fits = Vec::new();
 	for rung in ladder.rungs() {
@@ -605,22 +637,25 @@ pub(crate) fn resolve_configured<'a>(
 		fits.push((rung, size, fallback, side < source_side && !fallback));
 	}
 
-	let top = fits
-		.iter()
-		.filter(|(.., capped)| *capped)
-		.map(|(rung, ..)| rung.bitrate.as_bps())
-		.max();
-	let cap = source
-		.bitrate
-		.zip(top)
-		.and_then(|(source, top)| Cap::new(source, top, held.map(|held| held.as_bps())));
+	let mut tops: HashMap<moq_video::encode::Codec, u64> = HashMap::new();
+	for (rung, _, _fallback, capped) in &fits {
+		if *capped {
+			tops.entry(rung.output_codec())
+				.and_modify(|top| *top = (*top).max(rung.bitrate.as_bps()))
+				.or_insert(rung.bitrate.as_bps());
+		}
+	}
 
 	let mut resolved: Vec<(u64, Configured<'a>)> = Vec::new();
 	// The cheapest bitrate the next rung may take, per codec.
-	let mut floors = std::collections::HashMap::new();
+	let mut floors = HashMap::new();
 	for (rung, size, fallback, capped) in fits {
 		let codec = rung.output_codec();
-		let cap = cap.filter(|_| capped);
+		let cap = source
+			.bitrate
+			.zip(tops.get(&codec).copied())
+			.and_then(|(source, top)| Cap::new(source, top, held.get(&codec).copied()))
+			.filter(|_| capped);
 		let bitrate = cap.map_or(rung.bitrate.as_bps(), |cap| cap.apply(rung.bitrate.as_bps()));
 		if let Some(cap) = cap {
 			// Too little to encode, or rounded onto the rung below.
@@ -651,7 +686,7 @@ pub(crate) fn resolve_configured<'a>(
 					short_side: rung.short_side,
 					size,
 					bitrate: moq_net::bandwidth::Rate::from_bps(bitrate),
-					ceiling: cap.map(|cap| moq_net::bandwidth::Rate::from_bps(cap.ceiling)),
+					cap,
 					codec,
 					framerate,
 					cadence,

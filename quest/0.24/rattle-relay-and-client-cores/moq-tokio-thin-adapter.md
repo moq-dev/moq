@@ -18,12 +18,9 @@ Decided 2027-01-01 (maintainer, `/quest-plan` full off-Rust Rattle/snek roadmap)
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: land `quest/0.24/extract-kuic-repo/` (`moq-dev/moq#15199`) extracting `kuic-tokio`, `web-transport-kuic`, and `kuic-crypto` into `moq-dev/kuic` and cutting `moq-dev/moq` over to them. Check that `rs/moq-tokio/src/quic/` no longer owns the extracted `kuic-tokio` driver on `main`.
-
 ## Required
 
+- [Cut moq-dev/moq over to published moq-dev/kuic crates and npm packages](/quest/0.24/extract-kuic-repo/cutover-moq-to-published-kuic.md) - extracts `kuic-tokio`, `web-transport-kuic`, and `kuic-crypto` into `moq-dev/kuic`
 - [Graduate moq_reconnect and dialer/failover cores from kixel-ai/snek into native Rattle](/quest/0.24/rattle-relay-and-client-cores/reconnect-and-dialer.md) - removes hand-written Rust reconnect/failover/dialer state machines from `rs/moq-tokio`
 - [Replace tungstenite with a native Rattle sans-IO RFC 6455 framer in qmux](/quest/0.24/stream-transports/ws-sansio-framer.md) - removes `tungstenite` and Rust WS framing from `rs/moq-tokio`
 

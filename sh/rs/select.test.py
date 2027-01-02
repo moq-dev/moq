@@ -1,5 +1,6 @@
 """Verify Rust selection and test target boundaries."""
 
+import functools
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,17 +24,62 @@ DEVICE_FEATURES = (
 )
 
 
+def live(test):
+    """Marks a test that a Rust-only diff can break; see SelectTest."""
+    test.live = True
+    return test
+
+
+def once(function):
+    """Runs the function once for every test, whichever thread asks first."""
+    lock, cached = threading.Lock(), functools.cache(function)
+
+    @functools.wraps(function)
+    def call():
+        with lock:
+            return cached()
+
+    return call
+
+
+@once
+def cargo_metadata():
+    return subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"], cwd=ROOT, text=True
+    )
+
+
+@once
+def reads():
+    return subprocess.check_output(["bash", "sh/rs/reads.sh"], cwd=ROOT, text=True)
+
+
+@once
+def snapshot():
+    """A PATH directory whose `cargo metadata` and `bash sh/rs/reads.sh` print this checkout's answers
+    from one real run, since sh/rs/select.sh asks for both every time. Anything else runs the real tool."""
+    directory = tempfile.TemporaryDirectory()
+    root = Path(directory.name)
+    # A Cargo shim, such as mbx's, looks for the next cargo on PATH and would find this one.
+    outside = f"PATH='{os.environ['PATH']}' "
+    for tool, command, text, path in (
+        ("cargo", "metadata --locked --format-version 1 --no-deps", cargo_metadata(), outside),
+        ("bash", "sh/rs/reads.sh", reads(), ""),
+    ):
+        (root / f"{tool}.out").write_text(text)
+        stub = root / tool
+        stub.write_text(
+            f'#!/bin/sh\n[ "$*" != "{command}" ] || exec cat "{root}/{tool}.out"\n'
+            f'{path}exec "{shutil.which(tool)}" "$@"\n'
+        )
+        stub.chmod(0o755)
+    # The caller holds the directory, which goes with the process.
+    return directory
+
+
 def target_features(which="tests"):
     """Every `required-features` of workspace targets matching `which` (`tests` or `benches-examples`)."""
-    metadata = json.loads(
-        subprocess.run(
-            ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"],
-            cwd=ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-    )
+    metadata = json.loads(cargo_metadata())
     return sorted(
         {
             f"{package['name']}/{feature}"
@@ -44,6 +91,7 @@ def target_features(which="tests"):
     )
 
 
+@once
 def dispatch_scope():
     """The rs module's impact pattern, as sh/dispatch.d/rust.sh registers it."""
     return re.search(r"^module rs '([^']*)'", (ROOT / "sh/dispatch.d/rust.sh").read_text(), re.M).group(1)
@@ -51,8 +99,7 @@ def dispatch_scope():
 
 def rust_reads():
     """Each `(crate directory, glob, file:line)` a Rust source reads outside its crate, from sh/rs/reads.sh."""
-    listed = subprocess.run(["bash", "sh/rs/reads.sh"], cwd=ROOT, check=True, capture_output=True, text=True)
-    return [tuple(line.split(" ", 2)) for line in listed.stdout.splitlines()]
+    return [tuple(line.split(" ", 2)) for line in reads().splitlines()]
 
 
 def read_probes(glob):
@@ -81,8 +128,8 @@ def test_calls(calls, kuic_many=False):
 
 class SelectTest(unittest.TestCase):
     # A Rust-only diff skips this suite. A test that such a diff can break, because it
-    # expects something of what the sources under rs/ read, name, or declare, also gets a
-    # line in sh/gh/check.txt, which runs on every diff.
+    # expects something of what the sources under rs/ read, name, or declare, is @live:
+    # `just gh check` runs those, alone under --live, on every diff that touches Rust.
 
     def test_the_workspace_never_resolves_libfuzzer(self):
         # libFuzzer needs nightly and sanitizer flags, so the harness lives in fuzz/'s own
@@ -138,7 +185,7 @@ class SelectTest(unittest.TestCase):
             env = dict(
                 os.environ,
                 LOCAL_SUPERVISED="1",
-                PATH=f"{scratch}:{os.environ['PATH']}",
+                PATH=f"{scratch}:{snapshot().name}:{os.environ['PATH']}",
                 SELECT_CALLS=str(calls),
                 BASH_ENV=os.devnull,
                 GITHUB_ACTIONS=str(github_actions).lower(),
@@ -154,8 +201,12 @@ class SelectTest(unittest.TestCase):
                 env.update(CHANGED_BASE="HEAD", LOCK_SEEDS="".join(f"{seed}\n" for seed in lock_seeds))
             if strict:
                 env["CI_STRICT"] = "1"
+            # Exercise the same public recipe the isolated shard and full gate use.
+            command = ["bash", "sh/rs/select.sh", action, str(changed)]
+            if action == "minimal":
+                command = [shutil.which("just"), "rs", "minimal", "--all" if paths == ("--all",) else str(changed)]
             subprocess.run(
-                ["bash", "sh/rs/select.sh", action, str(changed)],
+                command,
                 cwd=ROOT,
                 env=env,
                 check=True,
@@ -202,7 +253,7 @@ class SelectTest(unittest.TestCase):
             scratch = Path(directory)
             changed = scratch / "changed"
             changed.write_text(path + "\n")
-            env = dict(os.environ)
+            env = dict(os.environ, PATH=f"{snapshot().name}:{os.environ['PATH']}")
             env.pop("CHANGED_BASE", None)
             if lock_seeds is not None:
                 python = scratch / "python3"
@@ -330,8 +381,23 @@ class SelectTest(unittest.TestCase):
             return set(names)
 
         self.assertEqual(checked("rs/moq-webrtc/src/lib.rs") & {"moq-webrtc", "moq-hls"}, {"moq-webrtc"})
-        everything = checked("rs/justfile")
-        # Those Nightly's Features checks alone, and the ones a default feature gates.
+        everything = checked("--all")
+        self.assertEqual(checked("rs/justfile"), everything)
+        # Compare both passes with the full library inventory, including crates
+        # outside the fixed list that Nightly also lints and documents.
+        packages = json.loads(
+            subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT)
+        )["packages"]
+        self.assertEqual(
+            everything,
+            {
+                package["name"]
+                for package in packages
+                if package["features"]
+                and package["name"] != "workspace-features"
+                and any(set(target["kind"]) & {"lib", "rlib", "cdylib", "staticlib"} for target in package["targets"])
+            },
+        )
         shard = re.search(r"for crate in (.*); do", (ROOT / "rs/justfile").read_text()).group(1).split()
         self.assertIn("moq-hls", shard)
         self.assertLessEqual({*shard, "qmux", "moq-rtmp", "moq-tokio", "moq-webrtc"}, everything)
@@ -503,6 +569,8 @@ class SelectTest(unittest.TestCase):
         nightly = subprocess.run(
             ["just", "--show", "rs::features"], cwd=ROOT, check=True, capture_output=True, text=True
         ).stdout
+        isolated = nightly.split("isolated)", 1)[1].split(";;", 1)[0]
+        self.assertIn("run just rs minimal --all\n", isolated)
         recipes = ("net-fuzz", "media-defaults", "wasm")
         for recipe in recipes:
             self.assertIn(f"run just rs {recipe}\n", nightly)
@@ -516,6 +584,7 @@ class SelectTest(unittest.TestCase):
         # Only the features they isolate read net-tree.sh, so an edit to it builds nothing here.
         self.assertEqual(self.selected("sh/rs/net-tree.sh", strict=True), [])
 
+    @live
     def test_the_cross_lint_builds_no_wasi_target(self):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
@@ -537,7 +606,7 @@ class SelectTest(unittest.TestCase):
             env = dict(
                 os.environ,
                 LOCAL_SUPERVISED="1",
-                PATH=f"{scratch}:{os.environ['PATH']}",
+                PATH=f"{scratch}:{snapshot().name}:{os.environ['PATH']}",
                 BASH_ENV=os.devnull,
                 CARGO_TARGET_DIR=str(scratch / "target"),
                 CI_STRICT="1",
@@ -562,9 +631,14 @@ class SelectTest(unittest.TestCase):
             for crate in ("qmux", "moq-stats", "moq-net", "hang", "moq-json", "moq-msf"):
                 self.assertIn(f"rs/{crate}/Cargo.toml", calls.read_text())
 
+    @live
     def test_workspace_feature_map_is_generated(self):
         result = subprocess.run(
-            ["python3", "sh/rs/workspace-features.py", "--check"], cwd=ROOT, capture_output=True, text=True
+            ["python3", "sh/rs/workspace-features.py", "--check"],
+            cwd=ROOT,
+            env=dict(os.environ, PATH=f"{snapshot().name}:{os.environ['PATH']}"),
+            capture_output=True,
+            text=True,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -594,6 +668,7 @@ class SelectTest(unittest.TestCase):
         (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
         self.assertIn("moq-gst", call.split(" -E ", 1)[0])
 
+    @live
     def test_sweep_reuses_the_test_build_and_probes_both_schedules(self):
         path = "rs/moq-relay/tests/integration/drain.rs"
         (normal,) = test_calls(self.selected(path, action="test"))
@@ -633,6 +708,7 @@ class SelectTest(unittest.TestCase):
         build = next(call for call in calls if call.startswith("rs check-test "))
         self.assertIn(build.replace("rs check-test ", "rs test --no-tests=pass ") + kuic, calls)
 
+    @live
     def test_the_cross_lint_keeps_the_crates_that_name_a_platform(self):
         def cross(strict):
             with tempfile.TemporaryDirectory() as directory:
@@ -646,7 +722,7 @@ class SelectTest(unittest.TestCase):
                 env = dict(
                     os.environ,
                     LOCAL_SUPERVISED="1",
-                    PATH=f"{scratch}:{os.environ['PATH']}",
+                    PATH=f"{scratch}:{snapshot().name}:{os.environ['PATH']}",
                     BASH_ENV=os.devnull,
                     CARGO_TARGET_DIR=str(scratch / "target"),
                     CARGO_BUILD_JOBS="",
@@ -844,6 +920,7 @@ class SelectTest(unittest.TestCase):
                     )
         self.assertEqual(self.selected("test/interop/compat/container.rs"), [])
 
+    @live
     def test_a_read_selects_its_reader(self):
         for path, crate in (
             # A new relay config, the shape of moq-dev/moq#8459.
@@ -869,8 +946,9 @@ class SelectTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.selected(path), [])
 
+    @live
     def test_dispatch_scope_covers_rust_reads(self):
-        # `just gh check` runs this on every diff, so a new read outside rs/
+        # `just gh check` runs this on every Rust diff, so a new read outside rs/
         # fails before its file's next change skips the test that reads it.
         scope = dispatch_scope()
         reads = rust_reads()
@@ -888,6 +966,14 @@ class SelectTest(unittest.TestCase):
                         scope,
                         f"{crate} reads {glob} at {source}, which sh/dispatch.d/rust.sh's rs scope misses{hint}",
                     )
+        # Test memos share strict and non-strict runs only when none of the
+        # selected crates read CI_STRICT.
+        script = (ROOT / "sh/rs/select.sh").read_text()
+        registered = re.search(r"if wants '\(([^']+)\)'; then echo strict;", script).group(1)
+        files = subprocess.check_output(
+            ["git", "grep", "--untracked", "-l", "CI_STRICT", "--", "rs/*.rs"], cwd=ROOT, text=True
+        )
+        self.assertEqual(set(registered.split("|")), {path.split("/")[1] for path in files.splitlines()})
         # The lister still finds the read behind moq-dev/moq#8459.
         self.assertIn(("rs/moq-relay", "test/**/*.toml"), [(crate, glob) for crate, glob, _ in reads])
 
@@ -996,6 +1082,7 @@ class SelectTest(unittest.TestCase):
             with self.subTest(directory=directory):
                 self.assertRegex(f"{directory}/added.rs", scope)
 
+    @live
     def test_a_bench_selects_only_its_crate(self):
         bench = "rs/moq-stats/benches/producer_tick.rs"
         calls = self.selected(bench)
@@ -1028,6 +1115,7 @@ class SelectTest(unittest.TestCase):
                 calls = self.selected("Cargo.lock", action="test", lock_seeds=seeds)
                 self.assertTrue(any(call.split()[:3] == ["rs", "test", "--workspace"] for call in calls), calls)
 
+    @live
     def test_a_target_change_selects_only_its_crate(self):
         # No crate depends on another's tests or examples, so their changes stop there.
         for path, crate in (
@@ -1058,6 +1146,7 @@ class SelectTest(unittest.TestCase):
         self.assertIn("kio-macros", self.selected_crates("rs/kio/macros/src/sim_test.rs"))
         self.assertIn("kio", self.selected_crates("rs/kio/macros/src/sim_test.rs"))
 
+    @live
     def test_an_unread_proof_or_doc_selects_nothing(self):
         # Nothing builds or reads these, the shape of moq-dev/moq#10253.
         for path in (
@@ -1075,12 +1164,14 @@ class SelectTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w") as changed:
             changed.write("rs/kixel-net/verify/warm/WarmSettle.tla\n")
             changed.flush()
-            env = dict(os.environ, LOCAL_SUPERVISED="1", BASH_ENV=os.devnull, CI_STRICT="1")
+            path = f"{snapshot().name}:{os.environ['PATH']}"
+            env = dict(os.environ, PATH=path, LOCAL_SUPERVISED="1", BASH_ENV=os.devnull, CI_STRICT="1")
             report = subprocess.check_output(
                 ["bash", "sh/rs/select.sh", "cross", changed.name], cwd=ROOT, env=env, text=True
             )
         self.assertEqual(report, "rs: no crates affected; skipping.\n")
 
+    @live
     def test_a_proof_or_doc_selects_only_its_readers(self):
         # A proof beside a source leaves the source's selection alone.
         source = "rs/moq-stats/src/lib.rs"
@@ -1098,22 +1189,27 @@ class SelectTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue({"moq-net", "moq-relay"} <= self.selected_crates(path))
 
+    @live
     def test_library_test_modules_are_test_only(self):
         # sh/rs/select.sh stops a read from a `test` or `tests` module at its crate.
         declared = 0
         for source in (ROOT / "rs").glob("**/src/**/*.rs"):
             text = source.read_text()
+            if "mod test" not in text:
+                continue
             for module in re.finditer(r"((?:^\s*#\[.*\]\n)*)^\s*(?:pub(?:\(.*?\))? )?mod tests?;", text, re.M):
                 declared += 1
                 with self.subTest(source=source.relative_to(ROOT), line=text[: module.end()].count("\n") + 1):
                     self.assertRegex(module[1], r"#\[cfg\((all\()?test\b")
         self.assertGreater(declared, 0)
 
+    @live
     def test_shared_resume_regressions_select_net(self):
         path = "vectors/resume-model/regressions.json"
         self.assertRegex(path, dispatch_scope())
         self.assertIn("moq-net", self.selected_crates(path))
 
+    @live
     def test_shared_json_regressions_select_the_codec(self):
         for codec in ("snapshot", "window"):
             path = f"vectors/json/{codec}-regressions.json"
@@ -1127,6 +1223,7 @@ class SelectTest(unittest.TestCase):
         self.assertTrue({"kuic-sock", "moq-auth"} <= self.selected_crates("fuzz/Cargo.toml"))
         self.assertRegex("fuzz/fuzz_targets/moq-net/lite.rs", dispatch_scope())
 
+    @live
     def test_a_nested_crate_owns_its_files(self):
         # kio-macros sits at rs/kio/macros, inside kio's directory.
         self.assertTrue({"kio-macros", "kio", "moq-net"} <= self.selected_crates("rs/kio/macros/src/lib.rs"))
@@ -1567,4 +1664,8 @@ fi
 
 
 if __name__ == "__main__":
-    parallel_tests.main(sys.modules[__name__])
+    if only_live := sys.argv[1:] == ["--live"]:
+        sys.argv.pop()
+    parallel_tests.main(
+        sys.modules[__name__], lambda case: not only_live or hasattr(getattr(case, case._testMethodName), "live")
+    )

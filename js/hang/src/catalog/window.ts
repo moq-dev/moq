@@ -29,10 +29,14 @@ export function contains(
 	// comparing across timescales, while rejecting values that cannot be represented safely.
 	if (!Number.isFinite(timestamp.value) || timestamp.value < 0) return false;
 	if (!Number.isSafeInteger(timestamp.timescale) || timestamp.timescale <= 0) return false;
-	const scaled = timestamp.value * scale;
-	if (!Number.isFinite(scaled)) return false;
-	if (config.start !== undefined && scaled < config.start * timestamp.timescale) return false;
-	return config.end === undefined || scaled < config.end * timestamp.timescale;
+	// Endpoints are integers and scale < 2^53, so values below 2^-53 are
+	// indistinguishable from zero here. Every larger fractional double has at
+	// most 53 + 52 binary places. Clear those before multiplying either side.
+	const denominator = Number.isInteger(timestamp.value) ? 1 : 2 ** 105;
+	const value = BigInt(Math.trunc(timestamp.value * denominator)) * BigInt(scale);
+	const unit = BigInt(timestamp.timescale) * BigInt(denominator);
+	if (config.start !== undefined && value < BigInt(config.start) * unit) return false;
+	return config.end === undefined || value < BigInt(config.end) * unit;
 }
 
 /** Convert one window endpoint to the shared media clock in microseconds. */

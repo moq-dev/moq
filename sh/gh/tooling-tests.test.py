@@ -87,7 +87,7 @@ class ToolingTests(unittest.TestCase):
 
     def test_list_finds_each_test_of_the_tooling_directories(self):
         for path, text in {
-            "sh/gh/check.txt": "bun test ./sh/gh/alert.test.ts\npython3 sh/rs/select.test.py Select.test_one\n",
+            "sh/gh/check.txt": "workflows bun test ./sh/gh/alert.test.ts\nrust python3 sh/rs/select.test.py --live\n",
             "sh/gh/alert.test.ts": "",
             "sh/go/wrapper.test.sh": "",
             "sh/worker/package.json": "",

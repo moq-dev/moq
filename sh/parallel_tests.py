@@ -14,13 +14,15 @@ def _cases(suite):
             yield item
 
 
-def main(module):
-    """Run every case of `module` in parallel, or with arguments defer to unittest for selecting cases and durations."""
+def main(module, keep=lambda case: True):
+    """Run the cases of `module` that `keep` accepts in parallel, or with arguments defer to unittest."""
     if len(sys.argv) > 1:
         unittest.main(module=module)
         return
 
-    cases = list(_cases(unittest.defaultTestLoader.loadTestsFromModule(module)))
+    cases = [case for case in _cases(unittest.defaultTestLoader.loadTestsFromModule(module)) if keep(case)]
+    if not cases:
+        sys.exit("no tests to run")
     workers = min(os.cpu_count() or 4, 8, max(len(cases), 1))
 
     def run(case):

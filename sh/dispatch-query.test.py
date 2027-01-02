@@ -63,6 +63,8 @@ PROOFS = {"agda"} | {
     f"{kind}_{crate.replace('-', '_')}"
     for kind, crate in re.findall(r"^proof (\w+) ([\w-]+)", (ROOT / "sh/dispatch.d/proofs.sh").read_text(), re.M)
 }
+KANI = {name for name in PROOFS if name.startswith("kani_")}
+FULL_GATE = {"rs_minimal", "rattle_miri", "dead_code"}
 
 
 class QueryTests(unittest.TestCase):
@@ -83,6 +85,11 @@ class QueryTests(unittest.TestCase):
         ):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         shutil.copytree(ROOT / "sh/dispatch.d", self.repo / "sh/dispatch.d")
+        (self.repo / "sh/rs").mkdir()
+        (self.repo / "sh/rs/select.sh").write_text(
+            '[[ "$1" == test-strict ]] || exit 2\n'
+            'if [[ "$2" == --all ]] || grep -q "^rs/moq-uring/" "$2"; then echo strict; fi\n'
+        )
         (self.repo / "sh/api-diff").mkdir()
         shutil.copy(ROOT / "sh/api-diff/additive.sh", self.repo / "sh/api-diff")
         shutil.copy(ROOT / "quest.toml", self.repo / "quest.toml")
@@ -111,6 +118,7 @@ class QueryTests(unittest.TestCase):
             "rm",
             "grep",
             "cat",
+            "cp",
             "sed",
             "tr",
             "xargs",
@@ -529,7 +537,7 @@ class QueryTests(unittest.TestCase):
 
     def test_times_record_each_phases_wall_and_child_cpu(self):
         # The busy loop runs in a child of the phase, so only waited-for children count.
-        self.stub_ci('case "$*" in "gh check") i=0; while ((i < 300000)); do i=$((i + 1)); done ;; esac\n')
+        self.stub_ci('case "$*" in "gh check"*) i=0; while ((i < 300000)); do i=$((i + 1)); done ;; esac\n')
         self.change("quest/m1/example.md")
         times = self.root / "times"
         result = subprocess.run(
@@ -549,7 +557,7 @@ class QueryTests(unittest.TestCase):
         self.assertRegex(result.stderr, r"\d+ +\d+  check gh\n")
 
     def test_fail_fast_stops_a_serial_run_at_the_first_failure(self):
-        self.stub_ci('case "$*" in "gh check") exit 4 ;; esac\n')
+        self.stub_ci('case "$*" in "gh check"*) exit 4 ;; esac\n')
         self.change("js/net/src/index.ts")
         self.change("kt/Example.kt")
         result = subprocess.run(
@@ -610,7 +618,6 @@ class QueryTests(unittest.TestCase):
             "rs doc-changed",
             "rs cross-lint-changed",
             "rs send-depth-changed",
-            "rs minimal-changed",
         }
         self.change("rs/dep/src/lib.rs")
         # Local `just check` skips strict-only modules; each phase that passed
@@ -633,15 +640,11 @@ class QueryTests(unittest.TestCase):
             ),
             set(),
         )
-        # A file anywhere in the tree runs every phase again, even one that no
-        # pattern selects rs by: moq-net's tests run test/interop's scripts,
-        # which import js/. The second edit leaves the diff's paths as they
-        # were, so only the file's content changed.
+        # Neither new paths nor content edits outside the phase count.
         self.change("js/net/src/index.ts")
-        self.assertEqual(run(), rust_local)
         self.assertEqual(run(), set())
         self.change("js/net/src/index.ts")
-        self.assertEqual(run(), rust_local)
+        self.assertEqual(run(), set())
         # Unrelated env vars still invalidate the memo.
         self.assertEqual(run(RUSTFLAGS="-Dwarnings"), rust_local)
         self.assertEqual(run(RUSTFLAGS="-Dwarnings"), set())
@@ -649,9 +652,9 @@ class QueryTests(unittest.TestCase):
         self.change("rs/dep/src/lib.rs")
         self.assertEqual(run(), rust_local)
         self.assertEqual(run(CHECK_RERUN="1"), rust_local)
-        # CI_STRICT stays in the key, so `just ci` never reuses a non-strict
-        # `just check` pass and runs the strict-only modules too.
-        self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), rust_all)
+        # Only the lint reads CI_STRICT for this selection.
+        shared = {"rs test-changed", "rs lint-targets-changed"}
+        self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), rust_all - shared)
         # Matching CI_STRICT reuses the strict pass even when NEXTEST_PROFILE
         # (`default` vs `ci`) or action (`check` vs `ci`) differs, while other
         # nextest profiles (such as `sweep`) stay distinct and a tool upgrade
@@ -672,7 +675,72 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(run("ci", CI_STRICT="1"), {"rs test-changed"})
         self.assertEqual(run("ci", CI_STRICT="1"), set())
         self.assertEqual(run("ci", fail=True, CI_STRICT="1", CHECK_RERUN="1"), rust_all)
-        self.assertEqual(run(), rust_local)
+        self.assertEqual(run(), rust_local - {"rs lint-targets-changed"})
+
+    def test_rust_memos_follow_their_own_inputs(self):
+        self.env.pop("CI_STRICT")
+        self.env["CHECK_MODULES"] = "rs rs_lint_targets rs_doc rs_cross rs_send_depth rs_snippets rs_minimal"
+
+        def run(strict=True):
+            self.stub_ci()
+            result = subprocess.run(
+                ["bash", "sh/dispatch.sh", "ci" if strict else "check", "origin/main"],
+                cwd=self.repo,
+                env=dict(self.env, CI_STRICT="1") if strict else self.env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return set(re.findall(r"^==> (.+)$", result.stdout, re.M)) - set(
+                re.findall(r"(?:ci|check): (.+) passed on these same inputs", result.stdout)
+            )
+
+        self.change("rs/dep/src/lib.rs")
+        self.change("doc/guide.md")
+        phases = {"check " + name for name in self.env["CHECK_MODULES"].split()} | {"test rs"}
+        self.assertEqual(run(False), phases)
+        self.assertEqual(run(), {"check rs"})
+        self.change("js/net/src/index.ts")
+        self.assertEqual(run(), set())
+        (self.repo / "doc/guide.md").write_text("```rust\nbroken();\n```\n")
+        self.assertEqual(run(), {"check rs_snippets"})
+        self.change("sh/rs/reads.sh")
+        self.assertEqual(run(), phases)
+        self.git("add", ".")
+        (self.repo / "sh/rs/reads.sh").unlink()
+        self.assertEqual(run(), phases)
+        # An unstaged swap between a file and a directory still counts.
+        swapped = self.repo / "rs/dep/src/swapped"
+        self.change("rs/dep/src/swapped")
+        self.git("add", ".")
+        swapped.unlink()
+        self.change("rs/dep/src/swapped/inner.rs")
+        self.assertEqual(run(), phases)
+        self.git("add", ".")
+        shutil.rmtree(swapped)
+        self.change("rs/dep/src/swapped")
+        self.assertEqual(run(), phases)
+        self.assertEqual(run(), set())
+        # So does an edit in the second the index was written, with the size unchanged.
+        source, staged = self.repo / "rs/dep/src/lib.rs", 1_700_000_000
+        self.git("config", "core.trustctime", "false")
+        os.utime(source, (staged, staged))
+        self.git("add", ".")
+        os.utime(self.repo / ".git/index", (staged, staged))
+        self.assertEqual(run(), set())
+        source.write_text("x" * source.stat().st_size)
+        os.utime(source, (staged, staged))
+        self.assertEqual(run(), phases)
+        self.change("flake.nix")
+        self.assertEqual(run(), {"check rs", "check rs_cross", "check rs_send_depth"})
+        self.change("sh/checks.sh")
+        self.assertEqual(run(), {"check rs"})
+        # moq-uring needs strict mode, but its Bun tests are opt-in.
+        self.change("rs/moq-uring/tests/identity.rs")
+        self.assertEqual(run(False), phases)
+        self.assertEqual(run(), {"check rs", "test rs"})
+        self.change("js/net/src/index.ts")
+        self.assertEqual(run(), set())
 
     def test_strict_modules_skip_local_check_unless_named_or_strict(self):
         self.stub_ci()
@@ -686,7 +754,7 @@ class QueryTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
-        strict = ("rs cross-lint-changed ", "rs send-depth-changed ", "rs minimal-changed ", "api-diff ")
+        strict = ("rs cross-lint-changed ", "rs send-depth-changed ", "rs minimal ", "api-diff ")
         self.assertFalse(any(call.startswith(strict) for call in calls), calls)
         # Explicitly naming rs_cross in CHECK_MODULES runs it even without CI_STRICT.
         (self.root / "calls").unlink()
@@ -980,6 +1048,19 @@ esac
         # The fixture's quest.toml is a TOML file too.
         self.assertIn("taplo format --check c.toml quest.toml", calls)
 
+    def test_strict_biome_checks_the_diff_until_config_or_gate(self):
+        self.commit_base("edited.ts", "untouched.ts", "biome.jsonc")
+        self.change("edited.ts")
+        self.env["NEXTEST_PROFILE"] = "ci"
+        for github in ("", "true"):
+            with self.subTest(github=github):
+                self.env["GITHUB_ACTIONS"] = github
+                self.assertIn("just biome edited.ts", self.run_lints())
+                self.change("biome.jsonc")
+                self.assertIn("just biome", self.run_lints())
+                self.git("checkout", "--", "biome.jsonc")
+                self.assertIn("just biome", self.run_lints("--all"))
+
     def test_a_deleted_file_runs_no_lint(self):
         self.commit_base("doc/a.md", "c.toml")
         (self.repo / "doc/a.md").unlink()
@@ -1000,6 +1081,17 @@ esac
         self.assertIn("just gh test sh/rs/select.sh", self.run_lints())
         self.assertIn("just gh test --all", self.run_lints("--all"))
 
+    def test_full_gate_keeps_every_deferred_check(self):
+        self.env["GITHUB_ACTIONS"] = "true"
+        for modules in ("", "-proofs"):
+            with self.subTest(modules=modules):
+                self.env["CHECK_MODULES"] = modules
+                calls = self.run_ci("--all")
+                for recipe in ("rattle-rust miri", "js dead-code", "biome", "rs minimal --all"):
+                    self.assertIn(recipe, calls)
+                kani = {"kani_" + call.split()[-1].replace("-", "_") for call in calls if "just rs kani " in call}
+                self.assertEqual(kani, set() if modules else KANI)
+
     def test_module_filter_splits_the_gate(self):
         modules = {
             "rs": ["rs lint-changed --all", "rs test-changed --all"],
@@ -1010,7 +1102,7 @@ esac
                 self.env["CHECK_MODULES"] = filter
                 calls = self.run_ci("--all")
                 # These modules run recipes of rs/justfile too.
-                others = ("standalone-locks", "cross-lint-changed", "send-depth-changed", "minimal-changed", "bans")
+                others = ("standalone-locks", "cross-lint-changed", "send-depth-changed", "minimal", "bans")
                 rs = [
                     call
                     for call in calls
@@ -1049,6 +1141,8 @@ esac
             "locks": "rs standalone-locks --check",
             "py": "py check",
             "miri": "rattle-rust miri",
+            "minimal": "rs minimal ",
+            "dead_code": "js dead-code",
             "rust": "rs test-changed",
             "snippets": "python3 doc/lib/snippets/check.py rust",
             "swift": "swift check",
@@ -1072,8 +1166,8 @@ esac
             ("doc/lib/rs/index.md", "snippets"),
             ("doc/lib/samples.sh", "cpp cross depth go kt py rust swift"),
             ("doc/lib/snippets/rust.txt", "snippets"),
-            ("flake.lock", "biome cross depth flake miri swift tooling"),
-            ("flake.nix", "biome cross depth flake miri tooling"),
+            ("flake.lock", "biome cross depth flake swift tooling"),
+            ("flake.nix", "biome cross depth flake tooling"),
             ("go/wrapper/VERSION", "go tooling"),
             ("infra/example.nix", "flake"),
             ("js/common/no-double-cast.allow", "biome"),
@@ -1103,7 +1197,7 @@ esac
             ("rust-toolchain.toml", "cross depth flake rust snippets"),
             ("sh/build-ffi.sh", "c cpp go kt swift tooling"),
             ("sh/rs/select.sh", "cross depth rust tooling"),
-            ("snek.toml", "miri rattle"),
+            ("snek.toml", "rattle"),
             ("swift/Sources/Moq/Moq.swift", "swift"),
             ("test/interop/clients/cpp/client", "cpp"),
             ("test/interop/clients/go/client", "go"),
@@ -1114,6 +1208,7 @@ esac
             ("test/smoke/runner.py", "tooling"),
         ):
             with self.subTest(path=path):
+                existed = (self.repo / path).exists()
                 self.change(path)
                 self.stub_ci()
                 python = self.bin / "python3"
@@ -1125,7 +1220,10 @@ esac
                     text=True,
                     capture_output=True,
                 )
-                (self.repo / path).unlink()
+                if existed:
+                    self.git("restore", "--", path)
+                else:
+                    (self.repo / path).unlink()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = (self.root / "calls").read_text().splitlines()
                 selected = {name for name, call in watched.items() if any(c.startswith(call) for c in calls)}
@@ -1133,7 +1231,81 @@ esac
                     selected.add("rattle")
                 self.assertEqual(selected, set(expected.split()))
                 # The workflow lints gate every diff.
-                self.assertIn("gh check", calls)
+                self.assertTrue(any(call.startswith("gh check always") for call in calls), calls)
+
+    def gh_checks(self, *paths, action="ci", **env):
+        """The groups of sh/gh/check.txt a diff of these paths runs, or None when it runs no check."""
+        for path in paths:
+            self.change(path)
+        self.stub_ci()
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", action, "origin/main"],
+            cwd=self.repo,
+            env=dict(self.env, **env),
+            text=True,
+            capture_output=True,
+        )
+        self.git("checkout", "--", ".")
+        self.git("clean", "-fdq")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [call for call in (self.root / "calls").read_text().splitlines() if call.startswith("gh check")]
+        self.assertLessEqual(len(calls), 1, calls)
+        return calls[0].removeprefix("gh check").split() if calls else None
+
+    def test_gh_check_runs_the_groups_a_diff_can_break(self):
+        (self.repo / "sh/gh").mkdir()
+        shutil.copy(ROOT / "sh/gh/check.txt", self.repo / "sh/gh/check.txt")
+        self.commit_base()
+        every = {"always", "workflows", "rust"}
+        listed = [line.split(" ", 1) for line in (ROOT / "sh/gh/check.txt").read_text().splitlines() if line[0] != "#"]
+        self.assertEqual({group for group, _ in listed}, every)
+        # These read files across the tree, such as the quests test-inventory.allow names, so no diff skips them.
+        for script in ("sh/version.py", "sh/swole-pin.py", "sh/rs/verify-registry.py", "sh/gh/test-inventory.py"):
+            self.assertIn(["always", f"python3 {script}"], listed)
+        for path, groups in (
+            ("quest/m1/example.md", "always"),
+            ("doc/concept/example.md", "always"),
+            ("cpp/moq/FFI_VERSION", "always"),
+            ("js/net/src/index.ts", "always"),
+            (".github/workflows/alert.yml", "always workflows"),
+            (".github/actions/nextest/action.yml", "always workflows"),
+            (".github/zizmor.yml", "always workflows"),
+            ("sh/gh/alert.ts", "always workflows"),
+            # sh/rs/select.sh names these, and queue-nvidia-paths.test.ts runs it over every file.
+            (".github/actions/rust-cache/action.yml", "always workflows rust"),
+            (".github/workflows/queue.yml", "always workflows rust"),
+            (".github/workflows/queue-build.yml", "always workflows rust"),
+            (".github/workflows/queue-nvidia.yml", "always workflows rust"),
+            ("sh/gh/queue-nvidia-paths.test.ts", "always workflows rust"),
+            ("sh/jq.sh", "always workflows rust"),
+            ("flake.nix", "always workflows rust"),
+            ("bunfig.toml", "always workflows rust"),
+            ("rs/moq-net/src/lib.rs", "always rust"),
+            ("rs/added/Cargo.toml", "always rust"),
+            ("Cargo.lock", "always rust"),
+            ("sh/rs/reads.sh", "always rust"),
+            ("sh/workers.sh", ""),
+            ("sh/dispatch.d/rust.sh", "always rust"),
+            # Paths outside rs/ that Rust sources read.
+            ("vectors/json/window-regressions.json", "always rust"),
+            ("test/interop/added.ts", "always rust"),
+            # An empty list runs every group: the list, its runner, and its selection changed.
+            ("sh/gh/check.txt", ""),
+            ("sh/gh/check.sh", ""),
+            ("sh/dispatch.d/gh.sh", ""),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.gh_checks(path), groups.split())
+        self.assertEqual(self.gh_checks("quest/m1/example.md", "rs/moq-net/src/lib.rs"), ["always", "rust"])
+        # Naming the module runs it whole.
+        self.assertEqual(self.gh_checks("quest/m1/example.md", CHECK_MODULES="gh"), [])
+        self.assertIn("gh check", self.run_ci("--all"))
+
+    def test_a_local_check_runs_gh_check_only_for_its_own_files(self):
+        self.env.pop("CI_STRICT")
+        self.assertIsNone(self.gh_checks("rs/moq-net/src/lib.rs", action="check"))
+        self.assertEqual(self.gh_checks("version.json", action="check"), ["always"])
+        self.assertEqual(self.gh_checks(".github/workflows/alert.yml", action="check"), ["always", "workflows"])
 
     def rattle_workspace(self):
         for crate, deps in (("low", []), ("mid", ["low"]), ("alone", []), ("parity", ["mid"]), ("live_cases", ["low"])):
@@ -1310,20 +1482,19 @@ esac
         return {line.split()[3] for line in times.read_text().splitlines()[:-1]} & PROOFS, result
 
     def test_a_diff_selects_the_proofs_whose_sources_it_reaches(self):
-        kani = {name for name in PROOFS if name.startswith("kani_")}
         verus = {name for name in PROOFS if name.startswith("verus_")}
-        kio = kani | {"verus_kio", "verus_moq_net"}
-        net = {"kani_moq_net", "kani_moq_uring", "kani_moq_auth", "verus_moq_net"}
+        kio = {"verus_kio", "verus_moq_net"}
+        net = {"verus_moq_net"}
         self.stub_ci()
         for path, expected in (
-            (".cargo/config.toml", kani | verus),
-            ("Cargo.lock", kani | verus),
-            ("Cargo.toml", kani | verus),
+            (".cargo/config.toml", verus),
+            ("Cargo.lock", verus),
+            ("Cargo.toml", verus),
             ("doc/concept/index.md", set()),
-            ("flake.lock", PROOFS),
-            ("flake.nix", PROOFS),
+            ("flake.lock", PROOFS - KANI),
+            ("flake.nix", PROOFS - KANI),
             ("js/net/src/index.ts", set()),
-            ("nix/kani.nix", kani),
+            ("nix/kani.nix", KANI),
             ("nix/overlay.nix", set()),
             ("nix/route-proof.nix", {"agda"}),
             ("nix/verus.nix", verus),
@@ -1332,19 +1503,19 @@ esac
             ("rs/kio/macros/src/lib.rs", kio),
             ("rs/kio/src/lib.rs", kio),
             ("rs/kio/verify/Cargo.lock", {"verus_kio"}),
-            ("rs/kixel-net/src/path/mod.rs", net | {"kani_kixel_net"}),
-            ("rs/kixel-net/src/route/relay.rs", net | {"kani_kixel_net", "agda"}),
+            ("rs/kixel-net/src/path/mod.rs", net),
+            ("rs/kixel-net/src/route/relay.rs", net | {"agda"}),
             ("rs/kixel-net/verify/route-algebra/Route.agda", {"kani_kixel_net", "agda"}),
-            ("rs/kongest/src/lib.rs", {"kani_kongest", "kani_kuic", "kani_moq_uring", "verus_kongest"}),
-            ("rs/kuic-sock/src/lib.rs", {"kani_kuic_sock", "kani_moq_uring"}),
-            ("rs/kuic/src/lib.rs", {"kani_kuic", "kani_moq_uring"}),
-            ("rs/manual.just", kani | verus),
+            ("rs/kongest/src/lib.rs", {"verus_kongest"}),
+            ("rs/kuic-sock/src/lib.rs", set()),
+            ("rs/kuic/src/lib.rs", set()),
+            ("rs/manual.just", KANI | verus),
             ("rs/moq-auth/verify/path.rs", {"kani_moq_auth"}),
             ("rs/moq-net/src/lib.rs", net),
             ("rs/moq-net/verify-verus/Cargo.toml", {"kani_moq_net", "verus_moq_net"}),
             ("rs/moq-relay/src/cache/budget.rs", {"verus_moq_relay"}),
-            ("rs/moq-uring/build.rs", {"kani_moq_uring"}),
-            ("rust-toolchain.toml", kani | verus),
+            ("rs/moq-uring/build.rs", set()),
+            ("rust-toolchain.toml", verus),
         ):
             with self.subTest(path=path):
                 self.change(path)
@@ -1352,6 +1523,55 @@ esac
                 (self.repo / path).unlink()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(ran, expected)
+
+    def test_each_kani_proof_file_selects_only_its_crate(self):
+        self.stub_ci()
+        paths = subprocess.check_output(
+            ["git", "grep", "-lF", "-e", "kani::proof", "-e", "cfg(kani)", "--", "rs/*"],
+            cwd=ROOT,
+            text=True,
+        ).splitlines()
+        seen = set()
+        for path in paths:
+            task = "kani_" + path.split("/")[1].replace("-", "_")
+            if task not in KANI:
+                continue
+            with self.subTest(path=path):
+                seen.add(task)
+                self.change(path)
+                shutil.copyfile(ROOT / path, self.repo / path)
+                ran, result = self.proofs()
+                (self.repo / path).unlink()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(ran & KANI, {task})
+        self.assertEqual(seen, KANI)
+
+    def test_kani_proof_module_with_a_platform_guard(self):
+        self.stub_ci()
+        path = "rs/kuic-sock/src/udp/cmsg/mod.rs"
+        self.change(path)
+        for guard, expected in (
+            ('all(kani, target_os = "linux")', {"kani_kuic_sock"}),
+            ('all(target_os = "linux", kani)', {"kani_kuic_sock"}),
+            ('all(target_os = "linux", test)', set()),
+        ):
+            with self.subTest(guard=guard):
+                (self.repo / path).write_text(f"#[cfg({guard})]\nmod proof;\n")
+                ran, result = self.proofs()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(ran, expected)
+
+    def test_removing_the_last_kani_marker_still_selects_the_proof(self):
+        path = "rs/kuic/src/example.rs"
+        self.change(path)
+        source = self.repo / path
+        source.write_text("#[kani::proof]\nfn check() {}\n")
+        self.commit_base()
+        self.stub_ci()
+        source.write_text("fn check() {}\n")
+        self.assertEqual(self.proofs()[0], {"kani_kuic"})
+        source.unlink()
+        self.assertEqual(self.proofs(GITHUB_ACTIONS="true")[0], {"kani_kuic"})
 
     def test_a_failed_proof_fails_ci_and_check_leaves_proofs_out(self):
         self.stub_ci('[[ "$*" != "test route-proof" ]] || exit 4\n')
@@ -1379,7 +1599,7 @@ esac
                 for name in ("kani_kixel_net", "verus_moq_relay", "agda"):
                     self.assertIn(f"skipping {name}; its proof shell is Linux only", result.stdout + result.stderr)
                 calls = (self.root / "calls").read_text()
-                self.assertIn("gh check\n", calls)
+                self.assertRegex(calls, r"(?m)^gh check( always|$)")
                 self.assertNotRegex(calls, rf"just rs (kani|verify) |route-proof|\b({'|'.join(sorted(PROOFS))})\b")
         # The hosted release gate leaves them out by one name.
         ran, result = self.proofs(CHECK_MODULES="-proofs")
@@ -1428,12 +1648,18 @@ esac
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn("running everything", result.stderr)
                 ran = {line.split()[3] for line in times.read_text().splitlines()[:-1]}
-                self.assertEqual(ran, registered | every)
+                self.assertEqual(ran, (registered - FULL_GATE - KANI) | every)
                 calls = (self.root / "calls").read_text()
                 self.assertNotIn("--all", calls)
-        # The runner itself still widens to every module.
+        # A widened PR run still leaves the full-gate modules to --all.
         self.change("sh/dispatch.sh")
-        self.assertIn("rs lint-changed --all", self.run_ci())
+        self.env["GITHUB_ACTIONS"] = "true"
+        calls = self.run_ci()
+        self.assertIn("rs lint-changed --all", calls)
+        self.assertNotIn("rs minimal --all", calls)
+        self.assertNotIn("rattle-rust miri", calls)
+        self.assertNotIn("js dead-code", calls)
+        self.assertFalse(any("just rs kani " in call for call in calls))
 
     def test_a_narrow_flake_bump_selects_only_the_modules_reading_it(self):
         lock = json.loads((ROOT / "flake.lock").read_text())
@@ -1451,7 +1677,7 @@ esac
                 (self.repo / "flake.lock").write_text(json.dumps(bumped))
                 calls = self.run_ci()
                 # The proof shells build from nixpkgs, which no module narrows to.
-                self.assertEqual(self.proofs()[0], PROOFS if "nixpkgs" in nodes else set())
+                self.assertEqual(self.proofs()[0], PROOFS - KANI if "nixpkgs" in nodes else set())
                 (self.repo / "flake.lock").write_text(json.dumps(lock))
                 rs_cross = any(call.startswith("rs cross-lint-changed ") for call in calls)
                 js = any(call.startswith("js ") or " --only js-" in call for call in calls)

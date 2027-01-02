@@ -120,20 +120,24 @@ impl std::fmt::Debug for Bearer {
 #[derive(Clone)]
 pub struct Client {
 	http: reqwest::Client,
+	http_delete: reqwest::Client,
+	http_bearer: reqwest::Client,
 	policy: DialPolicy,
-	connect_timeout: Duration,
-	request_timeout: Duration,
 }
 
 impl Client {
 	/// Build a dialer with one policy for signaling, redirects and remote ICE peers.
 	pub fn new(config: Config) -> crate::Result<Self> {
-		let http = builder(&config.policy).build().map_err(Error::http)?;
+		Self::build(config.policy, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+	}
+
+	fn build(policy: DialPolicy, connect: Duration, request: Duration) -> crate::Result<Self> {
+		let http = || builder_with_timeouts(&policy, connect, request);
 		Ok(Self {
-			http,
-			policy: config.policy,
-			connect_timeout: CONNECT_TIMEOUT,
-			request_timeout: REQUEST_TIMEOUT,
+			http: http().build().map_err(Error::http)?,
+			http_delete: http().redirect(redirect::Policy::none()).build().map_err(Error::http)?,
+			http_bearer: http().redirect(redirects(&policy, true)).build().map_err(Error::http)?,
+			policy,
 		})
 	}
 
@@ -145,18 +149,12 @@ impl Client {
 		}
 		let http = if method == Method::DELETE {
 			// Do not follow a redirect that could replay the DELETE against another origin.
-			builder_with_timeouts(&self.policy, self.connect_timeout, self.request_timeout)
-				.redirect(redirect::Policy::none())
-				.build()
-				.map_err(Error::http)?
+			&self.http_delete
 		} else if bearer.is_some() {
 			// Stripping the header is not enough: a later hop can restore it.
-			builder_with_timeouts(&self.policy, self.connect_timeout, self.request_timeout)
-				.redirect(redirects(&self.policy, true))
-				.build()
-				.map_err(Error::http)?
+			&self.http_bearer
 		} else {
-			self.http.clone()
+			&self.http
 		};
 		let Some(bearer) = bearer else {
 			return Ok(http.request(method, url));
@@ -245,10 +243,6 @@ async fn read_body(res: reqwest::Response) -> crate::Result<bytes::Bytes> {
 		body.extend_from_slice(&chunk);
 	}
 	Ok(body.freeze())
-}
-
-fn builder(policy: &DialPolicy) -> reqwest::ClientBuilder {
-	builder_with_timeouts(policy, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
 }
 
 fn builder_with_timeouts(

@@ -34,9 +34,13 @@ Public API: none (CLI flags, TOML config, HTTP routes, and wire protocols preser
 - kixel-ai/snek: land hosted Linux `io_uring` (`#597`), hosted `[foreign]` linking (`#869`), `rind-c` TLS wrapper (`#952`), native Rattle HTTP/WS (`#953`), Linux/macOS hosted syscalls (`#955`), and Windows hosted runtime + UDP offload/cBPF shims (`#961`). Check that `#597`, `#869`, `#952`, `#953`, `#955`, and `#961` are closed and included in the pinned `snek` release.
 - moq-dev/web-transport: land native Rattle `kongest`, `kuic`, `kuic-sock`, `kuic-uring`, and `kuic-crypto` (`moq-dev/web-transport#755`–`#757`) in `moq-dev/kuic`. Check that `#755`, `#756`, and `#757` are closed.
 
-## Related
+## Required
 
 - [Graduate moq_relay handoff, cluster rotation, admission, and drain cores into native Rattle](/quest/0.24/rattle-relay-and-client-cores/relay-handoff-and-cluster.md) - prerequisite `0.24` Rattle relay cores
+- [Extract kuic stack into moq-dev/kuic (renamed from moq-dev/web-transport)](/quest/0.24/extract-kuic-repo/README.md) - establishes the upstream `moq-dev/kuic` transport repository
+
+## Related
+
 - [moq-dev/moq#15166](https://github.com/moq-dev/moq/issues/15166) - prior closed experimental native relay issue superseded by this production plan
 
 ## Hosts

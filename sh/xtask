@@ -1,10 +1,52 @@
 #!/usr/bin/env bash
 # Resolve Cargo's actual executable, including target-dir and cross-worktree overrides.
 set -euo pipefail
-if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 && "${1:-}" == jobs && "${2:-}" =~ ^(check|test|lint)$ ]]; then
+if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 && "${1:-}" == jobs && "${2:-}" =~ ^(test|lint)$ ]]; then
 	exec bash "$(dirname "$0")/local.sh" bash "$0" "$@"
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
+xtask_target="${CARGO_TARGET_DIR:-target}/xtask"
+
+launch() {
+	if [[ $# == 0 ]]; then
+		printf '%s\n' "$binary"
+	else
+		exec "$binary" "$@"
+	fi
+}
+
+# Everything that shapes the binary: its sources (sh/xtask.test.py holds the list to what they read),
+# the workspace's manifest and lockfile, Cargo's configuration, and the toolchain.
+inputs=(rs/xtask rs/libmoq/header.rs Cargo.toml Cargo.lock rust-toolchain.toml .cargo)
+# Each step exits by hand, since Bash ignores errexit in a condition.
+fingerprint() (
+	cd "$root" || exit 1
+	files=$(find "${inputs[@]}" ! -type d | LC_ALL=C sort) || exit 1
+	hashes=$(git hash-object --no-filters --stdin-paths <<<"$files") || exit 1
+	rustc=$(command -v rustc) && rustc=$(realpath "$rustc") || exit 1
+	# A Nix store path names its contents. Another path can hold a new release, or a rustup shim.
+	if [[ "$rustc" != /nix/store/* ]]; then rustc=$(rustc -vV) || exit 1; fi
+	flags=$(env | grep -E '^(RUSTC|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_(RUSTC|RUSTFLAGS|TARGET)|CARGO_PROFILE_[A-Z0-9_]+|CARGO_TARGET_[A-Z0-9_]+_(LINKER|RUSTFLAGS))=' | LC_ALL=C sort) || [[ $? == 1 ]] || exit 1
+	printf '%s\n' "$root" "$files" "$hashes" "$rustc" "$flags" | git hash-object --stdin
+)
+
+# `cargo run` costs half a second even with nothing to build, so a stamp records the inputs, hash, and
+# path of the binary it built. Only Cargo resolves one in a target directory outside this checkout,
+# where another checkout can build at the same time. A Windows drive path counts as outside.
+stamp=
+case "$xtask_target" in
+"$root"/*) stamp=$xtask_target/.xtask.stamp ;;
+/* | *:* | *..*) ;;
+*) stamp=$root/$xtask_target/.xtask.stamp ;;
+esac
+key=
+if [[ -n "$stamp" ]] && key=$(fingerprint 2>/dev/null) && [[ -f "$stamp" ]] &&
+	{ read -r stamped && read -r built && read -r binary; } <"$stamp" &&
+	[[ "$stamped" == "$key" && -x "$binary" && "$(git hash-object --no-filters "$binary")" == "$built" ]]; then
+	launch "$@"
+	exit
+fi
+
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 if [[ -L "$root/target" && ! -e "$root/target" ]]; then
@@ -14,7 +56,6 @@ if [[ -L "$root/target" && ! -e "$root/target" ]]; then
 elif [[ ! -e "$root/target" ]]; then
 	mkdir -p "$root/target"
 fi
-xtask_target="${CARGO_TARGET_DIR:-target}/xtask"
 binary=$(cd "$root" && cargo run --quiet --locked -p xtask --target-dir "$xtask_target" -- path 2>"$log") || {
 	cat "$log" >&2
 	exit 1
@@ -26,10 +67,11 @@ fi
 	echo "cargo did not produce xtask" >&2
 	exit 1
 }
+# After an edit during the build, there is no telling which version it compiled.
+if [[ -n "$key" && "$(fingerprint 2>/dev/null)" == "$key" ]]; then
+	printf '%s\n' "$key" "$(git hash-object --no-filters "$binary")" "$binary" >"$stamp.$$"
+	mv -f "$stamp.$$" "$stamp"
+fi
 rm -f "$log"
 trap - EXIT
-if [[ $# == 0 ]]; then
-	printf '%s\n' "$binary"
-else
-	exec "$binary" "$@"
-fi
+launch "$@"

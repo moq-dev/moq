@@ -287,7 +287,8 @@ impl Finisher {
 	/// the broadcast's `.end`, as when the broadcast ends. A track the store refused gets no
 	/// new marker. An empty prefix gets nothing. Returns at once. `run` returns once the markers
 	/// are written. Once the broadcast ended and `run` began writing its markers, a finish is
-	/// too late to seal tracks the run never listed.
+	/// too late to seal tracks the run never listed. If a resumed position still needs budget,
+	/// `run` fails without sealing the prefix. Retry the same prefix once there is room.
 	pub fn finish(self) {
 		// Only fails once closed, which this handle prevents.
 		if let Ok(mut finish) = self.finish.write() {
@@ -315,6 +316,19 @@ impl<S> Shared<S> {
 				false => Poll::Pending,
 			})
 			.map(drop)
+	}
+
+	/// Take available room even when finishing, so a resume can still seal the prefix.
+	/// Never wait for another recorder to free room after a finish.
+	async fn charge(&self, bytes: usize) -> Option<budget::Charge> {
+		let mut claim = self.share.claim(bytes);
+		kio::wait(|waiter| {
+			if let Poll::Ready(charge) = claim.poll(waiter) {
+				return Poll::Ready(Some(charge));
+			}
+			self.poll_finish(waiter).map(|()| None)
+		})
+		.await
 	}
 
 	fn finishing(&self) -> bool {
@@ -368,6 +382,10 @@ impl<S: ObjectStore> Producer<S> {
 	/// ended. An empty prefix stays empty: this returns an empty summary when there was
 	/// nothing to record, or the first refusal, such as [`Error::Store`], if the store refused any.
 	///
+	/// A finish interrupts a wait for resume memory. If a track position is still unknown,
+	/// this returns an error without writing markers. Retry the same prefix before handing
+	/// off to a successor. If only DVR retention data remains, the stored tracks are sealed.
+	///
 	/// Before restarting, ensure LIST sees the previous run's media, or use a fresh prefix when
 	/// you cannot (see the crate docs). A finish infers the position from visible objects. A different end hidden from LIST causes
 	/// [`Error::Conflict`] in create-only mode. Restart once the marker is visible.
@@ -388,7 +406,7 @@ impl<S: ObjectStore> Producer<S> {
 		if shared.config.info_refresh == Some(Duration::ZERO) {
 			return Err(Error::InfoRefresh);
 		}
-		let mut stored = match resume::load(&shared.store, &shared.share, shared.config.dvr.is_some()).await? {
+		let mut stored = match resume::load(&shared).await? {
 			resume::Prefix::Open(stored) => stored,
 			resume::Prefix::Complete(ends) => return Ok(Summary { ends }),
 		};

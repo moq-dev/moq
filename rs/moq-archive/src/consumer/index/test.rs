@@ -73,6 +73,41 @@ async fn refreshed_media_before_an_end_outlives_its_groups_head() {
 	assert_eq!(expire(&mut index, 18), [(1, 5), (1, 9)]);
 }
 
+/// The live cursor has passed the last continuation. Re-list the refreshed head as
+/// well, without announcing those objects again when the next group arrives.
+#[tokio::test(start_paused = true)]
+async fn refresh_updates_the_head_of_a_three_object_group() {
+	check_refresh(0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_updates_all_continuations_even_when_the_head_has_expired() {
+	check_refresh(3).await;
+}
+
+async fn check_refresh(first: u64) {
+	use object_store::{ObjectStoreExt, PutPayload};
+	let clock = Manual::new().install(&tokio::runtime::Handle::current());
+	let store = crate::mock::Mock::memory();
+	let index = std::sync::Mutex::new(index());
+	let path = |group, frame| Path::from(format!("t/{group:019}-{frame:019}"));
+	clock.step_wall(wall(0));
+	for frame in [first, 15, 29] {
+		store.put(&path(1, frame), PutPayload::new()).await.unwrap();
+	}
+	assert_eq!(super::refresh(&store, &index, false).await.unwrap().objects.len(), 3);
+	clock.step_wall(wall(5));
+	for (group, frame) in [(1, first), (1, 15), (1, 29), (2, 0)] {
+		store.put(&path(group, frame), PutPayload::new()).await.unwrap();
+	}
+	let listed = super::refresh(&store, &index, false).await.unwrap();
+	assert_eq!(listed.objects.len(), 1);
+	assert_eq!(listed.objects[0].0, (2, 0));
+	let mut index = index.lock().unwrap();
+	assert_eq!(expire(&mut index, 10), [(1, first), (1, 15), (1, 29), (2, 0)]);
+	assert_eq!(expire(&mut index, 15), [(2, 0)]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_fallback_due_while_newest_expires_once_replaced() {
 	Manual::new().install(&tokio::runtime::Handle::current());

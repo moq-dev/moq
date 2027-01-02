@@ -153,6 +153,14 @@ fn numeric_range_unsupported_codecs_are_refused() {
 }
 
 #[test]
+fn av1_sequence_dimensions_override_matroska_pixel_dimensions() {
+	let file = aspect_file("V_AV1", Some(super::flv_import::AV1C.to_vec()), vec![]);
+	let catalog = run(&file);
+	let video = catalog.video.renditions.values().next().unwrap();
+	assert_eq!((video.coded_width, video.coded_height), (Some(1920), Some(1080)));
+}
+
+#[test]
 fn container_aspect_display_dimensions_and_crop() {
 	use MatroskaSpec::*;
 	let cases = [

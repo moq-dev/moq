@@ -19,4 +19,4 @@ Public API / wire: none expected.
 ## Related
 
 - [Cold transcode rungs serve bounded Start::Time subscriptions under a Sessions budget](/quest/0.24/transcode-cold-bounded-window.md) - parallel `rung.rs` cold-start readiness quest split out of `transcode-cold-rungs.md`
-- [Prove moq-transcode rung, warm-session, and billing lifecycle with klaw](/quest/0.24/kla-non-core/transcode-lifecycle.md) - transcode lifecycle verification
+- [Rewrite moq-transcode ladder, warm-session, and pipeline orchestration in native Rattle](/quest/0.24/rattle-media/transcode-core.md) - proves transcode lifecycle in 64-bit Rattle MIR

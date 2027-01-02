@@ -236,8 +236,7 @@ const GROUP_COST = 256;
 interface Group {
 	consumer: Moq.Group.Consumer;
 	frames: ReceivedFrame[]; // decode order
-	gap?: boolean; // The ordered read gave up on groups just below this one.
-	aged?: boolean; // Those were too old or evicted, and nothing of this one was read since.
+	gap?: Causes; // Why groups just below this one were given up, until something of this one is read.
 	costs: number[]; // What each of frames holds against the max buffer
 	empty: boolean; // no wire frame was published; empty groups mean nothing
 	media: boolean; // a decodable (non-marker) frame was buffered
@@ -298,6 +297,19 @@ interface Cadence {
 	depth: number;
 }
 
+// Why this reader goes without a group: it dropped one it held to catch up, upstream expired or evicted
+// it, or it never came.
+type Cause = "shed" | "expired" | "missing";
+type Causes = ReadonlySet<Cause>;
+
+// Keys given up since the last item read, reported as one warning.
+interface Gapped {
+	from: bigint;
+	to: bigint;
+	causes: Causes;
+	behind?: number; // How far the reader was behind the newest content on reaching them, in microseconds.
+}
+
 // Whether media ended because it aged out or a cache evicted it, rather than never arriving.
 function agedOut(err: unknown): boolean {
 	return err instanceof Errors.Stream && (err.code === StreamCode.Old || err.code === StreamCode.Evicted);
@@ -325,6 +337,12 @@ interface Pulled {
 	first?: Moq.Group.Frame;
 }
 
+// What the ordered read handed over, or a group of it dropped here because it waited too long.
+type Pull =
+	| ({ kind: "group" } & Pulled)
+	| Extract<Moq.Track.Item, { kind: "gap" }>
+	| { kind: "shed"; end: bigint; landed: Instant };
+
 /**
  * Reads frames from a MoQ track in group order through its ordered read, buffering groups and skipping
  * ones that fall the max delay behind. The ordered read decides every hole and where delivery starts:
@@ -337,10 +355,8 @@ export class Consumer {
 	// The estimate learns from ordered delivery, an owned arrival subscription,
 	// or the caller's live observer, which may be disabled between updates.
 	#observation: "delivery" | "owned" | "external" | "paused";
-	// The ordered read gave up on groups since the last one it returned.
-	#gap = false;
-	// Whether those aged out, as {@link evicted} reports.
-	#aged = false;
+	// Why groups were given up since the last one buffered, if any were.
+	#gap?: Causes;
 	// When each gap given up before the join's boundary was known landed, by the key it ends at: told to
 	// the estimate once the boundary is known. Only gaps ahead of the first group are kept, the newest
 	// MAX_UNJOINED at most, with ends and landings both ascending.
@@ -374,9 +390,9 @@ export class Consumer {
 	#lost = false;
 	// That media aged out, as {@link evicted} reports.
 	#lostAged = false;
-	// The ordered reader gave up on keys since the last item read: a loss only if the next item does
-	// not continue the timeline, since a publisher keying groups by timestamp never produced most keys.
-	#gapped?: { from: bigint; to: bigint };
+	// Keys were given up since the last item read: a loss only if the next item does not continue the
+	// timeline, since a publisher keying groups by timestamp never produced most keys.
+	#gapped?: Gapped;
 	// The furthest presentation point read so far: max(timestamp + duration), endpoints included.
 	// Undefined until the first item, so a loss before it is no gap.
 	#edge?: number;
@@ -434,8 +450,9 @@ export class Consumer {
 
 	#evicted = new Signal(false);
 	/**
-	 * Whether the reader waits because the media due next aged out or was evicted, until it reads past
-	 * the loss. For reporting why playback stalled only: never recover on it.
+	 * Whether the reader waits because the media due next aged out or was evicted upstream, until it
+	 * reads past the loss. Media it held and dropped to catch up does not count. For reporting why
+	 * playback stalled only: never recover on it.
 	 * @internal
 	 */
 	readonly evicted: Getter<boolean> = this.#evicted;
@@ -578,10 +595,10 @@ export class Consumer {
 						if (pulled.kind === "group") pulled.group.close();
 						continue;
 					}
-					if (pulled.kind === "gap") {
-						this.#gap = true;
-						if (agedOut(pulled.error)) {
-							this.#aged = true;
+					if (pulled.kind !== "group") {
+						const cause = pulled.kind === "shed" ? "shed" : agedOut(pulled.error) ? "expired" : "missing";
+						this.#gap = new Set(this.#gap).add(cause);
+						if (cause === "expired") {
 							// A read already waiting learns why.
 							this.#notify?.();
 							this.#notify = undefined;
@@ -600,9 +617,8 @@ export class Consumer {
 						});
 					}
 					if (opening) refill?.open(pulled.group.start);
-					this.#add(pulled, this.#gap, this.#aged);
-					this.#gap = false;
-					this.#aged = false;
+					this.#add(pulled, this.#gap);
+					this.#gap = undefined;
 				}
 			}
 			if (!this.#signals.abort.aborted) {
@@ -616,16 +632,13 @@ export class Consumer {
 	}
 
 	// `item` and every item the ordered read holds behind it, up to the max buffer. A group that fell the
-	// subscription's live max behind the newest while it waited there reads as a gap: the read hands over
-	// whatever it holds, so a player would otherwise work through all a stall made late. Judged once, as
-	// pulled. Mirrors Rust's `Consumer::shed`.
-	#pull(
-		ordered: Moq.Track.Ordered,
-		item: Moq.Track.Item,
-	): (({ kind: "group" } & Pulled) | Extract<Moq.Track.Item, { kind: "gap" }>)[] {
+	// subscription's live max behind the newest while it waited there is shed, which reads as a gap: the
+	// read hands over whatever it holds, so a player would otherwise work through all a stall made late.
+	// Judged once, as pulled. Mirrors Rust's `Consumer::shed`.
+	#pull(ordered: Moq.Track.Ordered, item: Moq.Track.Item): Pull[] {
 		const budget = liveMax(ordered.subscription.peek());
 		if (budget === undefined) return [item];
-		const items: (({ kind: "group" } & Pulled) | Extract<Moq.Track.Item, { kind: "gap" }>)[] = [];
+		const items: Pull[] = [];
 		let used = this.#used;
 		// Whether the last group starts past the budget: only where the next one starts says it is late,
 		// so a full buffer still looks for that.
@@ -662,7 +675,7 @@ export class Consumer {
 		let landed: Instant | undefined;
 		for (let i = items.length - 1; i >= 0; i--) {
 			const pulled = items[i];
-			if (pulled.kind === "gap") {
+			if (pulled.kind !== "group") {
 				// What the ordered read gave up itself still succeeded the group below it.
 				landed = pulled.landed ?? landed;
 				continue;
@@ -684,16 +697,14 @@ export class Consumer {
 			const stale = landed !== undefined && (behind >= budget || now().since(landed).asMicros() >= budget);
 			reach = start ?? reach;
 			// A group that failed before any of it arrived replaces nothing.
-			const failed = !pulled.first && group.done && group.closed.peek() instanceof Error;
+			const error = group.closed.peek();
+			const failed = !pulled.first && group.done && error instanceof Error;
 			if (!failed) landed = group.created;
 			if (!stale) continue;
-			items[i] = {
-				kind: "gap",
-				start: group.start,
-				end: group.start + 1n,
-				error: new Errors.Stream(StreamCode.Old, { message: "late" }),
-				landed: group.created,
-			};
+			const gap = { end: group.start + 1n, landed: group.created };
+			// One that upstream cut short was not whole to drop.
+			items[i] =
+				error instanceof Error ? { kind: "gap", start: group.start, error, ...gap } : { kind: "shed", ...gap };
 			group.close();
 		}
 		return items;
@@ -742,14 +753,13 @@ export class Consumer {
 	}
 
 	// Buffer a group in start order and watch it for frames.
-	#add({ group: consumer, first }: Pulled, gap = false, aged = false): void {
+	#add({ group: consumer, first }: Pulled, gap?: Causes): void {
 		const group: Group = {
 			consumer,
 			first,
 			frames: [],
 			costs: [],
 			gap,
-			aged,
 			empty: true,
 			media: false,
 			index: 0,
@@ -1418,16 +1428,26 @@ export class Consumer {
 					const known = verdict !== undefined || head.fault !== undefined || head.consumer.done;
 					if (known) {
 						// A gap an empty group carries still marks the next frame, which follows the loss.
-						if (head.gap && !contiguous) {
+						if (!contiguous && (head.gap || !empty)) {
+							const gapped: Gapped = {
+								from: this.#gapped?.from ?? this.#active,
+								to: head.consumer.start,
+								causes: new Set([
+									...(this.#gapped?.causes ?? []),
+									...(head.gap ?? ["missing" as const]),
+								]),
+								behind: this.#gapped?.behind ?? this.#behind(),
+							};
 							// The head's first frame may not have landed yet, so the next item read decides.
-							this.#gapped = { from: this.#gapped?.from ?? this.#active, to: head.consumer.start };
-						} else if (!contiguous && !empty) {
-							this.#lost = true;
-							// Before the first media, nothing was read to lose.
-							if (this.#start !== undefined)
-								console.warn(
-									`skipping missing groups: track=${this.#track.name} ${this.#active} -> ${head.consumer.start}`,
-								);
+							if (head.gap) this.#gapped = gapped;
+							else {
+								this.#lost = true;
+								// Before the first media, nothing was read to lose.
+								if (this.#start !== undefined) {
+									this.#gapped = undefined;
+									this.#warnGapped(gapped);
+								}
+							}
 						}
 						this.#active = head.consumer.start;
 						this.#catchUp();
@@ -1442,7 +1462,7 @@ export class Consumer {
 				const key = head.consumer.start;
 				const frame = head.frames.shift();
 				if (frame) {
-					head.aged = false;
+					head.gap = undefined;
 					this.#refund(head, head.costs.shift() ?? 0);
 					const end = this.#format.end?.(frame);
 					if (end !== undefined) {
@@ -1549,7 +1569,8 @@ export class Consumer {
 			this.#wake();
 
 			// Nothing is left to read ahead of whatever was lost. A join that read nothing lost nothing.
-			const aged = this.#lostAged || (this.#groups.length > 0 ? this.#groups[0].aged === true : this.#aged);
+			const gap = this.#groups.length > 0 ? this.#groups[0].gap : this.#gap;
+			const aged = this.#lostAged || gap?.has("expired") === true;
 			this.#evicted.set(aged && this.#edge !== undefined);
 
 			const abort = this.#signals.abort;
@@ -1669,7 +1690,7 @@ export class Consumer {
 		this.#evicted.set(false);
 		if (gapped && edge !== undefined && (!timed || !ptsContiguous(edge, resume))) {
 			lost = true;
-			console.warn(`skipping missing groups: track=${this.#track.name} ${gapped.from} -> ${gapped.to}`);
+			this.#warnGapped(gapped);
 		}
 		this.#advance(read.kind === "frame" ? resume + (read.frame.duration?.asMicros() ?? 0) : resume);
 		if (!lost || edge === undefined) return read;
@@ -1678,6 +1699,24 @@ export class Consumer {
 		const timestamp = Math.min(edge, resume);
 		this.#next = read;
 		return { kind: "gap", timestamp: Duration.micros(timestamp), duration: Duration.micros(resume - timestamp) };
+	}
+
+	// How far what was read so far trails the newest content, in microseconds: the newest buffered, or the
+	// publisher's largest, which a full max buffer leaves in the transport.
+	#behind(): number | undefined {
+		if (this.#edge === undefined) return undefined;
+		const scale = this.#groups[0]?.scale;
+		const largest = scale && this.#largest !== undefined ? (Number(this.#largest) / scale) * 1_000_000 : undefined;
+		const latest = this.#groups.findLast((group) => group.latest !== undefined)?.latest;
+		if (largest === undefined && latest === undefined) return undefined;
+		return Math.max(0, Math.max(largest ?? 0, latest ?? 0) - this.#edge);
+	}
+
+	#warnGapped({ from, to, causes, behind }: Gapped): void {
+		const lag = behind === undefined ? "" : ` behind=${Math.round(behind / 1000)}ms`;
+		console.warn(
+			`skipping ${[...causes].sort().join("+")} groups: track=${this.#track.name} ${from} -> ${to}${lag}`,
+		);
 	}
 
 	#advance(end: number): void {

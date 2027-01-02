@@ -230,7 +230,7 @@ impl Clone for Consumer {
 			stats: self.stats.clone(),
 			expiry: self.expiry.clone(),
 			expired: self.expired,
-			single: self.single,
+			single: false,
 			lapse: Lapse::Off,
 			adopted: self.adopted,
 			carry: self.carry.as_deref().cloned().map(Box::new),
@@ -1220,9 +1220,12 @@ impl Consumer {
 	fn poll_peek_frame_copy(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Info>>> {
 		// A flight's rider drops the frames below its own, which only reading them does.
 		if self.ride_mut().is_some_and(|ride| ride.skip > 0) {
-			return self
+			let partial = self.cursor.partial;
+			let result = self
 				.poll_next_frame_copy::<false>(waiter)
 				.map_ok(|frame| frame.map(|frame| *frame));
+			self.cursor.partial = partial;
+			return result;
 		}
 		if self.expired {
 			return Poll::Ready(Err(Error::Stream(StreamError::Old)));
@@ -1988,3 +1991,6 @@ impl Consumer {
 		self.poll_expired_if_blocked(waiter, res)
 	}
 }
+
+#[cfg(test)]
+mod test;

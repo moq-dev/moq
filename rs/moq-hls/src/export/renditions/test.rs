@@ -42,7 +42,18 @@ fn windowed_catalog_rows_follow_hls_live_kind_rules() {
 	catalog.audio.renditions.insert("second".into(), second);
 	producer.sync(&source, &catalog);
 	assert!(producer.get(Kind::Audio, "first").is_none());
-	assert!(producer.get(Kind::Audio, "second").is_some());
+	let second = producer.get(Kind::Audio, "second").expect("synced");
+	assert!(second.is_enabled());
+
+	// The same identity may finish in place. Keep the rendition and its master-playlist status so
+	// its existing window remains readable, rather than treating the update like a new ended-only row.
+	catalog.audio.renditions.get_mut("second").unwrap().end = Some(2_000);
+	producer.sync(&source, &catalog);
+	let finished = producer
+		.get(Kind::Audio, "second")
+		.expect("finished rendition stays listed");
+	assert!(Arc::ptr_eq(&second, &finished));
+	assert!(finished.is_enabled());
 
 	let mut end_only = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 	end_only.end = Some(2_000);
@@ -58,4 +69,25 @@ fn windowed_catalog_rows_follow_hls_live_kind_rules() {
 	catalog.audio.renditions.insert("vod".into(), vod);
 	producer.sync(&source, &catalog);
 	assert!(producer.get(Kind::Audio, "vod").is_some());
+}
+
+#[test]
+fn wait_ignores_windowed_renditions() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let (origin, _driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+	let source = moq_mux::Source::new(origin.consume(), broadcast.consume());
+	let (spawner, _driver) = Spawner::new();
+	let producer = Producer::new(Duration::from_secs(30), spawner, false);
+	let mut catalog = Catalog::default();
+	let _watching = producer.subscribe();
+	let mut ended = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+	ended.autoselect = true;
+	catalog.audio.renditions.insert("live".into(), ended.clone());
+	ended.end = Some(2_000);
+	catalog.audio.renditions.insert("ended".into(), ended);
+
+	producer.sync(&source, &catalog);
+	let state = producer.state.read();
+	assert!(state.waiting.contains_key(&(Kind::Audio, "live".into())));
+	assert!(!state.waiting.contains_key(&(Kind::Audio, "ended".into())));
 }

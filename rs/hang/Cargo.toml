@@ -40,7 +40,7 @@ anyhow = { workspace = true }
 kio = { path = "../kio", features = ["sim"] }
 moq-mux = { path = "../moq-mux" }
 moq-tokio = { path = "../moq-tokio", features = ["_test"] }
-tokio = { workspace = true, features = ["macros", "fs"] }
+tokio = { workspace = true, features = ["fs", "macros", "test-util"] }
 url = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 

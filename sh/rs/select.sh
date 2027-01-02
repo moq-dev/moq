@@ -5,7 +5,7 @@
 # selected crates that sh/rs/send-depth.sh covers. `minimal` checks each library
 # crate alone without its default features.
 #
-# Usage: sh/rs/select.sh check|check-test|lint|lint-targets|doc|fix|test|sweep|platform|cross|send-depth|minimal|nvidia LISTFILE|--all
+# Usage: sh/rs/select.sh check|check-test|lint|lint-targets|doc|fix|test|sweep|platform|cross|send-depth|minimal|nvidia|test-strict LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
 # workspace, as is a change to anything every crate is built or tested by, such
@@ -16,7 +16,7 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
-usage="usage: sh/rs/select.sh check|check-test|lint|lint-targets|doc|fix|test|sweep|platform|cross|send-depth|minimal|nvidia LISTFILE|--all"
+usage="usage: sh/rs/select.sh check|check-test|lint|lint-targets|doc|fix|test|sweep|platform|cross|send-depth|minimal|nvidia|test-strict LISTFILE|--all"
 action=${1:?$usage}
 list=${2:?$usage}
 
@@ -25,7 +25,7 @@ cd "$(git rev-parse --show-toplevel)"
 # Direct invocations enter the managed shell before touching Cargo. The
 # supervised invocation below then captures one metadata snapshot for all
 # package, feature, target, and platform helpers.
-if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
+if [[ "$action" != test-strict && "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
     exec bash sh/local.sh bash sh/rs/select.sh "$@"
 fi
 
@@ -231,6 +231,13 @@ wants() {
     [[ "$packages" == ALL ]] || grep -qxE "$1" <<<"${names// /$'\n'}"
 }
 
+# Memoize test runs against the same selection as the test command, including
+# dependents and lockfile seeds. select.test.py checks this list against rs/.
+if [[ "$action" == test-strict ]]; then
+    if wants '(moq-mux|moq-relay|moq-srt|moq-tokio|moq-uring|moq-video|moq-webrtc|xtask)'; then echo strict; fi
+    exit 0
+fi
+
 if [[ "$action" == nvidia ]]; then
     if wants '(moq-video|moq-transcode)' || grep -qxE '(flake\.(lock|nix)|nix/.*|sh/rs/nvidia\.sh|\.github/actions/rust-cache/.*|\.github/workflows/queue(-nvidia|-build)?\.yml)' "$list"; then
         echo true
@@ -255,7 +262,8 @@ seeded() {
 # targets are 64-bit little-endian.
 platform_crates() {
     local files rc=0
-    files=$(git grep --untracked -lE \
+    # Git starts a thread per CPU, which on a large host spend more time on locks than on the search.
+    files=$(git -c grep.threads=8 grep --untracked -lE \
         'target_(os|family|env|vendor|arch)([^a-z_]|$)|cfg(_attr)?!?\((.*[^a-z_:])?(unix|windows)([^a-z_]|$)|^[[:space:]]*(unix|windows)[[:space:]]*[,)]|std::os::|CARGO_CFG_TARGET_|^\[target\.([^.]*-|.*(unix|windows|target_))|signal::(\{.*)?(unix|windows)|Unix(Stream|Listener|Datagram)|(^|[^[:alnum:]_])(libc|nix|rustix|windows_sys)::|^(\[.*dependencies\.)?(libc|nix|rustix|windows(-[a-z]+)*)([[:space:]]*=|[].])' \
         -- 'rs/*.rs' 'rs/*/Cargo.toml') || rc=$?
     ((rc <= 1)) || return "$rc"

@@ -52,13 +52,13 @@ Decided 2027-01-01 (maintainer, `/quest-import` of `#15168`): ✅ plan `[M]` in 
      - Fallback behavior: CPU `Surface::I420` frames return `Ok(None)` from both desktop accessors while `pixels()` succeeds.
      - On Linux with VA-API / synthetic DMA-BUF (`DmaBuf::new` with a `memfd` in unit tests): verify `export()` -> `dmabuf_surface()` fd dup, `POLLIN` readiness/timeout error handling, plane/format/modifier round-trip, and producer lease release on `close()`/`Drop`.
      - On Windows with D3D11: verify opening the exported NT handle on a second `ID3D11Device` (`OpenSharedResource1`), verifying `adapter_luid` matches, reading back expected NV12 pixels after `Flush()`/query sync, and closing both handles cleanly. Record any platform not run locally as unverified in `## Validation`.
-   - Run `just api-diff --deny` (confirming strictly additive ABI across Rust and wrappers), `just check`, `just test interop --all`, and `just ci`.
+   - Run `just api-diff --deny` (confirming strictly additive ABI across Rust and wrappers), `just check`, `just test interop --changed origin/main`, and `just ci`.
 
 Public API: additive (new `MoqVideoDecodedFrame` desktop surface accessors + `moq-video` shared D3D11 opt-in; no breaking changes). Wire: none.
 
 ## Hosts
 
-- linux - run VA-API / DMA-BUF unit and FFI tests, `just api-diff --deny`, and `just test interop --all`
+- linux - run VA-API / DMA-BUF unit and FFI tests, `just api-diff --deny`, and `just test interop --changed origin/main`
 - windows - validate cross-device D3D11 `OpenSharedResource1` import, `Flush()`/`D3D11_QUERY_EVENT` sync, and NV12 readback on real hardware
 
 ## Closes

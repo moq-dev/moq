@@ -27,11 +27,15 @@ Recent friction includes `#14478`'s revert (rescan creep, `Step::Since` livelock
 
 ### What to prototype and measure
 
-1. **Single pure sans-IO `PlaylistIndex` prototype (~600-900 LOC):**
+1. **Single pure sans-IO `PlaylistIndex` prototype (~600-900 LOC) + export hot-path floor:**
    - Design one pure index function / state machine projecting `(CatalogHistory, GroupTimingWindow)`, where each group carries `(key, prev: Prev, end, frame_times)` from `moq-lite-08`, into `(MediaPlaylist, SegmentPlan)` identically for:
      - Sliding-window live HLS
      - Fixed-window LL-HLS parts (`#14725`) and lazy encoder activation (`#12403`)
      - Bounded/full VOD range playlists (`Rendition::vod`)
+   - **Export physics-floor targets (verified hot-path bottlenecks on `main`)**:
+     - Track `edge` / `last_part` as O(1) metadata instead of cloning the full `segments::Window` `Snapshot` on every blocking-reload poll and every sibling rendition in `rs/moq-hls/src/export/rendition/parts.rs:25-39` and `server/routes.rs:355-391`.
+     - Eliminate O(part²) LL-HLS part re-muxing (`rs/moq-hls/src/export/rendition/fetch.rs:79-99` looping `0..=part` from scratch on non-overlapping requests) and `Weak<SharedCut>` post-reader discard (`fetch.rs:170-189`) via a bounded byte-budgeted ring of already-cut immutable segment/part `Bytes` (serving repeat viewers via O(1) `Bytes::clone()` in ~50 ns instead of ms-scale MoQ fetch + fMP4 mux).
+     - Cache rendered media playlist `Bytes` keyed by `(window_revision, skip_mode, ll_mode, hold_back)` (accounting for `_HLS_skip` delta vs full playlists and cross-sibling `hold_back` from `rs/moq-hls/src/server/routes.rs:355,392-400` and `rs/moq-hls/src/export/playlist.rs:193-214`, or caching immutable per-segment lines independent of request headers/skip directives) instead of re-formatting every segment/part `String` from `String::new()` on every HTTP request (`playlist.rs:136-295`), templating per-viewer query params only when present.
    - Isolate legacy fallbacks (inline-SPS keyframe size probing `Probe`, untimed tracks, `lite-07` gap recovery without `Prev`) behind an explicit edge adapter outside the core index.
    - Evaluate removing the embedded push-recorder cursor (`retained`, `lost_before`, `resets`, `produced`) from `segments::State` in favor of either `moq-archive` native recording or an external HTTP/library consumer, auditing all workspace callers (`moq-cli/src/hls/record.rs` and tests) to quantify migration impact.
 2. **Verification and `klaw` invariants:**
@@ -46,6 +50,7 @@ Public API: none (spike). Wire: none.
 
 ## Related
 
+- [Adopt kodecs-mp4 in moq-mux](/quest/0.23.x/kodecs-mp4.md) - replaces legacy double-copy `fmp4` muxing with `kodecs-mp4`'s vectored fragment emitter
 - [Redesign moq-net and moq-lite-08 in native Rattle for 0.23](/quest/0.23/moq-net-redesign/README.md) - introduces `Prev` predecessor links and `GroupCache` that eliminate `pending_gap`/`recovered_skip`
 - [Remove metadata frame sizes and serve timing-only metadata from moq-transcode](/quest/0.23/kixel-net/timing-only-metadata.md) - introduces timing-only metadata for lazy HLS renditions
 - [Start a lazy HLS encoder only when a player fetches media](/quest/0.23.x/hls-lazy-demand.md) - stays independent; evaluated for simplification if this spike keeps

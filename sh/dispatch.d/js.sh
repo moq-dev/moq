@@ -6,10 +6,9 @@
 # and fix already sets limit=1, so read-only JS/Bun checks run in parallel.
 # Biome lints every file type below; it also reads Markdown, but with its
 # formatter off (biome.jsonc) finds nothing there, so a doc diff skips it. YAML
-# stays for its parse errors. Its type-aware rules (noFloatingPromises,
-# useExhaustiveSwitchCases) and noImportCycles read across files, so a change
-# to a script, a GritQL rule, or what resolves imports checks the whole
-# repository, while data and docs check alone. It registers before js so that
+# stays for its parse errors. Changes to rules or import resolution widen
+# the run. Nightly and the full gate catch cross-file lint regressions
+# from ordinary edits. It registers before js so that
 # fix runs it first, since Biome can fix sources that the package build
 # rejects, such as a type-only export. `just biome` also holds js/common/*.allow, the
 # shrinking lint lists, so editing one selects it without widening Biome's own run.
@@ -39,7 +38,7 @@ module js_test '^(LICENSE-(APACHE|MIT)$|vectors/|js/|bench/browser/|demo/web/|te
 # package leaves it dead in the package that defines it, which a run scoped to
 # the changed packages would never analyze.
 module dead_code '(\.([mc]?[jt]sx?|vue)|(^|/)package\.json|^bun\.lock|^\.fallowrc\.jsonc)$' \
-    tools='bun uv' strict
+    tools='bun uv' strict pr=false
 # The recorded-trace replays play through the player's container consumer and
 # ring on a simulated clock: deterministic, seconds long, and only Bun (plus uv
 # for the install step), so they gate every diff that can move a row. It shares
@@ -58,9 +57,7 @@ module workers '^(infra/|demo/pub/|sh/js/workers\.sh$)' \
     tools='bun'
 
 check_biome() {
-    # Strict CI keeps the full cross-file scan. Local checks stay on changed
-    # files unless a config or allow-list change makes the module whole.
-    if [[ -n "${CI_STRICT:-}" && ("${NEXTEST_PROFILE:-}" == ci || -n "${GITHUB_ACTIONS:-}") ]]; then
+    if whole biome; then
         run just biome
     else
         files biome

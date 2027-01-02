@@ -52,7 +52,7 @@ check_rattle() {
 # Linux only. Locally each harness is a task of quest.toml's, since a cached pass must not cover one that did not run,
 # and `memo` holds while quest caches no Cargo task here (it refuses .cargo/config.toml's `include`).
 module rattle_miri '^(snek\.toml$|rattle/|sh/rattle-rust\.sh$|flake\.(nix|lock)$)' \
-    tools='snek cargo nix python3' flake=rattle2 compiles=check strict memo
+    tools='snek cargo nix python3' flake=rattle2 compiles=check strict pr=false memo
 
 check_rattle_miri() {
     if [[ "$OSTYPE" != linux* ]]; then

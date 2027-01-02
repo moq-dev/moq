@@ -2309,6 +2309,22 @@ fn a_peek_sizes_the_next_frame_without_reading_it() {
 	}
 }
 
+#[test]
+fn a_clone_that_never_peeks_still_prefetches() {
+	let mut group = Info { start: 0 }.produce();
+	group.put_at(0, "a");
+	group.put_at(1, "b");
+	let mut reader = group.consume();
+	assert!(matches!(
+		reader.poll_peek_frame(&kio::Waiter::noop()),
+		Poll::Ready(Ok(Some(_)))
+	));
+	let mut clone = reader.clone();
+	assert_eq!(read_plain(&mut clone).unwrap(), read_plain(&mut reader).unwrap());
+	assert!(!clone.cursor.prefetch.is_drained());
+	assert!(reader.cursor.prefetch.is_drained());
+}
+
 /// A peek at frames an earlier read already buffered answers from them.
 #[test]
 fn a_peek_sizes_buffered_frames() {

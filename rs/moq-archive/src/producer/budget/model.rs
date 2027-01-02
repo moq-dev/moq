@@ -11,11 +11,11 @@ use super::Ledger;
 
 /// The largest frame, standing in for [`MIN`](super::MIN).
 const LARGEST: u64 = 2;
-const TRACKS: [u64; 3] = [0, 1, 2];
+const TRACKS: [u64; 4] = [0, 1, 2, 3];
 const TOTAL: u64 = 10;
-/// The level each track charges: two share a producer, and the third has its own.
-const PRODUCERS: [u64; 3] = [12, 12, 13];
-const LEVELS: [u64; 4] = [TOTAL, 11, 12, 13];
+/// Each pair of tracks shares a producer in a different group.
+const PRODUCERS: [u64; 4] = [12, 12, 15, 15];
+const LEVELS: [u64; 5] = [TOTAL, 11, 12, 14, 15];
 
 /// What a track does when a frame finds no room beside the object it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,21 +53,22 @@ enum Step {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Recorders {
 	ledger: Ledger,
-	tracks: [Track; 3],
+	tracks: [Track; 4],
 	rule: Rule,
 }
 
 impl Recorders {
-	/// A total of `total`, a group of the same size, and producers of `producer`.
+	/// A total of `total`, with two competing groups whose combined demand exceeds it.
 	fn new(rule: Rule, total: u64, producer: u64) -> Self {
 		let mut ledger = Ledger::default();
 		ledger.open(TOTAL, None, total);
 		ledger.open(11, Some(TOTAL), total);
 		ledger.open(12, Some(11), producer);
-		ledger.open(13, Some(11), producer);
+		ledger.open(14, Some(TOTAL), total);
+		ledger.open(15, Some(14), producer);
 		Self {
 			ledger,
-			tracks: [Track::Building(0); 3],
+			tracks: [Track::Building(0); 4],
 			rule,
 		}
 	}
@@ -220,7 +221,8 @@ impl Fair for Recorders {
 
 /// Whether every track that waits is admitted, or gives up, however the others behave.
 fn check(rule: Rule, total: u64, producer: u64) -> Result<(), &'static str> {
-	let admitted = [0, 1, 2].map(|track| {
+	let admitted = TRACKS.map(|track| {
+		let track = track as usize;
 		Property::leads_to(
 			"Admitted",
 			move |s: &Recorders| s.waiting(track),
@@ -232,6 +234,17 @@ fn check(rule: Rule, total: u64, producer: u64) -> Result<(), &'static str> {
 		Err(klaw::Error::Violation(violation)) => Err(violation.rule),
 		Err(err) => panic!("{err:?}"),
 	}
+}
+
+/// Two distinct groups can exhaust the total while each still fits its own limit.
+#[test]
+fn competing_groups_queue_at_the_total() {
+	let mut model = Recorders::new(Rule::StoreFirst, 3, 2);
+	let last = TRACKS.len() - 1;
+	model.queue(0, 2, 0);
+	model.queue(last, 2, 0);
+	assert_eq!(model.ledger.tickets[&TRACKS[last]].at, TOTAL);
+	model.invariant().unwrap();
 }
 
 #[test]

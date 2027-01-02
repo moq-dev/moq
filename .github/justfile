@@ -63,9 +63,9 @@ action-smoke:
     set -euo pipefail
     just --version
 
-# Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, and that the Rust selector still holds for the live Rust sources.
-check:
-    sh/xtask jobs check
+# Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, and that the Rust selector still holds for the live Rust sources. GROUPs of sh/gh/check.txt limit it to those.
+check *groups:
+    sh/gh/check.sh {{ groups }}
 
 # Repository tooling tests, which sh/gh/tooling-tests.py finds: all of them, or
 # given CHANGED, a file listing the paths the merge gate's `tooling` module

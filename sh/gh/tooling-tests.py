@@ -35,6 +35,7 @@ GROUPS = {
     # These read sources and manifests across the tree, so any file is an input.
     "sh/rs/": "tooling-tree",
     "sh/js/": "tooling-tree",
+    "sh/dispatch-query.test.py": "tooling-tree",
     "sh/quest-tasks.test.py": "tooling-tree",
     # Half a minute, which other script edits need not repeat.
     "sh/api-diff/": "tooling-api-diff",
@@ -49,7 +50,7 @@ def discover() -> list[str]:
         stdout=subprocess.PIPE,
         text=True,
     ).stdout.split("\0")
-    # `just gh check` runs these whole on every diff.
+    # `just gh check` runs these whole on every diff that can break them.
     checked = {line.split()[-1].removeprefix("./") for line in Path("sh/gh/check.txt").read_text().splitlines()}
 
     def owned(path: Path) -> bool:

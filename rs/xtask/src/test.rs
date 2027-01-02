@@ -45,7 +45,6 @@ fn parses_top_level_and_harness_commands() {
 
 #[test]
 fn parses_jobs_and_forwarded_arguments() {
-	assert!(matches!(parse(&["jobs", "check"]), Task::Jobs(_)));
 	let Task::Jobs(args) = parse(&["jobs", "test", "changed.txt"]) else {
 		panic!("expected jobs test")
 	};
@@ -75,6 +74,22 @@ fn parses_jobs_and_forwarded_arguments() {
 		};
 		assert!(matches!(args.action, super::harness::Action::Lock { command, .. } if command == ["echo", "-n"]));
 	}
+}
+
+#[test]
+fn env_mutation_lint_caps_git_grep_threads() {
+	let output = std::process::Command::new("bash")
+		.args(["-euo", "pipefail", "-c", super::jobs::ENV_MUTATION])
+		.env("GIT_TRACE2_EVENT", "2")
+		.env("GIT_TRACE2_CONFIG_PARAMS", "grep.threads")
+		.output()
+		.unwrap();
+	let trace = String::from_utf8_lossy(&output.stderr);
+	assert!(output.status.success(), "{trace}");
+	assert!(
+		trace.contains(r#""scope":"command","param":"grep.threads","value":"8""#),
+		"{trace}"
+	);
 }
 
 #[test]

@@ -112,7 +112,7 @@ fn resolved(short_side: u32) -> Resolved {
 		short_side,
 		size: Size::new(short_side * 16 / 9, short_side),
 		bitrate: Rate::from_bps(600_000),
-		ceiling: None,
+		cap: None,
 		codec: moq_video::encode::Codec::H264,
 		framerate: Some(fps(30)),
 		cadence: Cadence::All,
