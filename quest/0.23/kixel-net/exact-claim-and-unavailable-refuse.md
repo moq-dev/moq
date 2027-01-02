@@ -31,9 +31,9 @@ Decided 2027-01-02 (afk, /quest-afk): add 0x8 Exact claim wire flag and RefuseCo
 ### 3. Retryable `RefuseCode::UNAVAILABLE` failover (`rs/kixel-net`, `js/kixel-net`)
 
 - Add `RefuseCode::UNAVAILABLE = Self(0x6)` in `rs/kixel-net/src/stream/mod.rs:61-75` and mirror it in `js/kixel-net`.
-- Update `refuse` and `Retry::next` (`rs/kixel-net/src/stream/switch.rs:270-279, 314-337`) so `RefuseCode::UNAVAILABLE` applies the `FULL` rank penalty (`load.refuse()`) and fails over via `Retry::next` with 0-RTT replay alongside `NO_CAPACITY`.
+- Update `refuse`, `Retry::next`, and `Judge::settle` (`rs/kixel-net/src/stream/switch.rs:139, 270-279, 314-337`) so `RefuseCode::UNAVAILABLE` applies the `FULL` rank penalty (`load.refuse()`) in both retrying stream dials (`refuse`) and non-retrying stream/datagram dials (`Judge::settle`), and fails over stream dials via `Retry::next` with 0-RTT replay alongside `NO_CAPACITY`.
 - When retries exhaust (or replay bytes are no longer held), settle with the actual refusing code (`UNAVAILABLE` vs `NO_CAPACITY`) rather than unconditionally replacing `UNAVAILABLE` with `NO_CAPACITY`.
-- Verify `Service::Datagram` refusal propagation carries `UNAVAILABLE` cleanly as well.
+- Verify `Service::Datagram` refusal propagation carries `UNAVAILABLE` cleanly and marks the refusing replica with `load.refuse()` via `Judge::settle` so subsequent datagram dials avoid the unhealthy replica.
 
 ### 4. Verification
 
@@ -41,7 +41,8 @@ Decided 2027-01-02 (afk, /quest-afk): add 0x8 Exact claim wire flag and RefuseCo
 - Add unit and multi-hop integration tests (Rust and JS) covering:
   - exact claim accepts exact path and refuses suffix dials at the switch/relay with `UNROUTABLE` without ever delivering `Incoming` to the exact acceptor;
   - suffix dial routes to a covering non-exact prefix claim when both an exact claim and a broader claim exist, and exact-path precedence matches the spec;
-  - `RefuseCode::UNAVAILABLE` fails over to a healthy replica with replayed 0-RTT bytes, penalizes the failing replica behind healthy ones (`FULL`), preserves `UNAVAILABLE` when all replicas fail with `UNAVAILABLE`, and never delivers duplicate side effects to a refusing replica.
+  - `RefuseCode::UNAVAILABLE` fails over stream dials to a healthy replica with replayed 0-RTT bytes, penalizes the failing replica behind healthy ones (`FULL`), preserves `UNAVAILABLE` when all replicas fail with `UNAVAILABLE`, and never delivers duplicate side effects to a refusing replica;
+  - after one tied replica refuses a `Service::Datagram` dial with `RefuseCode::UNAVAILABLE`, `Judge::settle` penalizes it (`load.refuse()`) so a subsequent datagram dial selects the healthy tied replica.
 - Run `just check`, `just drafts check`, and `just test interop --changed origin/main`.
 
 Public API: additive in `rs/kixel-net` and `@kixel/net` (`Claim::exact`, `RefuseCode::UNAVAILABLE`). Wire: breaking within unpublished `kixel-00-wip` (`Claim` `Flags` `0x8 = Exact`, `RefuseCode` `0x6 = UNAVAILABLE`).
