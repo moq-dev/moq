@@ -1,4 +1,4 @@
-Single-source proven Rattle crates emitting Rust (`mir2rs`), WasmGC/JS (`snek js`), and future FFI (`snek ffi`). See `rattle/README.md` for the crate graph and proof inventory.
+Single-source proven Rattle crates emitting Rust (`mir2rs`), wasm32/JS (`snek js`), and future FFI (`snek ffi`). See `rattle/README.md` for the crate graph and proof inventory.
 
 - Keep crates small, single-owner (`&mut self` + events), `#![never_panics]`, and `#![total]`. Preserve acyclic layering: `kixel_*` never depends on `moq_*` (except `kixel_moq`, which carries MoQ over a mesh and knows nothing of its routes); core crates have zero wire-version or `moq-transport` knowledge.
 - Encode cleanup, wakeup, and permit obligations as non-droppable linear types (`Half`, `Ticket`, `Permit`, `Owed`) so forgotten paths fail to compile.

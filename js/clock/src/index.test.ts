@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 // biome-ignore lint/style/noRestrictedImports: a host task that bypasses the installed Manual clock.
 import { setTimeout as hostTimeout } from "node:timers/promises";
+import { drain } from "./host.ts";
 import {
 	Clock,
 	Duration,
@@ -405,6 +406,16 @@ test("fire waits, without a timer, until a later host task arms one", async () =
 	void sleep(Duration.nanos(7));
 	await pending;
 	expect(fired).toBe(7);
+});
+
+test("interrupt wakes a driver parked without a timer and leaves the clock reusable", async () => {
+	const clock = manual();
+	const pending = clock.fire();
+	await drain();
+	clock.interrupt();
+	await expect(pending).rejects.toThrow("time driver interrupted");
+	await clock.advance(Duration.nanos(1));
+	expect(ns(clock.now())).toBe(1);
 });
 
 test("fire resolves when a later host task arms an already-due timer", async () => {

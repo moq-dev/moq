@@ -29,8 +29,9 @@ Guidance:
      - **Fragmentation remains allowed** (SRT uses fixed 1,316-byte payloads and does no PMTUD, so forbidding fragmentation causes `EMSGSIZE` blackholes on 1,280-byte MTU tunnels).
      - **GRO cannot corrupt SRT receives**: either leave `UDP_GRO` disabled on standalone SRT sockets via that option, or move `Socket::Host` receives to `UdpSocketState::recv` and split each buffer by `meta.stride` before `Packet::parse`.
    - Split GSO transmits by `segment_size` in `Socket::Sim` so `srt_gateway` exercises the batching path.
-4. **Verification**:
-   - Measure before and after on the same multi-player real-UDP setup (8 and 32 FFmpeg/libsrt players, loopback plus a real NIC where available): report media/control `sendto`, `epoll_pwait`, wakeups per player per second, and CPU ms/player/s; confirm wakeups and media `sendto` syscalls drop several-fold.
+4. **Physics floor & verification**:
+   - **Hardware floor**: At 25 ms TS slots (`40 slots/s`), GSO coalesces ~6–7 packets/slot into **40 media `sendmsg`/s/player** (a **6.7×** drop from 268 `sendto`/s, with ~40 wakeups/s), targeting **<0.4 ms CPU/player/s** on a single socket (down from 2.8 ms/player/s) and `<100 µs` CPU/player/s once cross-player `sendmmsg` (`#9705`) layers on top.
+   - Measure before and after on the same multi-player real-UDP setup (8 and 32 FFmpeg/libsrt players, loopback plus a real NIC where available): report media/control `sendto`/`sendmsg`, `epoll_pwait`, wakeups per player per second, and CPU ms/player/s against the 40 GSO-sends/s and `<0.4 ms` CPU/player/s floor.
    - Verify SRT receiver output PCR spacing is unchanged for both remux and passthrough modes.
    - Run `cargo bench -p moq-srt --bench srt_gateway` (`clean` and `bloated`, 1/8/32 streams, `plain` and `aes`) and verify loss and retransmissions do not rise through the shallow 50 ms `bloated` bottleneck.
    - Add socket tests covering (a) `max_gso_segments() == 1` sending unconcatenated datagrams, (b) Linux loopback multi-packet SRT ingest verifying `Packet::parse` never sees coalesced GRO datagrams as one packet, and (c) standalone SRT sockets preserving IP fragmentation (verifying `may_fragment` / a 1,280-byte MTU path does not fail with `EMSGSIZE`).

@@ -8,7 +8,7 @@ Non-goals: relaxing `AGENTS.md`'s bufferbloat impairment rule (keep any random-l
 
 ## Plan
 
-Imported 2027-01-01 from [#15220](https://github.com/moq-dev/moq/issues/15220) (follow-up to merged [#15187](https://github.com/moq-dev/moq/issues/15187) at `ff040e014b`).
+Imported 2027-01-01 from [#15220](https://github.com/moq-dev/moq/issues/15220) (follow-up to merged [#15187](https://github.com/moq-dev/moq/pull/15187) at `e9fcec8482`).
 
 Decided 2027-01-01 (maintainer): plan `[M]` in `quest/0.24/` beside [bbr3-probe-burst-estimate.md](/quest/0.24/bbr3-probe-burst-estimate.md) and [kongest-kbr-bulk-drop-tail.md](/quest/0.24/kongest-kbr-bulk-drop-tail.md), explicitly allowing either a Kani-proven safe positive-evidence classifier or a proven-conservative keep-hold outcome (rejected: relaxing the whole-flight loss guard unconditionally).
 

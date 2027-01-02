@@ -33,9 +33,11 @@ Amended 2026-12-24 (maintainer, `/quest-plan` CI trim):
 - ✅ Move `cache.yml` from `push: [main]` to a daily `06:00 UTC` schedule + `workflow_dispatch` (superseding the 2026-12-07 `push: [main]` trigger in [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296) and [moq-dev/moq#13451](https://github.com/moq-dev/moq/pull/13451)).
 - ✅ Move heavy daily suites (`quic-interop` 4 external peers, `suite-tests` `fault-schedules`/`tsan`/`sweep`/`soak`/full-seed sweeps, unscoped `Gate`, `api-diff`, `features` full-workspace test, `kani`, `oss-scanner`, `ts.yml` cron, `smoke.yml` registry/upstream including weekly `moxygen`, and full 3-draft `interop-ietf`) to `weekly` while keeping fast smoke/1-pair IETF daily, and delete pure duplicates (`kuic`-vs-`kuic` QIR, `smoke.yml` 4x client matrix, standalone `c.yml`/`cpp.yml`, `features` double-compile, `drill-sensitivity`, and `instructions.sh`-covered Rust bench targets while running remaining weekly benches unpaired).
 
+Decided 2027-01-01 (maintainer, [CI tiers](https://github.com/moq-dev/moq/pull/15222)): ✅ Keep full Biome, fallow (`js dead-code`) and `rs minimal --all` (Features `isolated`, without the workspace-hack) in the daily batch. Keep every Kani suite and every generated Rust Miri harness in Weekly. The current `release` queue still runs them all through `just gate` until [release checks](/quest/0.24/release-checks.md) lands.
+
 `batch` (daily, scoped to what changed):
 
-- Fast release-check & signal members: `platform` (macOS/Windows), `x11`, `android` cross-build + emulator, `native` (`check-bbb`, `libmoq` C fixtures), `route-proof`, `kio-verify`, `media-firefox`, `priming-macos`, `video`, `runner-vm`, `ietf-conformance`, `features` (`isolated`/`media`/`crates`/`doc`), grouped fast `suite-tests` lanes (including `c/cpp sanitize` with clang and 1/10th-seed `quic-sim`/`route-sweep`/`route-race`), `interop` (`moq-lite` matrix + 1-pair latest-draft IETF + `wire-compat`), and `instructions`.
+- Fast release-check & signal members: `platform` (macOS/Windows), `x11`, `android` cross-build + emulator, `native` (`check-bbb`, `libmoq` C fixtures), `route-proof`, `kio-verify`, `media-firefox`, `priming-macos`, `video`, `runner-vm`, `ietf-conformance`, `features` (`isolated`/`media`/`crates`/`doc`), grouped fast `suite-tests` lanes (including full Biome and fallow, `c/cpp sanitize` with clang and 1/10th-seed `quic-sim`/`route-sweep`/`route-race`), `interop` (`moq-lite` matrix + 1-pair latest-draft IETF + `wire-compat`), and `instructions`.
 
 `weekly`, release-check members (still block release cuts; red runs file in `0`):
 
@@ -43,7 +45,7 @@ Amended 2026-12-24 (maintainer, `/quest-plan` CI trim):
 
 `weekly`, signal only (red runs file in `0.22.0`):
 
-- `sizes.yml`, `quic-interop` (4 external peers, no self-pair), `kani`, `oss-scanner`, full 3-draft `interop-ietf`, deduplicated `smoke.yml` (including `moxygen`, also triggered after release publishes), `fault-schedules`, `test soak`, `test route-bench`, `test steady` (`lite-07`, 900 s / 300 s warm-up), `miri`, and `miri-seeds`.
+- `sizes.yml`, `quic-interop` (4 external peers, no self-pair), `kani`, `oss-scanner`, full 3-draft `interop-ietf`, deduplicated `smoke.yml` (including `moxygen`, also triggered after release publishes), `fault-schedules`, `test soak`, `test route-bench`, `test steady` (`lite-07`, 900 s / 300 s warm-up), `miri`, `miri-seeds`, and `rattle-rust miri`.
 - [Warm-pull TLA+](/rs/kixel-net/verify/warm/README.md) until [the relay port](/quest/0.24/cache-routing/select.md) replaces it with `klaw`, `fuzz` (up to 29 a target), `audio-quality`, `video-quality`, mesh replays, Rust & JS coverage, time-based dependency audits, and unpaired weekly benchmarks (excluding targets counted by `sh/rs/instructions.sh`) + `benchmark-site` (`drill-sensitivity` and `cargo-mutants` are retired).
 
 The weekly GStreamer CI image and Smoke toolchain update are updaters that open PRs, not suites. They keep their own weekly schedules. `cache.yml` runs on a daily `06:00 UTC` schedule + `workflow_dispatch`.

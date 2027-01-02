@@ -23,7 +23,7 @@ Planned 2027-01-01 (maintainer, `/quest-plan` vision backlog audit).
    - Wire `snek js` (`mir2llvm` `wasm32` + `"workerd"` static-module export + ESM top-level `await load()`, matching [cutover-js.md](/quest/0.23/moq-net-redesign/cutover-js.md)) into `js/hang`, routing `js/hang/src/{catalog,container/format.ts,health.ts}` through `rattle/hang_catalog` and deleting the duplicated TS validation/framing logic.
    - Update `sh/dispatch.d/{rust,js,rattle}.sh` and `quest.toml` inputs, document the proven-vs-tested trust boundary in `rs/hang/README.md` and `js/hang/README.md`, and keep every `rs/hang` (`limits_test.rs`, fuzzers) and `js/hang` (`parity.test.ts`, `fuzz.test.ts`) test green.
 3. **Verify:**
-   - Run `snek prove --check`, `snek upload --check`, `snek rs verify-package`, `just rs fast hang`, `just js fast hang`, `just test interop --all`, and `just ci`.
+   - Run `snek prove --check`, `snek upload --check`, `snek rs verify-package`, `just rs fast hang`, `just js fast hang`, `just test interop --changed origin/main`, and `just ci`.
 
 Public API: potentially breaking ESM top-level `await` runtime requirement in `@moq/hang` if not already carrying it in `0.24`; no wire format changes. Wire: none.
 

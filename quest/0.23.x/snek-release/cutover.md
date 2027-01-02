@@ -50,6 +50,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Bump snek toolchain pin to snek-v0.3.0 and refresh mir/ records](/quest/0.23/bump-snek-v0-3-0.md) - prerequisite `snek` pin upgrade
 - [Revoke the crates.io token once a release publishes without it](/quest/0.23.x/revoke-crates-token.md) - relies on the same `release-rs.yml` + `environment: publish` OIDC trusted publishing registration
 - [Land release through Kixel Quest's guarded candidate instead of GitHub's merge queue](/quest/0.23.x/ci-release-guarded-candidate.md) - `release`-branch landing gate that release PRs must satisfy

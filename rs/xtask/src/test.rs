@@ -77,6 +77,22 @@ fn parses_jobs_and_forwarded_arguments() {
 }
 
 #[test]
+fn env_mutation_lint_caps_git_grep_threads() {
+	let output = std::process::Command::new("bash")
+		.args(["-euo", "pipefail", "-c", super::jobs::ENV_MUTATION])
+		.env("GIT_TRACE2_EVENT", "2")
+		.env("GIT_TRACE2_CONFIG_PARAMS", "grep.threads")
+		.output()
+		.unwrap();
+	let trace = String::from_utf8_lossy(&output.stderr);
+	assert!(output.status.success(), "{trace}");
+	assert!(
+		trace.contains(r#""scope":"command","param":"grep.threads","value":"8""#),
+		"{trace}"
+	);
+}
+
+#[test]
 fn parses_sdk_actions_and_trailing_arguments() {
 	let Task::Sdk(request) = parse(&["sdk", "stage", "--lang", "python", "--", "--locked"]) else {
 		panic!("expected sdk request")

@@ -8,12 +8,12 @@ Non-goals: changing QMux wire formats or `rattle/qmux` behavior (already cut ove
 
 ## Plan
 
-Split 2027-01-01 during `/quest-plan` review of [rs-cutover.md](/quest/0.23.x/rattle-qmux/rs-cutover.md): `kuic` exports `pub mod mux` and is not in `version.json`'s `exemptions`, so deleting it during `0.23.x` `phase = "additive"` would fail `just api-diff --deny`. Keeping the cutover additive in `0.23.x` and deleting the deprecated module here in `0.24` gives both immediate single-source execution in `0.23.x` and clean deletion in `0.24`.
+Split 2027-01-01 during `/quest-plan` review of [rs-cutover.md](/quest/0.23.x/rattle-qmux/rs-cutover.md): `kuic` exports `pub mod mux` as a published crate (`groups.rust.kuic`), so deleting it during `0.23.x` `phase = "additive"` would fail `just api-diff --deny`. Keeping the cutover additive in `0.23.x` and deleting the deprecated module here in `0.24` gives both immediate single-source execution in `0.23.x` and clean deletion in `0.24`.
 
 Steps:
 1. Replace `pub use kuic::connection::mux::Version;` in `rs/qmux/src/lib.rs` with `rs/qmux`'s own `Version` type backed by `rattle/qmux`.
 2. Delete `rs/kuic/src/connection/mux/*`, `pub mod mux;` in `rs/kuic/src/connection/mod.rs`, and `rs/kuic/benches/mux.rs` (plus any remaining `kuic::connection::mux` doc or workspace references).
-3. Mark the PR title `!`, record the removal in `## Impact` for `MIGRATE.md`, and verify `just rs fast kuic`, `just rs fast qmux`, `just test interop --all`, and `just ci`.
+3. Mark the PR title `!`, record the removal in `## Impact` for `MIGRATE.md`, and verify `just rs fast kuic`, `just rs fast qmux`, `just test interop --changed origin/main`, and `just ci`.
 
 Public API: breaking removal of deprecated `kuic::connection::mux` (and `qmux::Version` re-export type identity). Wire: none.
 

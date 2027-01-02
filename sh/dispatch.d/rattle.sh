@@ -3,7 +3,7 @@
 # Sourced by sh/dispatch.sh, which documents the registrations and runners.
 
 # A port pins the Rust it came from. Either side of a pin change checks the whole translation.
-rattle_full='^(snek\.toml$|sh/rattle(-rust)?\.sh$|rattle/[^/]+/ported\.txt$'
+rattle_full='^(snek\.toml$|sh/rattle(-rust)?\.sh$|rattle/build\.rs$|rattle/[^/]+/ported\.txt$'
 for ported in rattle/*/ported.txt; do
     [[ -f "$ported" ]] || continue
     while read -r _ path; do rattle_full+="|${path//./\\.}\$"; done <"$ported"
@@ -52,7 +52,7 @@ check_rattle() {
 # Linux only. Locally each harness is a task of quest.toml's, since a cached pass must not cover one that did not run,
 # and `memo` holds while quest caches no Cargo task here (it refuses .cargo/config.toml's `include`).
 module rattle_miri '^(snek\.toml$|rattle/|sh/rattle-rust\.sh$|flake\.(nix|lock)$)' \
-    tools='snek cargo nix python3' flake=rattle2 compiles=check strict memo
+    tools='snek cargo nix python3' flake=rattle2 compiles=check strict pr=false memo
 
 check_rattle_miri() {
     if [[ "$OSTYPE" != linux* ]]; then
@@ -61,7 +61,7 @@ check_rattle_miri() {
     fi
     local crates=() crate harnesses only=()
     if [[ -z "$all" ]] && ! reads_moved_input rattle_miri &&
-        ! grep -qE '^(snek\.toml|sh/rattle-rust\.sh|flake\.(nix|lock))$' "$selecting"; then
+        ! grep -qE '^(snek\.toml|rattle/build\.rs|sh/rattle-rust\.sh|flake\.(nix|lock))$' "$selecting"; then
         rattle_crates
         if ((${#crates[@]} == 0)); then
             say "rattle_miri: no crate changed; skipping"

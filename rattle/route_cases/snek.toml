@@ -3,6 +3,8 @@ deps = ["kio", "kixel_net", "kixel_route", "kixel_node", "scope_view", "route_no
 
 # The Rust that `snek rs` makes of its MIR, for the tests beside it.
 [rs]
+no-interp-reason = "Rust tests check exclusions directly and run route and health checks over generated schedules."
+
 # What safe Rust can call.
 exports = [
     "route_cases::exclusion_checks",

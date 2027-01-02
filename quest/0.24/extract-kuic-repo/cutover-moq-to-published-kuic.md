@@ -23,7 +23,7 @@ Non-goals: pruning CI hooks, benches, or migrated quest files in the same diff i
    - Remove `js/clock` and `js/qmux` from root `package.json` workspaces, replace `workspace:*` / `workspace:^` references to `@moq/clock` and `@moq/qmux` across `js/` with the published npm versions from `moq-dev/kuic`, and refresh `bun.lock`.
 5. **Verify**:
    - Regenerate `rs/workspace-hack` (`just rs hakari`) and standalone locks (`just rs standalone-locks`).
-   - Run `just test interop --all`, `just rs check`, `just js check`, `just js test`, and `just ci`.
+   - Run `just test interop --changed origin/main`, `just rs check`, `just js check`, `just js test`, and `just ci`.
    - Verify `cargo tree` has zero path dependencies back into moved crates and zero unintended C crypto dependencies (`ring` / `aws-lc-rs`).
 
 Public API: breaking in `0.24` (`moq-crypto` replaced by `kuic-crypto`, `moq-tokio`/`moq-uring` re-export or wrap `kuic-*` types). Wire: none.

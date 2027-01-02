@@ -1,4 +1,6 @@
 * text=auto eol=lf
+# Snek hashes the exact bytes of Rattle sources and MIR records on every host.
+rattle/** -text
 # Fuzz regression files preserve exact fixture bytes, including SDP line endings and hex text.
 rs/*/fuzz/regressions/** -text
 quest/**/*.md merge=quest

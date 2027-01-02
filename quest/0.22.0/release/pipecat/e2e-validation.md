@@ -83,6 +83,10 @@ Public API: none. Wire: none (in `moq-dev/moq`).
   `npm view @moq/watch@0.22 version` and verify the published package
   stops the queued tone in the issue's standalone `Player.reset()` case.
 
+## Required
+
+- [Port @moq/watch audio reset drain to release](/quest/0.22.0/release/port-watch-audio-reset.md) - lands the release backport before npm publication and Pipecat re-validation
+
 ## Related
 
 - [#15225](https://github.com/moq-dev/moq/issues/15225) - encoded audio survives a player reset

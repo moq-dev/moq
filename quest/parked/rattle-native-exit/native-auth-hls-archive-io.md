@@ -27,7 +27,7 @@ Public API: none (published `crates.io` crates continue via `mir2rs`; HTTP/wire 
 
 - kixel-ai/snek: land shared `rind-c` TLS/JWT wrapper (`#952`), native Rattle HTTP/1.1+HTTP/2/WebSocket/S3 SigV4 (`#953`), and JSON/TOML schema support (`#957`). Check that `#952`, `#953`, and `#957` are closed and published in the pinned `snek` release.
 
-## Related
+## Required
 
 - [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) - Stage 1 `rattle/moq_auth` decision core
 - [Rewrite archive, HLS, WebRTC, RTMP, RTSP, and SRT gateway cores in native Rattle](/quest/0.24/rattle-gateways/README.md) - `0.24` Rattle gateway cores that this quest wires onto native Rattle I/O

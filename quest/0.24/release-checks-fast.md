@@ -2,9 +2,11 @@
 
 ## Goal
 
-`quest test --tier release-gate --all` ([release checks](/quest/0.24/release-checks.md)) finishes in about 20 minutes of wall time on a candidate, down from the 142 minutes Nightly takes today. This is a target, not a hard gate. The checks run on our self-hosted `public` runner class rather than GitHub-hosted runners, except the macOS legs, which stay hosted. They hit the shared `mbx` remote compile cache, Quest's task-result cache, and the Nix binary cache, and shard every suite longer than the target. Every other suite the release checks leave out runs in a `batch` or `weekly` tier of [nightly batch](/quest/0.24/nightly-batch.md) (except `cache.yml`, which stays on `push: [main]` per [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296)).
+`quest test --tier release-gate --all` ([release checks](/quest/0.24/release-checks.md)) finishes in about 20 minutes of wall time on a candidate, down from the 142 minutes Nightly takes today. This is a target, not a hard gate. Cut underlying compile and test runtime first (parallel single-shell suites, aligned/parallel `rattle-rust` harnesses, fast platform tests, and reduced serial Cargo startups); treat runner sharding and shared caches (`mbx`, Quest task-result cache, Nix binary cache) as secondary scaling layers rather than substitutes for fast suites. Every other suite the release checks leave out runs in a `batch` or `weekly` tier of [nightly batch](/quest/0.24/nightly-batch.md) (except `cache.yml`, which stays on `push: [main]` per [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296)).
 
 ## Plan
+
+Updated 2027-01-01 (maintainer, `/quest-plan` root causes & physics limits): ✅ re-anchored so underlying suite/build runtime fixes ([ci-rattle-rust-parallel-and-profile-alignment.md](/quest/0.22.0/ci-rattle-rust-parallel-and-profile-alignment.md) and [ci-parallel-ts-and-platform-test-speed.md](/quest/0.22.0/ci-parallel-ts-and-platform-test-speed.md)) land ahead of sharding/caching workarounds, and any remaining >20 min suite is profiled for root causes (e.g., serial Cargo startups in `features`, `lto = "fat"` / `codegen-units = 1` on dry-run release builds) before adding shards or cache layers.
 
 Decided 2026-12-01 (maintainer, cross-repo release model, [kixel-ai/quest#1154](https://github.com/kixel-ai/quest/pull/1154)):
 
@@ -67,4 +69,6 @@ Public API: none. Wire: none.
 
 ## Related
 
+- [Align rattle-rust harness profiles/versions and parallelize non-Miri runs](/quest/0.22.0/ci-rattle-rust-parallel-and-profile-alignment.md) - cuts underlying `rattle-rust` compile and run wall time before sharding
+- [Parallelize TS validation and fix slow Windows/macOS Rust tests](/quest/0.22.0/ci-parallel-ts-and-platform-test-speed.md) - cuts underlying TS and Windows/macOS test wall time before sharding
 - [kixel-ai/quest's release checks speed](https://github.com/kixel-ai/quest/blob/7f7bdef44108ff79d1d4b9e10804eb83a43ed44c/quest/m0/ci/release-checks-speed.md) - the same target in Quest's own CI

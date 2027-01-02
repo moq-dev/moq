@@ -31,7 +31,7 @@ Steps:
    - **Frozen wrappers (`go/`, `swift/`, `kt/`)**: keep compiling without adding new wrapper methods.
 3. **Verify**:
    - Run `just api-diff --deny --changed=origin/main` (strictly additive).
-   - Run `just test interop --all` (required for `moq-ffi` changes).
+   - Run `just test interop --changed origin/main` (required for `moq-ffi` changes).
    - Run `just check` and `just ci`.
 
 Public API: additive (`MoqVideoConsumer::backend_name(&self) -> String` in `moq-ffi`, mirrored as `moq::VideoConsumer::backend_name()` and Python `video.Consumer.backend_name()`). Wire: none.

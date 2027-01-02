@@ -2,6 +2,12 @@ use crate::run;
 use anyhow::{Context, Result, ensure};
 use std::{env, fs, process::Command, sync::Mutex, thread};
 
+/// Fails on a call that mutates the process environment. Git starts a thread per
+/// CPU, which on a large host spend more time on locks than on the search.
+pub(crate) const ENV_MUTATION: &str = r#"rc=0
+git -c grep.threads=8 grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -- 'rs/*.rs' || rc=$?
+[[ $rc == 1 ]] || { echo 'Pass environment down or use test_env::Env' >&2; exit 1; }"#;
+
 #[derive(usage_rs::Subcommands)]
 pub(crate) enum Pool {
 	Test {
@@ -105,11 +111,7 @@ impl Pool {
 				};
 				lint("python3 sh/rs/stats-docs.py");
 				lint("python3 sh/protocol-registry.py");
-				lint(
-					r#"rc=0
-git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -- 'rs/*.rs' || rc=$?
-[[ $rc == 1 ]] || { echo 'Pass environment down or use test_env::Env' >&2; exit 1; }"#,
-				);
+				lint(ENV_MUTATION);
 				if strict || touches(&[".rustfmt.toml", "rust-toolchain.toml", "flake.lock"]) {
 					lint("cargo fmt --all --check");
 				} else if changed.is_some() {

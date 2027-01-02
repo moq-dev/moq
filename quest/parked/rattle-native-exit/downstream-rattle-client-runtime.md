@@ -25,7 +25,7 @@ Decided 2027-01-01 (maintainer, `/quest-import` of `#15201`): ✅ plan `[M]` in 
    - Publish/pin the `[external]` package manifest and verified MIR artifacts (`snek prove --check`, `snek upload`) so downstream repositories consume `rattle/moq_client` without local `moq` checkouts or Cargo/Rust.
 3. **Prove zero-Rust downstream consumption:**
    - Add an isolated offline external-consumer smoke test (temporary downstream Rattle project pinned only to the published `[external]` facade and `moq-dev/kuic`, with zero Rust/Cargo in the build) that compiles a standalone native Rattle publisher/subscriber binary, exercises broadcast/track/JSON/catalog flow, cancellation, reconnect, and clean shutdown, and interoperates against a current `moq-relay` release.
-   - Run `snek prove --check`, `just test interop --all`, and `just ci`.
+   - Run `snek prove --check`, `just test interop --changed origin/main`, and `just ci`.
 
 Public API: additive (curated native Rattle `[external]` client facade). Wire: none.
 
@@ -42,12 +42,15 @@ Public API: additive (curated native Rattle `[external]` client facade). Wire: n
 
 - [#15201](https://github.com/moq-dev/moq/issues/15201)
 
-## Related
+## Required
 
-- [Compile moq-cli, moq-bench, and moq-shaper as cross-platform native Rattle binaries](/quest/parked/rattle-native-exit/native-cli-bench-shaper-binaries.md) - co-consumer of the shared `rattle/moq_client` facade
 - [Rewrite relay orchestration, client reconnect/dialer, shaper, bench, and CLI cores in native Rattle](/quest/0.24/rattle-relay-and-client-cores/README.md) - `0.24` pure Rattle reconnect, dialer, and client cores
 - [Rewrite moq-mux, hang, moq-msf, moq-json (JS), and moq-stats cores in native Rattle](/quest/0.24/rattle-mux/README.md) - `0.24` pure Rattle catalog, mux, and JSON cores
 - [Extract kuic stack into moq-dev/kuic (renamed from moq-dev/web-transport)](/quest/0.24/extract-kuic-repo/README.md) - upstream `moq-dev/kuic` repository owning `kio` and `kuic`
+
+## Related
+
+- [Compile moq-cli, moq-bench, and moq-shaper as cross-platform native Rattle binaries](/quest/parked/rattle-native-exit/native-cli-bench-shaper-binaries.md) - co-consumer of the shared `rattle/moq_client` facade
 - [moq-dev/demos#190](https://github.com/moq-dev/demos/pull/190) - downstream zero-Rust Rattle consumer plan
 
 ## Hosts

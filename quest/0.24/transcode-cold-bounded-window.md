@@ -19,4 +19,4 @@ Public API / wire: none expected.
 ## Related
 
 - [Pace moq-transcode cold-start decode from compressed source groups](/quest/0.24/transcode-compressed-cold-backlog.md) - parallel `feed.rs` cold-start memory quest split out of `transcode-cold-rungs.md`
-- [Prove moq-transcode rung, warm-session, and billing lifecycle with klaw](/quest/0.24/kla-non-core/transcode-lifecycle.md) - transcode lifecycle verification
+- [Rewrite moq-transcode ladder, warm-session, and pipeline orchestration in native Rattle](/quest/0.24/rattle-media/transcode-core.md) - proves transcode lifecycle in 64-bit Rattle MIR

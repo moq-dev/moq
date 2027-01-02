@@ -1007,7 +1007,8 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	set catalog(value: Catalog.Root | undefined) {
-		this.#catalog.set(value);
+		// A parsed catalog can differ only in skipped entries, which Signal equality cannot see.
+		this.#catalog.set(value, true);
 	}
 
 	/**

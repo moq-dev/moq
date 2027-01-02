@@ -24,7 +24,7 @@ export class Manual {
 	#revision = 0;
 	#fired = 0;
 	#tasks = 0;
-	#driving = false;
+	#driving: boolean | "interrupted" = false;
 	#advancing = false;
 	#armed?: () => void;
 	#backend: Backend = {
@@ -56,6 +56,14 @@ export class Manual {
 	/** Install this clock in the current realm until the returned handle closes. */
 	install(): Installed {
 		return install(this.#backend);
+	}
+
+	/** Reject the active driver at its next turn so a test can drain teardown at the current time. @internal */
+	interrupt(): void {
+		if (!this.#driving) return;
+		this.#driving = "interrupted";
+		// A driver waiting for a timer may never see another one armed.
+		this.#armed?.();
 	}
 
 	/** Read this clock's instant without installing it. */
@@ -161,6 +169,7 @@ export class Manual {
 			for (;;) {
 				const revision = this.#revision;
 				await drain();
+				if (this.#driving === "interrupted") throw new Error("time driver interrupted");
 				// A yield armed while draining is still queued: time must not pass a yielding loop.
 				if (this.#tasks > 0) continue;
 				if (target === undefined) {

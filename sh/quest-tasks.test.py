@@ -14,6 +14,8 @@ import tomllib
 import unittest
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parent.parent
 
 # Each dispatch module that runs as quest.toml tasks, and those tasks, by the file registering it.
@@ -48,7 +50,7 @@ DOMAINS = {
     "sh/dispatch.d/nix.sh": {"nix": ["nix"]},
     "sh/dispatch.d/lint.sh": {"toml": ["toml"], "justfile": ["justfile"], "shell": ["shell"]},
 }
-# sh/dispatch.d/proofs.sh builds its patterns, one module and task per proof, from each crate's closure.
+# One module and task per proof. Only Verus uses the build closure for selection too.
 PROOFS = [
     tuple(proof) for proof in re.findall(r"^proof (\w+) ([\w-]+)", (ROOT / "sh/dispatch.d/proofs.sh").read_text(), re.M)
 ]
@@ -189,7 +191,9 @@ class QuestTasksTest(unittest.TestCase):
                         self.assertTrue(self.covers("rattle", fixture), fixture)
                 # What selects every harness. The dev shell's derivation leaves out the nightly the flake pins.
                 inputs = self.tests[task]["paths"] + self.tests[task]["inputs"]
-                self.assertLessEqual({"snek.toml", "sh/rattle-rust.sh", "flake.nix", "flake.lock"}, set(inputs))
+                self.assertLessEqual(
+                    {"snek.toml", "rattle/build.rs", "sh/rattle-rust.sh", "flake.nix", "flake.lock"}, set(inputs)
+                )
 
     def test_tooling_matches_queue(self):
         # The queue runs every test sh/gh/tooling-tests.py finds; together the grouped tasks run the same.
@@ -303,7 +307,8 @@ class QuestTasksTest(unittest.TestCase):
                         pending.append(workspace[path])
             directories = {Path(path).relative_to(ROOT).as_posix() for path in closure}
             with self.subTest(proof=name):
-                # Exact both ways: a missing crate lets a break land, an extra one proves for nothing.
+                # Only Verus selects on a dependency edit. Both task keys must
+                # cover the whole closure when a proof runs.
                 chosen = {
                     path.removesuffix("/Cargo.toml")
                     for path in self.files
@@ -311,13 +316,68 @@ class QuestTasksTest(unittest.TestCase):
                     and "/verify" not in path
                     and any(re.search(scope, path) for scope in selected[name])
                 }
-                self.assertEqual(chosen, directories)
+                self.assertEqual(chosen, directories if kind == "verus" else {f"rs/{crate}"})
                 shared = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "rs/manual.just"]
                 shared += ["flake.nix", "flake.lock", f"nix/{kind}.nix"]
                 sources = [f"{directory}/{file}" for directory in directories for file in ("src/lib.rs", "build.rs")]
-                for path in shared + sources:
-                    self.assertTrue(any(re.search(scope, path) for scope in selected[name]), path)
+                for path in shared + sources + [f"{directory}/Cargo.toml" for directory in directories]:
+                    if kind == "verus":
+                        self.assertTrue(any(re.search(scope, path) for scope in selected[name]), path)
                     self.assertTrue(self.covers(name, path), path)
+
+    def test_scheduled_checks_cover_what_main_defers(self):
+        def workflow(name):
+            return yaml.load((ROOT / f".github/workflows/{name}.yml").read_text(), Loader=yaml.BaseLoader)
+
+        def scheduled(name):
+            caller = workflow(name)
+            self.assertTrue(caller["on"]["schedule"])
+            return caller["jobs"]
+
+        nightly = scheduled("nightly")
+        weekly = scheduled("weekly")
+        suite = workflow("suite-tests")["jobs"]
+        for caller, tier, expected in (
+            (nightly, "nightly", {"biome", "js dead-code"}),
+            (weekly, "weekly", {"rattle-rust miri"}),
+        ):
+            self.assertEqual(caller["tests"]["uses"], "./.github/workflows/suite-tests.yml")
+            self.assertEqual(caller["tests"]["with"]["tier"], tier)
+            self.assertEqual(suite[tier]["if"], f"inputs.tier == '{tier}'")
+            rows = suite[tier]["strategy"]["matrix"]["include"]
+            self.assertLessEqual(expected, {recipe.strip() for row in rows for recipe in row["recipe"].split(",")})
+            self.assertTrue(
+                any(
+                    step.get("env", {}).get("RECIPES") == "${{ matrix.recipe }}"
+                    and 'just gh recipes "$RECIPES"' in step["run"]
+                    for step in suite[tier]["steps"]
+                )
+            )
+
+        self.assertEqual(nightly["features"]["uses"], "./.github/workflows/features.yml")
+        self.assertIn("isolated", json.loads(nightly["features"]["with"]["shards"]))
+        features = workflow("features")["jobs"]["features"]
+        self.assertEqual(features["strategy"]["matrix"]["shard"], "${{ fromJSON(inputs.shards) }}")
+        commands = [step["run"] for step in features["steps"] if "run" in step]
+        self.assertLess(
+            next(i for i, cmd in enumerate(commands) if "cargo hakari disable" in cmd),
+            next(i for i, cmd in enumerate(commands) if 'just rs features "$SHARD"' in cmd),
+        )
+
+        self.assertEqual(weekly["kani"]["uses"], "./.github/workflows/suite-kani.yml")
+        kani = workflow("suite-kani")["jobs"]["kani"]
+        self.assertCountEqual(kani["strategy"]["matrix"]["crate"], [crate for kind, crate in PROOFS if kind == "kani"])
+        self.assertTrue(
+            any(
+                step.get("env", {}).get("CRATE") == "${{ matrix.crate }}" and 'just rs kani "$CRATE"' in step["run"]
+                for step in kani["steps"]
+            )
+        )
+        interop = scheduled("interop")["interop"]
+        self.assertTrue(any(step.get("run", "").endswith("just test interop --all") for step in interop["steps"]))
+        for name in MODULES["rattle_miri"] + [name for name in MODULES if name.startswith("kani_")]:
+            self.assertEqual(self.tests[name]["tier"], "weekly", name)
+        self.assertEqual(self.tests["dead_code"]["tier"], "nightly")
 
     def test_every_proof_recipe_has_a_module(self):
         manual = (ROOT / "rs/manual.just").read_text()
@@ -331,8 +391,6 @@ class QuestTasksTest(unittest.TestCase):
                     self.assertEqual(
                         task["run"], f"bash sh/local.sh nix develop .#{kind} --command just rs {recipe} {crate}"
                     )
-        matrix = re.search(r"^ +crate: \[(.*)\]", (ROOT / ".github/workflows/suite-kani.yml").read_text(), re.M)
-        self.assertCountEqual(matrix.group(1).split(", "), [crate for kind, crate in PROOFS if kind == "kani"])
         # A crate with a harness or a verify package of its own is registered.
         verified = {
             path.split("/")[1] for path in self.files if re.fullmatch(r"rs/[^/]+/verify[^/]*/Cargo\.toml", path)

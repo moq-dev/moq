@@ -35,6 +35,7 @@ GROUPS = {
     # These read sources and manifests across the tree, so any file is an input.
     "sh/rs/": "tooling-tree",
     "sh/js/": "tooling-tree",
+    "sh/dispatch-query.test.py": "tooling-tree",
     "sh/quest-tasks.test.py": "tooling-tree",
     # Half a minute, which other script edits need not repeat.
     "sh/api-diff/": "tooling-api-diff",
