@@ -9,7 +9,8 @@ from Rattle.track_reader.crate.given use
     pump-pump-given, reader-impl-TrackReader-poll_live-given, reader-impl-TrackReader-poll_past-given
 from Rattle.rangemap.contracts use set-Set-read-Hidden
 from Rattle.std.contracts use
-    collections-btree_map-BTreeMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden
+    collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden,
+    collections-vec_deque-VecDeque-read-Hidden
 from Rattle.waiters.contracts use Owed-read-Hidden
 from Rattle.track_reader.specs use Grows, Meets, Settled
 from RattleGenerated.Prelude use length, ⊤, ◌≡◌
@@ -19,6 +20,7 @@ past-impl-Past-close = record { ready = λ now. ⊤; ready-measure = λ now. len
 
 abbrev pub pump-pump {𝓁} :
     ⦃map-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    ⦃bset-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
     ⦃deque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃set-read : set-Set-read-Hidden {𝓁}⦄
     ⦃owed-read : Owed-read-Hidden {𝓁}⦄

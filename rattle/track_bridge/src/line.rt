@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use group_cache::group::Prev as CachedPrev;
 use group_cache::shard::Shard;
+use health_monitor::Monitor;
 use kio::clock::Instant;
 use live_track::frame::Frame;
 use live_track::id::{Id, Prev};
@@ -37,6 +38,8 @@ pub struct Desk<'a> {
     pub now: Instant,
     /// Everyone here has to be woken.
     pub woken: &'a mut Vec<Owed>,
+    /// Watches the primary source for stalls, if one is active.
+    pub monitor: Option<&'a mut Monitor>,
 }
 
 /// Where a subscription starts.

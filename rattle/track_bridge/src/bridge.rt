@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use health_monitor::Monitor;
 use live_track::frame::Frame;
 use live_track::id::Id;
 use live_track::ring::TrackEnd;
@@ -85,7 +84,6 @@ impl TrackBridge {
         ask: Ask,
         hint: Option<(u64, u64)>,
         routes: &mut RouteNode,
-        monitor: Option<&mut Monitor>,
         desk: &mut Desk<'_>,
     ) -> Attached {
         let which = match peer {
@@ -110,7 +108,7 @@ impl TrackBridge {
         if let Some(line) = self.line_mut(which) {
             line.attach(ask, hint, routes, desk);
         }
-        self.follow(monitor, desk);
+        self.follow(desk);
         Attached::To(which)
     }
 
@@ -192,7 +190,7 @@ impl TrackBridge {
         }
         let Some(heir) = heir else { return };
         line.ask_for(heir, routes, desk);
-        self.follow(None, desk);
+        self.follow(desk);
     }
 
     /// How many read it. With none, the caller may [close](TrackBridge::close) it.
@@ -224,38 +222,25 @@ impl TrackBridge {
     }
 
     /// A ticket of the route table was woken. False if it isn't one of the bridge's.
-    pub fn woken(
-        &mut self,
-        ticket: u64,
-        routes: &mut RouteNode,
-        monitor: Option<&mut Monitor>,
-        desk: &mut Desk<'_>,
-    ) -> bool {
+    pub fn woken(&mut self, ticket: u64, routes: &mut RouteNode, desk: &mut Desk<'_>) -> bool {
         let which = if self.primary.ticket() == Some(ticket) { Which::Primary } else { Which::Secondary };
         let Some(line) = self.line_mut(which) else { return false };
         if line.ticket() != Some(ticket) {
             return false;
         }
         line.reroute(None, routes, desk);
-        self.follow(monitor, desk);
+        self.follow(desk);
         true
     }
 
     /// `SUBSCRIBE_OK`.
-    pub fn opened(
-        &mut self,
-        source: u64,
-        opening: Opening,
-        routes: &mut RouteNode,
-        monitor: Option<&mut Monitor>,
-        desk: &mut Desk<'_>,
-    ) {
+    pub fn opened(&mut self, source: u64, opening: Opening, routes: &mut RouteNode, desk: &mut Desk<'_>) {
         let Some(line) = self.of(source) else {
             crate::line::release(opening.info, desk.slab);
             return;
         };
         line.opened(source, opening, routes, desk);
-        self.follow(monitor, desk);
+        self.follow(desk);
     }
 
     pub fn open(&mut self, source: u64, id: Id, first: u64, desk: &mut Desk<'_>) -> Took {
@@ -264,14 +249,7 @@ impl TrackBridge {
     }
 
     /// The source's next frame of a group. A `monitor` hears of its payload, and of nothing else that comes.
-    pub fn frame(
-        &mut self,
-        source: u64,
-        key: u64,
-        frame: Frame,
-        monitor: Option<&mut Monitor>,
-        desk: &mut Desk<'_>,
-    ) -> Took {
+    pub fn frame(&mut self, source: u64, key: u64, frame: Frame, desk: &mut Desk<'_>) -> Took {
         let track = self.track;
         let is_primary = source % 2 == 0;
         let Some(line) = self.of(source) else {
@@ -282,73 +260,62 @@ impl TrackBridge {
         let has_payload = frame.payload.len() > 0;
         let peer = line.peer_of(source);
         let took = line.frame(source, key, frame, desk);
-        if let (Some(monitor), Some(peer)) = (monitor, peer) {
+        let now = desk.now;
+        if let (Some(monitor), Some(peer)) = (desk.monitor.as_deref_mut(), peer) {
             if has_payload && is_primary && took != Took::Stop {
-                monitor.payload(desk.now, track, peer, ts);
+                monitor.payload(now, track, peer, ts);
             }
         }
         took
     }
 
-    pub fn end(&mut self, source: u64, key: u64, finish: Finish, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    pub fn end(&mut self, source: u64, key: u64, finish: Finish, desk: &mut Desk<'_>) {
         let Some(line) = self.of(source) else { return };
         line.end(source, key, finish, desk);
-        self.watch(monitor, desk);
+        self.watch(desk);
     }
 
     /// `SUBSCRIBE_SKIP`.
-    pub fn skip(&mut self, source: u64, id: Id, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    pub fn skip(&mut self, source: u64, id: Id, desk: &mut Desk<'_>) {
         let Some(line) = self.of(source) else { return };
         line.skip(source, id, desk);
-        self.watch(monitor, desk);
+        self.watch(desk);
     }
 
     /// `SUBSCRIBE_DROP`.
-    pub fn drop_groups(&mut self, source: u64, dropped: Dropped, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    pub fn drop_groups(&mut self, source: u64, dropped: Dropped, desk: &mut Desk<'_>) {
         let Some(line) = self.of(source) else { return };
         line.drop_groups(source, dropped, desk);
-        self.watch(monitor, desk);
+        self.watch(desk);
     }
 
     /// `SUBSCRIBE_END`. A source sends that once all its group streams were received, so whatever is left of those has to be handed
     /// over before: a group that comes after it is one too many.
-    pub fn finish(&mut self, source: u64, end: TrackEnd, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    pub fn finish(&mut self, source: u64, end: TrackEnd, desk: &mut Desk<'_>) {
         let Some(line) = self.of(source) else { return };
         line.finish(source, end, desk);
-        self.watch(monitor, desk);
+        self.watch(desk);
     }
 
     /// The source went without an end of the track: its session closed or goes away, or it lost its own way. For a route of this
     /// origin, first withdraw that.
-    pub fn closed(
-        &mut self,
-        source: u64,
-        routes: &mut RouteNode,
-        monitor: Option<&mut Monitor>,
-        desk: &mut Desk<'_>,
-    ) {
+    pub fn closed(&mut self, source: u64, routes: &mut RouteNode, desk: &mut Desk<'_>) {
         let Some(line) = self.of(source) else { return };
         line.closed(source, routes, desk);
-        self.follow(monitor, desk);
+        self.follow(desk);
     }
 
     /// The source refused the track, or gave it up, on a session that is fine.
-    pub fn failed(
-        &mut self,
-        source: u64,
-        routes: &mut RouteNode,
-        monitor: Option<&mut Monitor>,
-        desk: &mut Desk<'_>,
-    ) {
+    pub fn failed(&mut self, source: u64, routes: &mut RouteNode, desk: &mut Desk<'_>) {
         let Some(line) = self.of(source) else { return };
         line.failed(source, routes, desk);
-        self.follow(monitor, desk);
+        self.follow(desk);
     }
 
     /// After the sources may have changed: tells the monitor whom the track comes from, and has the peers go that it comes by way
     /// of.
-    fn follow(&mut self, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
-        self.watch(monitor, desk);
+    fn follow(&mut self, desk: &mut Desk<'_>) {
+        self.watch(desk);
         let mut gone = VecDeque::new();
         'peers: for (peer, it) in self.peers.iter() {
             let line = match (it.which, &self.secondary) {
@@ -364,20 +331,21 @@ impl TrackBridge {
     }
 
     /// Tells the monitor which peer owes the track more, if any does.
-    fn watch(&self, monitor: Option<&mut Monitor>, desk: &Desk<'_>) {
-        let Some(monitor) = monitor else { return };
+    fn watch(&self, desk: &mut Desk<'_>) {
+        let now = desk.now;
+        let Some(monitor) = desk.monitor.as_deref_mut() else { return };
         match self.primary.peer() {
             Some(peer) => {
-                monitor.follow(desk.now, self.track, self.broadcast, peer);
+                monitor.follow(now, self.track, self.broadcast, peer);
             }
             None => monitor.unfollow(self.track),
         }
     }
 
     /// Lets go of all of it. What it returns is still to be sent upstream.
-    pub fn close(self, routes: &mut RouteNode, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> VecDeque<Action> {
+    pub fn close(self, routes: &mut RouteNode, desk: &mut Desk<'_>) -> VecDeque<Action> {
         let TrackBridge { broadcast: _, track, primary, secondary, peers: _, ids: _ } = self;
-        if let Some(monitor) = monitor {
+        if let Some(monitor) = desk.monitor.as_deref_mut() {
             monitor.unfollow(track);
         }
         let mut actions = primary.close(routes, desk);

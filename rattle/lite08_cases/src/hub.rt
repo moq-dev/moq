@@ -226,6 +226,7 @@ macro_rules! bridge {
             number: 0,
             now: $hub.now,
             woken: &mut $hub.woken,
+            monitor: None,
         };
         $hub.bridge.$name($($arg,)* &mut desk)
     }};
@@ -460,7 +461,7 @@ impl Engine for Hub {
                 }
             };
             let peer = Some(self.at.peer);
-            match bridge!(self, attach(peer, wants, start, &mut self.routes, None)) {
+            match bridge!(self, attach(peer, wants, start, &mut self.routes)) {
                 Attached::To(which) => Some(which),
                 Attached::Refused(_) => {
                     self.routes.end_permit(permit);
@@ -560,8 +561,8 @@ impl Engine for Hub {
             return;
         }
         match facts.opening(live_key, largest, track_end, &mut self.slab) {
-            Some(opening) => bridge!(self, opened(source, opening, &mut self.routes, None)),
-            None => bridge!(self, failed(source, &mut self.routes, None)),
+            Some(opening) => bridge!(self, opened(source, opening, &mut self.routes)),
+            None => bridge!(self, failed(source, &mut self.routes)),
         }
     }
 
@@ -579,7 +580,7 @@ impl Engine for Hub {
 
     fn frame(&mut self, source: u64, key: u64, frame: Frame) -> Took {
         self.check();
-        bridge!(self, frame(source, key, frame, None))
+        bridge!(self, frame(source, key, frame))
     }
 
     fn time(&mut self, source: u64, key: u64, delta: u64) -> Took {
@@ -594,7 +595,7 @@ impl Engine for Hub {
     fn end(&mut self, source: u64, key: u64, finish: Finish) {
         self.check();
         if source != TIMING {
-            return bridge!(self, end(source, key, finish, None));
+            return bridge!(self, end(source, key, finish));
         }
         let end = match finish {
             Finish::Whole { end_ts } => RingEnd::Complete { end_ts },
@@ -609,7 +610,7 @@ impl Engine for Hub {
     fn drop_groups(&mut self, source: u64, dropped: Dropped) {
         self.check();
         if source != TIMING {
-            return bridge!(self, drop_groups(source, dropped, None));
+            return bridge!(self, drop_groups(source, dropped));
         }
         if let Some(pace) = &mut self.pace {
             if dropped.permanent && dropped.start < dropped.end {
@@ -641,7 +642,7 @@ impl Engine for Hub {
         });
         self.retire(source);
         if source != TIMING {
-            return bridge!(self, finish(source, end, None));
+            return bridge!(self, finish(source, end));
         }
         if let Some(pace) = &mut self.pace {
             let _ = pace.track.finish(end, &mut self.woken).is_ok();
@@ -652,7 +653,7 @@ impl Engine for Hub {
         self.check();
         self.retire(source);
         if source != TIMING {
-            return bridge!(self, closed(source, &mut self.routes, None));
+            return bridge!(self, closed(source, &mut self.routes));
         }
         if let Some(pace) = &mut self.pace {
             pace.is_failed = true;
@@ -666,7 +667,7 @@ impl Engine for Hub {
         }
         if source != TIMING {
             self.retire(source);
-            return bridge!(self, failed(source, &mut self.routes, None));
+            return bridge!(self, failed(source, &mut self.routes));
         }
         self.closed(source);
     }

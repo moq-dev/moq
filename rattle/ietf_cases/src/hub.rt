@@ -395,6 +395,7 @@ impl Hub {
             number: shelf(entry),
             now: self.now,
             woken: &mut self.woken,
+            monitor: None,
         };
         Some((it, &mut self.routes, desk))
     }
@@ -582,7 +583,7 @@ impl Hub {
     pub fn skip(&mut self, source: u64, id: Id) {
         let (entry, source) = split(source);
         let Some((it, _, mut desk)) = self.with(entry) else { return };
-        it.bridge.skip(source, id, None, &mut desk);
+        it.bridge.skip(source, id, &mut desk);
     }
 
     /// No more datagrams come.
@@ -609,7 +610,7 @@ impl Hub {
         }
         let bridge = TrackBridge::new(it.broadcast.id(), it.track.id());
         let mut errands = Vec::new();
-        for action in std::mem::replace(&mut it.bridge, bridge).close(routes, None, &mut desk) {
+        for action in std::mem::replace(&mut it.bridge, bridge).close(routes, &mut desk) {
             if let track_bridge::Action::Unsubscribe { source } = action {
                 it.feeds.retain(|it| *it != source);
                 errands.push(Errand::Unsubscribe { number: number(at, source) });
@@ -738,7 +739,7 @@ impl Entry {
             datagrams,
             feeds: _,
         } = self;
-        let mut desk = Desk { slab, shard, number: 0, now, woken };
+        let mut desk = Desk { slab, shard, number: 0, now, woken, monitor: None };
         let Numbered { mut readers, mut fetches } = waiting;
         'readers: while let Some((_, reader)) = readers.pop() {
             reader.close(&mut coalescer, &mut desk);
@@ -748,7 +749,7 @@ impl Entry {
             past.close(&mut coalescer, &mut desk);
         }
         fetches.destroy_empty();
-        let mut actions = bridge.close(routes, None, &mut desk);
+        let mut actions = bridge.close(routes, &mut desk);
         actions.clear();
         let Upstream { told: _, mut answers } = upstream;
         'answers: while let Some((_, answer)) = answers.pop_front() {
@@ -790,7 +791,7 @@ impl Engine for Hub {
             return;
         };
         it.facts = Some(facts.clone());
-        it.bridge.opened(source, opening, routes, None, &mut desk);
+        it.bridge.opened(source, opening, routes, &mut desk);
     }
 
     fn open(&mut self, source: u64, id: Id, first: u64) -> Took {
@@ -805,37 +806,37 @@ impl Engine for Hub {
             frame.release(&mut self.slab);
             return Took::Stop;
         };
-        it.bridge.frame(source, key, frame, None, &mut desk)
+        it.bridge.frame(source, key, frame, &mut desk)
     }
 
     fn end(&mut self, source: u64, key: u64, finish: Finish) {
         let (entry, source) = split(source);
         let Some((it, _, mut desk)) = self.with(entry) else { return };
-        it.bridge.end(source, key, finish, None, &mut desk);
+        it.bridge.end(source, key, finish, &mut desk);
     }
 
     fn drop_groups(&mut self, source: u64, dropped: Dropped) {
         let (entry, source) = split(source);
         let Some((it, _, mut desk)) = self.with(entry) else { return };
-        it.bridge.drop_groups(source, dropped, None, &mut desk);
+        it.bridge.drop_groups(source, dropped, &mut desk);
     }
 
     fn finish(&mut self, source: u64, end: TrackEnd) {
         let (entry, source) = split(source);
         let Some((it, _, mut desk)) = self.with(entry) else { return };
-        it.bridge.finish(source, end, None, &mut desk);
+        it.bridge.finish(source, end, &mut desk);
     }
 
     fn closed(&mut self, source: u64) {
         let (entry, source) = split(source);
         let Some((it, routes, mut desk)) = self.with(entry) else { return };
-        it.bridge.closed(source, routes, None, &mut desk);
+        it.bridge.closed(source, routes, &mut desk);
     }
 
     fn failed(&mut self, source: u64) {
         let (entry, source) = split(source);
         let Some((it, routes, mut desk)) = self.with(entry) else { return };
-        it.bridge.failed(source, routes, None, &mut desk);
+        it.bridge.failed(source, routes, &mut desk);
     }
 
     fn datagrams_opened(&mut self, source: u64, facts: &Facts, ext: Option<SliceRef>) {

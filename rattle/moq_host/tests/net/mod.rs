@@ -908,6 +908,15 @@ impl Node {
 		result
 	}
 
+	/// Closes and removes a single track from this node.
+	pub fn close_track(&mut self, number: u32) -> bool {
+		let Some(mut track) = self.tracks.remove(&number) else { return false };
+		if let Some(governor) = &mut self.governor {
+			track.ungovern(governor);
+		}
+		track.close(&mut self.origin, self.now)
+	}
+
 	/// As if a peer that reads a track had asked for a group at `key` or later.
 	pub fn want_group(&mut self, path: &str, identity: &str, track: &str, key: u64) {
 		let number = self.origin.number(path, identity, track).expect("a track");

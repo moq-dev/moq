@@ -571,7 +571,7 @@ impl Node {
     fn attach(&mut self, number: u64, entry: usize, ask: Ask, hint: Option<(u64, u64)>) -> Option<Which> {
         let peer = self.peers.get(&number)?.id;
         let (it, routes, mut desk) = self.hub.with(entry)?;
-        match it.bridge.attach(Some(peer), ask, hint, routes, None, &mut desk) {
+        match it.bridge.attach(Some(peer), ask, hint, routes, &mut desk) {
             Attached::To(which) => Some(which),
             Attached::Refused(_) => None,
         }
@@ -1147,7 +1147,7 @@ impl Node {
             let ask = Ask { priority: want.priority, max_delay: want.max_delay };
             if let Some((entry, routes, mut desk)) = self.hub.with(entry) {
                 entry.waiting.readers.push((reader, TrackReader::new(reader, want)));
-                entry.bridge.attach(None, ask, None, routes, None, &mut desk);
+                entry.bridge.attach(None, ask, None, routes, &mut desk);
             }
             self.views.insert(reader, View { entry, ask, cursors: VecDeque::new(), is_over: false });
         }
@@ -1374,7 +1374,7 @@ impl Node {
             Event::Woken(ticket) => {
                 for at in 0..self.hub.entries.len() {
                     if let Some((it, routes, mut desk)) = self.hub.with(at) {
-                        if it.bridge.woken(ticket, routes, None, &mut desk) {
+                        if it.bridge.woken(ticket, routes, &mut desk) {
                             return;
                         }
                     }

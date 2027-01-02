@@ -70,10 +70,6 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 
 - advice - maintainer requested Claude Opus (`claude-opus-5-6`), never Codex/Astra, for the `moq-net` redesign
 
-## Required
-
-- [Reroute moq_host fetches on parts.ticket wakeups and formalize Feed Start::Position end contract](/quest/0.23/moq-net-redesign/rattle-failover-fetch-reroute.md) - fixes stranded known-upstream fetches on penalized peers and formalizes `Feed` `Start::Position` end handling before cutover
-
 ## Closes
 
 - [#14629](https://github.com/moq-dev/moq/issues/14629)
