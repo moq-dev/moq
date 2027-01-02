@@ -67,6 +67,9 @@ use moq_tokio::quic::driver::sim::{Bottleneck, Link, Network, Path};
 use simulation::{Outcomes, run, seeds};
 use swole::Counter;
 
+/// Shared across `tunnel_bulk`, `flow_load`, and `push_fan_in`: swole requires one static per counter name.
+static GOODPUT: Counter = Counter::new("goodput_percent");
+
 /// Where each relay serves, on its own host.
 const PORT: u16 = 443;
 /// Where each client binds, on its own host.
@@ -1711,7 +1714,7 @@ mod tunnels {
 	/// read, of what the link could have carried from the first dial to the last byte.
 	#[swole::bench(args = bulks(), setup = fixture)]
 	fn tunnel_bulk(Fixture { case, tls }: Fixture<Bulk>) -> Vec<cluster::Cluster> {
-		static GOODPUT: Counter = Counter::new("goodput_percent");
+		use super::GOODPUT;
 		run(case.seed, async move |udp| {
 			let network = Network::from_udp(udp);
 			let relays = chain(&network, &tls, 2).await;
@@ -1821,8 +1824,8 @@ mod tunnels {
 	/// longest another flow took to open and end meanwhile, `turnover_max_us`.
 	#[swole::bench(args = loads(), setup = fixture)]
 	fn flow_load(Fixture { case, tls }: Fixture<Load>) -> Vec<cluster::Cluster> {
+		use super::GOODPUT;
 		static LOST: Counter = Counter::new("lost_percent");
-		static GOODPUT: Counter = Counter::new("goodput_percent");
 		static PING_MAX: Counter = Counter::new("ping_max_us");
 		static TURNOVER_MAX: Counter = Counter::new("turnover_max_us");
 		run(case.seed, async move |udp| {
@@ -2024,7 +2027,7 @@ mod pushes {
 	}
 
 	async fn scenario(network: &Network, tls: &moq_tokio::tls::Serve, relays: &[Relay], case: Case) -> Outcomes {
-		static GOODPUT: Counter = Counter::new("goodput_percent");
+		use super::GOODPUT;
 		let offered = RATE * case.load / 100 * INTERVAL.as_millis() as u64 / 1000;
 		let size = offered as usize / case.producers;
 

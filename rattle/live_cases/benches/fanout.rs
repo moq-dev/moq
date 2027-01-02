@@ -159,20 +159,33 @@ fn datagrams(room: &mut Datagrams) -> usize {
 	bytes
 }
 
-#[bench(args = [1, 4, 16], items = |workers| workers * 1024)]
+#[bench(self_timed, args = [1, 4, 16], items = |workers| workers * 1024)]
 fn workers(workers: usize, iterations: Iterations) -> Duration {
+	let count = iterations.remaining();
+	let mut iterations = Some(iterations);
 	let start = Barrier::new(workers);
 	thread::scope(|scope| {
-		let run = || {
-			let mut room = room(1024);
-			start.wait();
-			let begun = Instant::now();
-			for _ in iterations {
-				frames(&mut room);
-			}
-			begun.elapsed()
-		};
-		let threads: Vec<_> = (0..workers).map(|_| scope.spawn(run)).collect();
+		let threads: Vec<_> = (0..workers)
+			.map(|_| {
+				let owned = iterations.take();
+				let start = &start;
+				scope.spawn(move || {
+					let mut room = room(1024);
+					start.wait();
+					let begun = Instant::now();
+					if let Some(iterations) = owned {
+						for _ in iterations {
+							frames(&mut room);
+						}
+					} else {
+						for _ in 0..count {
+							frames(&mut room);
+						}
+					}
+					begun.elapsed()
+				})
+			})
+			.collect();
 		threads.into_iter().map(|it| it.join().expect("a worker")).max().expect("a worker")
 	})
 }

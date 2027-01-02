@@ -53,7 +53,7 @@ fn lossy(case: Ingest) -> (Ingest, Pair) {
 /// hole in many partial streams at once until each retransmission arrives.
 ///
 /// Times the server's thread CPU alone, not the client's side of the exchange.
-#[bench(args = ingests(), setup = lossy, bytes = Ingest::bytes)]
+#[bench(self_timed, args = ingests(), setup = lossy, bytes = Ingest::bytes)]
 fn receive_loss((case, pair): &mut (Ingest, Pair), iterations: Iterations) -> Duration {
 	let data = payload(case.packets * PACKET);
 	let mut busy = Duration::ZERO;
@@ -164,7 +164,7 @@ fn leasing(case: Lease) -> (Ingest, Pair) {
 /// read's as the stream count grows.
 ///
 /// Times the server's thread CPU alone, not the client's side of the exchange.
-#[bench(args = leases(), setup = leasing, bytes = |case: Lease| case.ingest.bytes())]
+#[bench(self_timed, args = leases(), setup = leasing, bytes = |case: Lease| case.ingest.bytes())]
 fn receive_lease((case, pair): &mut (Ingest, Pair), iterations: Iterations) -> Duration {
 	let data = payload(case.packets * PACKET);
 	let mut busy = Duration::ZERO;
@@ -327,7 +327,7 @@ mod receive_evict {
 	///
 	/// The stuck pass ranks every holder, so the cost per stream must stay flat as the count grows.
 	/// Times the server's thread CPU alone, filling the window and evicting.
-	#[bench(args = [16, 64, 256, 1024, 4096], setup = stuck, items = |streams: usize| streams)]
+	#[bench(self_timed, args = [16, 64, 256, 1024, 4096], setup = stuck, items = |streams: usize| streams)]
 	fn streams((streams, pair): &mut (usize, Pair), iterations: Iterations) -> Duration {
 		let data = payload(PACKET);
 		let mut busy = Duration::ZERO;
@@ -374,7 +374,7 @@ mod receive_evict_churn {
 	///
 	/// One eviction per iteration, timing the server's thread CPU alone, so its cost must not
 	/// grow with the holders.
-	#[bench(args = [16, 256, 2048], setup = churning, items = |_: usize| 1)]
+	#[bench(self_timed, args = [16, 256, 2048], setup = churning, items = |_: usize| 1)]
 	fn streams(pair: &mut Pair, iterations: Iterations) -> Duration {
 		let data = payload(PACKET);
 		let mut busy = Duration::ZERO;
@@ -441,7 +441,7 @@ fn indebted(case: Debt) -> (Debt, Pair) {
 ///
 /// Times the server's thread CPU alone over the burst, and the cost per reset must not grow with
 /// the holders.
-#[bench(args = debts(), setup = indebted, items = |case: Debt| case.resets)]
+#[bench(self_timed, args = debts(), setup = indebted, items = |case: Debt| case.resets)]
 fn receive_reset_debt((case, pair): &mut (Debt, Pair), iterations: Iterations) -> Duration {
 	let Debt { holders, resets } = *case;
 	let window = case.window();

@@ -67,7 +67,7 @@ def write(path, entries):
 def swole_reports(directory):
     """Each label's swole `--report`, by the label its file is named for.
 
-    swole's `bench` reports are schema version 2, 3, or 4; `quick` and `sim` stay at 1.
+    swole's `bench` reports are schema version 2 through 6.
     """
     paths = sorted((directory / "swole").glob("*.json"))
     if not paths:
@@ -75,8 +75,17 @@ def swole_reports(directory):
     reports = {}
     for path in paths:
         data = json.loads(path.read_text())
-        if data.get("schema_version") not in (2, 3, 4) or data.get("mode") != "bench":
-            raise ValueError(f"not a swole bench report of schema version 2, 3, or 4: {path}")
+        schema = data.get("schema_version") if isinstance(data, dict) else None
+        if (
+            not isinstance(data, dict)
+            or isinstance(schema, bool)
+            or schema not in SWOLE_BENCH_SCHEMAS
+            or data.get("mode") != "bench"
+        ):
+            raise ValueError(f"not a swole bench report of schema version 2-6: {path}")
+        for field in ("clock_resolution_ns", "clock_overhead_ns"):
+            if field in data:
+                value(data[field])
         reports[path.stem] = data
     return reports
 
@@ -115,12 +124,56 @@ def rust(directory):
 THRESHOLD_PCT = 10
 
 
+SWOLE_BENCH_SCHEMAS = (2, 3, 4, 5, 6)
+SWOLE_VERDICTS = {"unchanged", "inconclusive", "slower", "faster", "unresolved"}
+SWOLE_UNRESOLVED_REASONS = {"mixed_window", "short_per_call_window", "timer_changed", "throughput_changed"}
+
+
 def verdict(change):
     if change["lower"] > 1 + THRESHOLD_PCT / 100:
         return "regression"
     if change["upper"] < 1 - THRESHOLD_PCT / 100:
         return "faster"
-    return "unchanged"
+    if change["lower"] >= 1 - THRESHOLD_PCT / 100 and change["upper"] <= 1 + THRESHOLD_PCT / 100:
+        return "unchanged"
+    return "inconclusive"
+
+
+def parse_change(raw_change, schema_version, label, name):
+    if not isinstance(raw_change, dict):
+        raise ValueError(f"malformed change for rust/{label}/{name}: {raw_change!r}")
+    has_verdict = "verdict" in raw_change
+    raw_verdict = raw_change.get("verdict")
+    if has_verdict:
+        if raw_verdict not in SWOLE_VERDICTS:
+            raise ValueError(f"unknown swole verdict for rust/{label}/{name}: {raw_verdict!r}")
+    elif schema_version >= 4:
+        raise ValueError(f"missing swole verdict for rust/{label}/{name} in schema v{schema_version}")
+
+    bound_keys = ("value", "lower", "upper")
+    present = [key for key in bound_keys if key in raw_change]
+
+    if raw_verdict == "unresolved":
+        reason = raw_change.get("reason")
+        if reason not in SWOLE_UNRESOLVED_REASONS:
+            raise ValueError(f"unknown unresolved reason for rust/{label}/{name}: {reason!r}")
+        if reason == "timer_changed" and not present:
+            return {"verdict": "unresolved", "reason": reason}
+        if len(present) != len(bound_keys):
+            raise ValueError(f"incomplete change bounds for rust/{label}/{name}: {raw_change!r}")
+        change = {key: value(raw_change[key]) for key in bound_keys}
+        if change["lower"] > change["upper"]:
+            raise ValueError(f"inverted change bounds for rust/{label}/{name}: {change['lower']} > {change['upper']}")
+        return {"change": change, "verdict": "unresolved", "reason": reason}
+
+    if raw_change.get("reason") is not None:
+        raise ValueError(f"unexpected reason on {raw_verdict!r} verdict for rust/{label}/{name}")
+    if len(present) != len(bound_keys):
+        raise ValueError(f"incomplete change bounds for rust/{label}/{name}: {raw_change!r}")
+    change = {key: value(raw_change[key]) for key in bound_keys}
+    if change["lower"] > change["upper"]:
+        raise ValueError(f"inverted change bounds for rust/{label}/{name}: {change['lower']} > {change['upper']}")
+    return {"change": change, "verdict": verdict(change)}
 
 
 def unpaired(directory):
@@ -173,15 +226,7 @@ def paired(directory, commit):
                 "current_ns": nanoseconds(head, label) if head else None,
             }
             if "change" in benchmark:
-                change = {key: value(benchmark["change"][key]) for key in ("value", "lower", "upper")}
-                if benchmark["change"].get("verdict") == "unresolved":
-                    case.update(
-                        change=change,
-                        verdict="unresolved",
-                        reason=benchmark["change"].get("reason"),
-                    )
-                else:
-                    case.update(change=change, verdict=verdict(change))
+                case.update(parse_change(benchmark["change"], data["schema_version"], label, name))
             elif base is None:
                 case["verdict"] = "new"
             elif head is None:
@@ -623,7 +668,10 @@ def table(rows):
 
 def paired_table(cases):
     body = []
-    for case in sorted(cases, key=lambda case: -abs(case["change"]["value"] - 1) if "change" in case else 0):
+    for case in sorted(
+        cases,
+        key=lambda case: -abs(case["change"]["value"] - 1) if case.get("change") is not None else 0,
+    ):
         sides = [number(case[side], "ns") if case[side] is not None else "" for side in ("base_ns", "current_ns")]
         status = {"regression": "worse", "faster": "better"}.get(case["verdict"], "")
         if change := case.get("change"):
@@ -634,8 +682,11 @@ def paired_table(cases):
         else:
             median, interval = case["verdict"], ""
         if case["verdict"] == "unresolved":
-            median = f"unresolved ({case.get('reason') or 'unknown reason'})"
-            interval = f"{change_pct(case['change']['lower'])} to {change_pct(case['change']['upper'])}"
+            median = f"unresolved ({html.escape(case.get('reason') or 'unknown reason')})"
+            if change := case.get("change"):
+                interval = f"{change_pct(change['lower'])} to {change_pct(change['upper'])}"
+            else:
+                interval = "-"
         body.append(
             f'<tr class="paired"><td>{html.escape(case["name"])}<td>{sides[0]}<td>{sides[1]}'
             f'<td class="{status}">{median}<td>{interval}'
@@ -653,6 +704,7 @@ PAIRED_SECTIONS = [
     ({"unpaired"}, "Pair failed, timed alone", True),
     ({"faster"}, "Faster", True),
     ({"new", "removed"}, "Measured on one side only", False),
+    ({"inconclusive"}, "Inconclusive", False),
     ({"unchanged"}, "Unchanged", False),
     ({"unresolved"}, "Unresolved", True),
 ]

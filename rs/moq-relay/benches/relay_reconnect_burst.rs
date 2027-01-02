@@ -228,7 +228,7 @@ impl Outcome {
 
 /// `clients` clients publish through a relay that crashes and restarts; returns the host time
 /// each recovery took, from the crash until every client served again.
-#[bench(args = cases(), setup = fixture, items = |case: Case| case.clients)]
+#[bench(self_timed, args = cases(), setup = fixture, items = |case: Case| case.clients)]
 fn reconnect_burst(fixture: &Fixture, iterations: Iterations) -> Duration {
 	let mut elapsed = Duration::ZERO;
 	for _ in iterations {

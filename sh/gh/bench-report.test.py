@@ -294,13 +294,14 @@ class ReportTest(unittest.TestCase):
         self.assertIn("vmaf", report.BIGGER)
         self.assertIn("x", report.SMALLER)
 
-    def swole(self, label, benchmarks, base=None, schema_version=3):
-        """Write a label's swole `--report` with {name: (base_ns, head_ns, (value, lower, upper))}."""
+    def swole(self, label, benchmarks, base=None, schema_version=3, **extra):
+        """Write a label's swole `--report` with {name: (base_ns, head_ns, change_spec)}."""
         report = {
             "schema_version": schema_version,
             "mode": "bench",
             "fingerprint": "x86_64-1a2b3c4d5e6f",
             "host": [],
+            **extra,
         }
         if base is not None:
             report["base"] = base
@@ -310,8 +311,10 @@ class ReportTest(unittest.TestCase):
             for side, time in (("base", base_ns), ("head", head_ns)):
                 if time is not None:
                     entry[side] = {"time": {"value": time, "unit": "ns"}, "user time": {"value": time, "unit": "ns"}}
-            if change is not None:
+            if isinstance(change, tuple):
                 entry["change"] = dict(zip(("value", "lower", "upper"), change), unit="head/base")
+            elif change is not None:
+                entry["change"] = change
             report["benchmarks"][name] = entry
         path = self.root / "swole" / f"{label}.json"
         path.parent.mkdir(exist_ok=True)
@@ -339,18 +342,22 @@ class ReportTest(unittest.TestCase):
             ],
         )
         self.assertIsNone(report.paired(self.root, "c2"))
-        # Schema 2 reports remain accepted alongside schema 3.
-        self.swole("kio", {"rs/kio/benches/lock.rs::lock[4]": (None, 20, None)}, schema_version=2)
-        self.assertEqual(len(report.rust(self.root)), 1)
+        # Schema 2-6 reports remain accepted alongside one another.
+        for schema_version in (2, 3, 4, 5, 6):
+            self.swole("kio", {"rs/kio/benches/lock.rs::lock[4]": (None, 20, None)}, schema_version=schema_version)
+            self.assertEqual(len(report.rust(self.root)), 1)
         # A label whose every benchmark is missing at this commit fails, as do other reports.
         self.swole("uring-udp_uring", {"rs/moq-uring/benches/udp_uring.rs::send": (5, None, None)})
         with self.assertRaises(ValueError):
             report.rust(self.root)
         for data in (
             {"schema_version": 1, "mode": "bench"},
-            {"schema_version": 5, "mode": "bench"},
+            {"schema_version": 7, "mode": "bench"},
+            {"schema_version": True, "mode": "bench"},
             {"schema_version": 2, "mode": "sim"},
             {"schema_version": 3, "mode": "sim"},
+            {"schema_version": 6, "mode": "sim"},
+            [],
         ):
             (self.root / "swole" / "uring-udp_uring.json").write_text(json.dumps(data))
             with self.assertRaises(ValueError):
@@ -361,8 +368,10 @@ class ReportTest(unittest.TestCase):
             "kio",
             {
                 "lock[4]": (100, 150, (1.5, 1.4, 1.6)),
-                # Slower beyond the threshold, but its interval reaches back under it.
+                # Slower beyond the threshold, but its interval reaches back inside it: inconclusive.
                 "lock[1]": (100, 112, (1.12, 1.05, 1.19)),
+                # Interval wholly within +-10%: unchanged.
+                "lock[0]": (100, 102, (1.02, 0.96, 1.08)),
                 "added": (None, 7, None),
             },
             base="c1",
@@ -379,7 +388,8 @@ class ReportTest(unittest.TestCase):
                 "rust/gst/catalog": "faster",
                 "rust/gst/removed": "removed",
                 "rust/kio/lock[4]": "regression",
-                "rust/kio/lock[1]": "unchanged",
+                "rust/kio/lock[1]": "inconclusive",
+                "rust/kio/lock[0]": "unchanged",
                 "rust/kio/added": "new",
             },
         )
@@ -395,7 +405,7 @@ class ReportTest(unittest.TestCase):
         )
         (self.root / "paired.json").write_text(json.dumps(combined))
         self.assertEqual(report.gate(self.root), 1)
-        combined["cases"][2]["verdict"] = "unchanged"
+        combined["cases"][2]["verdict"] = "inconclusive"
         (self.root / "paired.json").write_text(json.dumps(combined))
         self.assertEqual(report.gate(self.root), 0)
         (self.root / "paired.json").unlink()
@@ -405,15 +415,24 @@ class ReportTest(unittest.TestCase):
     def test_v4_unresolved_is_visible_and_never_fails_gate(self):
         self.swole(
             "kio",
-            {"lock": (100, 120, (1.2, 0.9, 1.3))},
+            {
+                "lock": (
+                    100,
+                    120,
+                    {
+                        "value": 1.2,
+                        "lower": 0.9,
+                        "upper": 1.3,
+                        "unit": "head/base",
+                        "verdict": "unresolved",
+                        "reason": "mixed_window",
+                    },
+                )
+            },
             base="c1",
             schema_version=4,
+            clock_resolution_ns=100,
         )
-        path = self.root / "swole" / "kio.json"
-        data = json.loads(path.read_text())
-        data["clock_resolution_ns"] = 100
-        data["benchmarks"]["lock"]["change"].update(verdict="unresolved", reason="mixed_window")
-        path.write_text(json.dumps(data))
         combined = report.paired(self.root, "c2")
         self.assertEqual(combined["cases"][0]["verdict"], "unresolved")
         self.assertEqual(combined["cases"][0]["reason"], "mixed_window")
@@ -424,6 +443,135 @@ class ReportTest(unittest.TestCase):
         html = report.paired_section(page)
         self.assertIn('<details open class="flagged"><summary>Unresolved', html)
         self.assertIn("mixed_window", html)
+
+    def test_v6_verdicts_reasons_and_mixed_schema_pipeline(self):
+        # Mix a retained v3 report alongside a v6 report covering inconclusive and all v6 unresolved reasons.
+        self.swole(
+            "gst",
+            {
+                "legacy_unchanged": (100, 101, (1.01, 0.97, 1.05)),
+                "legacy_faster": (100, 80, (0.8, 0.75, 0.85)),
+            },
+            base="c1",
+            schema_version=3,
+        )
+        self.swole(
+            "kio",
+            {
+                "wide_crossing": (
+                    100,
+                    108,
+                    {"value": 1.08, "lower": 0.99, "upper": 1.15, "unit": "head/base", "verdict": "inconclusive"},
+                ),
+                "tight_swole_inconclusive": (
+                    100,
+                    102,
+                    {"value": 1.02, "lower": 0.99, "upper": 1.05, "unit": "head/base", "verdict": "inconclusive"},
+                ),
+                "switched_timer": (
+                    100,
+                    125,
+                    {"verdict": "unresolved", "reason": "timer_changed"},
+                ),
+                "changed_throughput": (
+                    100,
+                    140,
+                    {
+                        "value": 1.4,
+                        "lower": 1.3,
+                        "upper": 1.5,
+                        "unit": "head/base",
+                        "verdict": "unresolved",
+                        "reason": "throughput_changed",
+                    },
+                ),
+                "short_call": (
+                    50,
+                    55,
+                    {
+                        "value": 1.1,
+                        "lower": 0.95,
+                        "upper": 1.25,
+                        "unit": "head/base",
+                        "verdict": "unresolved",
+                        "reason": "short_per_call_window",
+                    },
+                ),
+            },
+            base="c1",
+            schema_version=6,
+            clock_resolution_ns=1,
+            clock_overhead_ns=18,
+        )
+        entries = report.rust(self.root)
+        combined = report.paired(self.root, "c2")
+        by_name = {case["name"]: case for case in combined["cases"]}
+        self.assertEqual(by_name["rust/gst/legacy_unchanged"]["verdict"], "unchanged")
+        self.assertEqual(by_name["rust/gst/legacy_faster"]["verdict"], "faster")
+        self.assertEqual(by_name["rust/kio/wide_crossing"]["verdict"], "inconclusive")
+        self.assertEqual(by_name["rust/kio/tight_swole_inconclusive"]["verdict"], "unchanged")
+        self.assertEqual(by_name["rust/kio/switched_timer"]["verdict"], "unresolved")
+        self.assertEqual(by_name["rust/kio/switched_timer"]["reason"], "timer_changed")
+        self.assertNotIn("change", by_name["rust/kio/switched_timer"])
+        self.assertEqual(by_name["rust/kio/changed_throughput"]["verdict"], "unresolved")
+        self.assertEqual(by_name["rust/kio/changed_throughput"]["reason"], "throughput_changed")
+        self.assertEqual(by_name["rust/kio/changed_throughput"]["change"]["value"], 1.4)
+        self.assertEqual(by_name["rust/kio/short_call"]["verdict"], "unresolved")
+        self.assertEqual(by_name["rust/kio/short_call"]["reason"], "short_per_call_window")
+
+        # Full pipeline: prepare -> record -> index -> gate.
+        source = self.root / "inputs" / "bench-rust"
+        source.mkdir(parents=True)
+        (source / "report.json").write_text(json.dumps(entries))
+        (source / "outcome.json").write_text('{"status":"success"}')
+        (source / "paired.json").write_text(json.dumps(combined))
+        self.assertEqual(report.gate(source), 0)
+        reports = self.root / "reports"
+        report.prepare(self.root / "inputs", reports)
+        self.history([])
+        report.record(self.root / "history.json", reports / "report.json", "c2", "2026-10-02T08:00:00Z")
+        site = self.root / "bench"
+        report.index(self.root / "history.json", site, "c2", reports / "paired.json")
+        page = (site / "index.html").read_text()
+        self.assertIn("<details><summary>Inconclusive (1)</summary>", page)
+        self.assertIn("<details><summary>Unchanged (2)</summary>", page)
+        self.assertIn('<details open class="flagged"><summary>Unresolved (3)</summary>', page)
+        self.assertIn("unresolved (timer_changed)<td>-", page)
+        self.assertIn("unresolved (throughput_changed)<td>+30.0% to +50.0%", page)
+        self.assertIn("unresolved (short_per_call_window)<td>-5.0% to +25.0%", page)
+
+    def test_v6_rejects_unknown_verdicts_reasons_and_malformed_numbers(self):
+        # Malformed top-level clock fields fail closed.
+        for field in ("clock_resolution_ns", "clock_overhead_ns"):
+            for bad in (True, False, None, -1, float("nan"), float("inf"), "18"):
+                self.swole("kio", {"lock": (None, 10, None)}, schema_version=6, **{field: bad})
+                with self.assertRaises(ValueError, msg=f"{field}={bad!r}"):
+                    report.rust(self.root)
+
+        # Invalid verdicts, reasons, missing verdict on v4+, and bad/partial/inverted bounds.
+        bad_changes = [
+            (4, {"value": 1.0, "lower": 0.9, "upper": 1.1}),  # missing verdict on v4+
+            (6, {"value": 1.0, "lower": 0.9, "upper": 1.1, "verdict": "mystery"}),
+            (6, {"value": 1.0, "lower": 0.9, "upper": 1.1, "verdict": None}),
+            (6, {"value": 1.0, "lower": 0.9, "upper": 1.1, "verdict": "unresolved"}),  # missing reason
+            (6, {"value": 1.0, "lower": 0.9, "upper": 1.1, "verdict": "unresolved", "reason": "mystery"}),
+            (6, {"value": 1.0, "lower": 0.9, "upper": 1.1, "verdict": "unchanged", "reason": "mixed_window"}),
+            (6, {"verdict": "unresolved", "reason": "throughput_changed"}),  # missing bounds
+            (6, {"verdict": "unresolved", "reason": "mixed_window"}),  # missing bounds
+            (6, {"verdict": "unresolved", "reason": "timer_changed", "value": 1.0}),  # partial bounds
+            (6, {"verdict": "unresolved", "reason": "timer_changed", "value": True, "lower": 0.9, "upper": 1.1}),
+            (6, {"verdict": "inconclusive", "value": 1.0, "lower": 1.2, "upper": 0.8}),  # lower > upper
+            (6, {"verdict": "inconclusive", "value": float("nan"), "lower": 0.9, "upper": 1.1}),
+            (6, {"verdict": "inconclusive", "value": float("inf"), "lower": 0.9, "upper": 1.1}),
+            (6, {"verdict": "inconclusive", "value": -1.0, "lower": 0.9, "upper": 1.1}),
+            (6, {"verdict": "inconclusive", "value": 1.0, "lower": True, "upper": 1.1}),
+            (6, {"verdict": "inconclusive", "value": 1.0, "lower": 0.9}),  # missing upper
+            (6, "not-a-dict"),
+        ]
+        for schema_version, change in bad_changes:
+            self.swole("kio", {"lock": (100, 100, change)}, base="c1", schema_version=schema_version)
+            with self.assertRaises(ValueError, msg=f"v{schema_version}: {change!r}"):
+                report.paired(self.root, "c2")
 
     def test_paired_reports_must_share_one_base(self):
         self.swole("kio", {"lock": (None, 1, None)}, base="c1")
@@ -466,6 +614,7 @@ class ReportTest(unittest.TestCase):
         page = (site / "index.html").read_text()
         self.assertIn("Regressions (1)", page)
         self.assertIn("Faster (1)", page)
+        self.assertIn("Inconclusive (1)", page)
         self.assertIn("Unchanged (1)", page)
         self.assertIn("Measured on one side only (2)", page)
         self.assertIn("bench-rust/rust/kio/lock[4]", page)
