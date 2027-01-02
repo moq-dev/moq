@@ -758,7 +758,6 @@ export class Player {
 	reset(): void {
 		this.sync.reset();
 		this.audio.reset();
-		this.video.reset();
 	}
 
 	/**

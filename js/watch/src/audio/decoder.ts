@@ -49,6 +49,9 @@ type Reset = {
 	broadcast: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
 	track: string;
 	discarded: Set<string>;
+	// DVR frames already fetched into the consumer at reset time. Their transport arrivals predate
+	// the boundary, so history uses a presentation-range snapshot instead of an arrival cutoff.
+	buffered: Container.BufferedRanges;
 	// Historical reads keep their cursor locally. Their next buffered frame is the reset opening even
 	// though its transport arrival predates the reset.
 	dvr?: boolean;
@@ -221,6 +224,7 @@ type Attempt = {
 	// A live observer can come and go while the ordered delivery subscription stays open.
 	observer?: Getter<Moq.Track.Subscriber | undefined>;
 	read: Moq.Track.Subscriber;
+	consumer?: Container.Consumer;
 	// Where the read started against its join, and the latest group it read.
 	place: Signal<Container.Place | undefined>;
 	reached?: bigint;
@@ -1086,6 +1090,7 @@ export class Decoder {
 		// Where the PCM written so far ends, in microseconds.
 		let written: number | undefined;
 		const { consumer, read } = this.#consume(effect, format, attempt);
+		attempt.consumer = consumer;
 		await Browser.Libav.polyfill(hosted.url);
 		if (effect.abort.aborted) return;
 
@@ -1184,6 +1189,7 @@ export class Decoder {
 					broadcast: attempt.streamIdentity,
 					track: attempt.track,
 					discarded: new Set(attempt.seen ?? []),
+					buffered: attempt.consumer?.buffered.peek() ?? [],
 					dvr: this.sync.mode.peek() === "dvr",
 				} satisfies Reset);
 			reset.after = after;
@@ -1222,7 +1228,10 @@ export class Decoder {
 				const reset = attempt.reset;
 				// Keep applying the arrival cutoff after the first new frame. A reordered frame that
 				// was already in flight when reset ran still belongs to the cancelled timeline.
-				if (reset && (reset.discarded.has(identity) || (!reset.dvr && next.frame.arrival.le(reset.after)))) {
+				const held = reset?.buffered.some(
+					(range) => next.frame.timestamp.ge(range.start) && next.frame.timestamp.lt(range.end),
+				);
+				if (reset && (reset.discarded.has(identity) || held || (!reset.dvr && next.frame.arrival.le(reset.after)))) {
 					rememberResetIdentity(reset, identity);
 					continue;
 				}
@@ -1900,6 +1909,7 @@ export class Decoder {
 				broadcast: attempt.streamIdentity,
 				track: attempt.track,
 				discarded: new Set(attempt.seen ?? []),
+				buffered: attempt.consumer?.buffered.peek() ?? [],
 				dvr,
 			};
 			while (reset.discarded.size > RESET_IDENTITIES_MAX) {
