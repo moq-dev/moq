@@ -573,7 +573,7 @@ fn a_header_held_back_here_is_not_late() {
 	net.run();
 	// A peer that wants [1, 34), which makes the relay ask for no more than that.
 	net.deaf = [0, 2].into();
-	net.inject(1, down, 100, b"\x02\x18\x00\x04room\x03cam\x00\x05video\x00\x01\x00\x01\x01\x04\x22\x00");
+	net.inject(1, down, 100, b"\x02\x19\x00\x04room\x03cam\x00\x05video\x00\x01\x00\x01\x01\x04\x22\x00");
 	net.run();
 	let all = asked(&net, 2);
 	let [(stream, ask)] = &all[..] else { panic!("{all:?}") };
@@ -602,6 +602,8 @@ fn a_header_held_back_here_is_not_late() {
 	assert_eq!(net.nodes[1].deadline(conn), Some(net.nodes[1].now + 5 * SECOND));
 	// From then on it is as late as any.
 	net.wait(5 * SECOND);
-	assert_eq!(asked(&net, 2).len(), 2);
+	assert_eq!(net.nodes[1].deadline(conn), None);
+	let is_stopped = |(_, out): &(usize, Out)| matches!(out, Out::Stop { stream, .. } if *stream == lane(33) ^ 1);
+	assert!(net.unheard.iter().any(is_stopped));
 	close(net);
 }

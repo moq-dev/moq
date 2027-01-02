@@ -11,6 +11,7 @@ use far::*;
 const PROTOCOL_VIOLATION: u64 = 0x3;
 const INVALID_REQUEST_ID: u64 = 0x4;
 const DUPLICATE_TRACK_ALIAS: u64 = 0x5;
+const EXCESSIVE_LOAD: u8 = 0x9;
 
 /// A relay with a publisher and a viewer of its own, and a peer.
 struct Scene {
@@ -299,9 +300,13 @@ fn updates_have_a_limit() {
 		for at in 1..=17 {
 			bytes.extend(message(draft, REQUEST_UPDATE, &[at * 2, 1, 0x20, at]));
 		}
-		peer.ask(air, &bytes);
+		let stream = peer.ask(air, &bytes);
+		// Only that request is over.
+		let other = peer.ask(air, &subscribe(draft, 36));
 		peer.look(air);
-		assert_eq!(air.code(peer.wire), Some(PROTOCOL_VIOLATION), "draft {draft}");
+		assert_eq!(peer.refused(stream), Some(EXCESSIVE_LOAD), "draft {draft}");
+		assert!(peer.refused(other).is_none(), "draft {draft}");
+		assert_eq!(air.code(peer.wire), None, "draft {draft}");
 		scene.others_are_fine();
 	}
 }
