@@ -129,8 +129,10 @@ export class Openings {
 				const probe = track.ordered();
 				inner.cleanup(() => probe.close());
 				let ended = false;
+				// A finished track only left its media behind, unless it opens past everything played.
+				const ahead = playhead.played !== undefined && start > playhead.played.asMicros();
 				const settle = () => {
-					const live = !ended;
+					const live = !ended || ahead;
 					if (inner.abort.aborted || live === this.#begun.peek().has(start)) return;
 					this.#begun.update((begun) => {
 						const next = new Set(begun);
@@ -143,7 +145,6 @@ export class Openings {
 					// A track that failed or ended empty has nothing to join.
 					if (await probe.largest().catch(() => undefined)) settle();
 				});
-				// A finished track only left its media behind.
 				inner.spawn(async () => {
 					if (!(await finished.catch(() => undefined))) return;
 					ended = true;

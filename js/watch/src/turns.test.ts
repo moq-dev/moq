@@ -271,6 +271,56 @@ test.each([1, 2, 3, 5, 10, 40])("a reset %i quanta into a rendition switch drops
 	expect(await hear(1_000)).toEqual(packets(5_000, 5_600));
 });
 
+test.each([
+	[0, 100],
+	[PACKET, 600],
+])("a reset while the next rendition holds %i ms plays only its %i ms reply", async (held, length) => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { low: {} } });
+	publisher.audio("low").write(0, 4_000);
+	const high = publisher.audio("high");
+	const player = join();
+	await hear(500);
+	publisher.declare({ audio: { high: {} } });
+	high.write(0, held);
+	// The replacement holds too little to take over with, so the old rendition is still heard.
+	expect(await hear(100)).not.toEqual([]);
+	player.reset();
+	expect(await hear(500)).toEqual([]);
+	high.write(5_000, 5_000 + length);
+	high.finish();
+	expect(await hear(1_000)).toEqual(packets(5_000, 5_000 + length));
+});
+
+test.each([false, true])("a reset plays the next turn whole, already published: %p", async (published) => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { first: { start: 0 } } });
+	publisher.audio("first").write(0, 20_000);
+	const player = join();
+	await hear(1_000);
+	if (!published) player.reset();
+	// The interrupted track stays open, while the reply is written at once and finished.
+	publisher.declare({ audio: { first: { start: 0, end: 1_200 }, second: { start: 1_600 } } });
+	const second = publisher.audio("second");
+	second.write(1_600, 2_000);
+	second.finish();
+	await hear(QUANTUM_MS);
+	if (published) player.reset();
+	expect(await hear(1_500)).toEqual(packets(1_600, 2_000));
+});
+
+test("the silence after a reset is not a stall", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { voice: {} } });
+	publisher.audio("voice").write(0, 4_000);
+	const player = join();
+	await hear(1_000);
+	player.reset();
+	await hear(1_000);
+	expect(player.audio.out.stalled.peek()).toBe(false);
+	expect(player.audio.out.stats.peek()?.stalls).toBe(0);
+});
+
 test("a reset in history flushes what was decoded and reads on", async () => {
 	const { publisher, join, hear } = listen({ mode: "dvr" });
 	publisher.declare({ audio: { voice: { start: 0 } } }, 0);

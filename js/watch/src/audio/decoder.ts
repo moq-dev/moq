@@ -108,7 +108,7 @@ export type DecoderOutput = {
 
 	/**
 	 * Whether the audio buffer is stalled (waiting to fill). A silence the publisher declared, such as
-	 * a push-to-talk mute, is not a stall.
+	 * a push-to-talk mute, is not a stall, nor is the one between a live `reset()` and the next frame.
 	 */
 	stalled: Getter<boolean>;
 
@@ -465,7 +465,7 @@ export class Decoder {
 		this.#idle = this.#signals.computed((effect) => {
 			if (effect.get(this.source.out.config) !== undefined) return false;
 			const ring = effect.get(this.#ring);
-			return !ring || effect.get(this.#out.stalled) || effect.get(ring.silent);
+			return !ring || effect.get(this.#out.stalled) || effect.get(this.#interrupted) || effect.get(ring.silent);
 		});
 
 		this.#signals.run(this.#runSubscribeMaxDelay.bind(this));
@@ -707,7 +707,7 @@ export class Decoder {
 			});
 			effect.cleanup(() => this.#out.timestamp.set(undefined));
 			effect.run((inner) => {
-				this.#out.stalled.set(audioStalled(inner.get(ring.stalled), () => inner.get(ring.silent)));
+				this.#out.stalled.set(audioStalled(inner.get(ring.stalled), () => inner.get(this.#interrupted) || inner.get(ring.silent)));
 			});
 			effect.cleanup(() => this.#out.stalled.set(true));
 			// Each ring counts from zero, so add only what this one counted to the cumulative stats.
@@ -1879,6 +1879,10 @@ export class Decoder {
 			attempt.utterance?.effect.close();
 			attempt.utterance = undefined;
 		}
+		// The replaced rendition has nothing left to play out, so its replacement takes over now and its
+		// arrivals place the clock.
+		const pending = this.#pending.peek();
+		if (pending?.cursor) this.#activate(pending);
 		this.#interrupted.set(true);
 	}
 

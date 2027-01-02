@@ -851,13 +851,29 @@ describe("Decoder reset", () => {
 	it("keeps a join's warmup when nothing was received before the reset", async () => {
 		const playback = await play(Duration.millis(100));
 		try {
+			playback.decoding.set(false);
 			playback.restore({ warmup: 80 });
+			await clock.advance(Duration.millis(1));
+			playback.decoding.set(true);
 			await waitFor(playback.codecs, (value) => value >= 2);
 			interrupt(playback);
 			await clock.advance(Duration.millis(1));
 			const joined = await speak(playback, 5n, 6);
 			expect(audioInputs).toEqual(joined);
 			expect(playback.inserted()).toEqual(joined.slice(4));
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("suspends the graph when the rendition leaves during the silence", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play();
+			interrupt(playback);
+			playback.remove();
+			await clock.advance(Duration.millis(1));
+			expect(contexts[0].state).toBe("suspended");
 		} finally {
 			playback.close();
 		}
