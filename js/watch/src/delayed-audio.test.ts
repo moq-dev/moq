@@ -5,7 +5,7 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
-import { Legacy, MAX_AGE } from "@moq/hang/container";
+import { JOIN, Legacy, MAX_AGE } from "@moq/hang/container";
 import { Snapshot } from "@moq/json";
 import { Identity, Origin, Time } from "@moq/net";
 import { Signal } from "@moq/signals";
@@ -121,8 +121,10 @@ function live({ declared = LAG, lag = LAG, missing, latency, audioOnly, delay, t
 	const target = new Signal<Audio.Target | undefined>({ name: "primary" });
 	let ended = false;
 	let muted = false;
-	// A packet to a group as live Opus is published, except that a link costs each a stream.
-	const key = (pts: number) => !latency || pts % 200 === 0;
+	// Send each packet as it arrives. Use the publisher's normal join interval locally and
+	// keep the link's 200 ms groups, where each group costs a stream.
+	const audioGroup = latency ? 200 : JOIN.asMillis();
+	const key = (pts: number) => pts % audioGroup === 0;
 	// Everything captured up to `to`.
 	const write = (to: number) => {
 		for (; written <= to; written += PACKET) {
@@ -301,7 +303,9 @@ test.each([undefined, 100])("switching straight back resumes the primary, %p ms 
 	await room.start(4400);
 	await room.play(600);
 	room.target.set({ name: "secondary" });
-	await room.play(LAG + 600);
+	const into = await room.play(LAG + 600);
+	// A switch back from silence would miss the delayed packets the player has to leave behind.
+	expect(into.some(({ at, audio }) => audio !== undefined && at - audio >= LAG)).toBe(true);
 	room.target.set({ name: "primary" });
 	// Asking for the primary again takes a round trip.
 	expect(silent(await room.play(1000))).toBeLessThan(LIVE + 2 * (latency ?? 0));
