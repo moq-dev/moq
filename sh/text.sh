@@ -10,11 +10,12 @@ failed=0
 # Fail with the message when git grep matches. Git refuses --untracked under
 # submodule.recurse, so turn that off. Matches stay on stdout. Stderr
 # is captured because Git reports a file it cannot read there, yet still exits
-# 1 when nothing else matches.
+# 1 when nothing else matches. Git starts a thread per CPU, which on a large
+# host spend more time on locks than on the search.
 forbid() {
     local message=$1 errors status=0
     shift
-    { errors="$(git --no-pager grep --untracked --no-recurse-submodules --no-textconv -n -I "$@" 2>&1 >&3 3>&-)" || status=$?; } 3>&1
+    { errors="$(git --no-pager -c grep.threads=8 grep --untracked --no-recurse-submodules --no-textconv -n -I "$@" 2>&1 >&3 3>&-)" || status=$?; } 3>&1
     if [[ -n "$errors" ]]; then
         printf '%s\n' "$errors" >&2
         echo "error: git grep could not scan every file." >&2
