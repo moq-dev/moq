@@ -91,41 +91,30 @@ export function keep<T extends Windowed>(
 	return { [last.id]: renditions[last.id] };
 }
 
-/** The openings of `begun` to join: after an interruption, the first turn past it, if any has begun. */
-export function following(begun: ReadonlySet<number>, interrupted: Duration | undefined): ReadonlySet<number> {
-	if (!interrupted) return begun;
-	const next = Math.min(...[...begun].filter((start) => start > interrupted.asMicros()));
-	return Number.isFinite(next) ? new Set([next]) : begun;
-}
-
 /** Learns which openings carry media still being written, so a join lands on the live turn rather than a scheduled one. */
 export class Openings {
 	readonly #begun = new Signal<ReadonlySet<number>>(new Set());
 	/** The openings known to carry media, in microseconds. */
 	readonly begun: Getter<ReadonlySet<number>> = this.#begun;
+	// The openings asked about since a reset whose tracks finished, leaving all their media behind.
+	readonly #finished = new Signal<ReadonlySet<number>>(new Set());
 	#broadcast?: Media;
 	#active?: Moq.Broadcast.Consumer;
 
 	/**
 	 * Ask each opening's first rendition of `ranked` whether it has a group, while the playhead is
 	 * unknown and more than one opening could be live. Asks for metadata alone, until the clock is placed.
-	 *
-	 * A finished track only left its media behind, except one opening past `interrupted`, the turn a reset
-	 * cut off: that is a reply still to play.
 	 */
-	run(
-		effect: Effect,
-		broadcast: Media | undefined,
-		ranked: [string, Windowed][],
-		playhead: Playhead,
-		interrupted?: Duration,
-	): void {
+	run(effect: Effect, broadcast: Media | undefined, ranked: [string, Windowed][], playhead: Playhead): void {
 		const active = broadcast?.out.active && effect.get(broadcast.out.active);
 		if (broadcast !== this.#broadcast || active !== this.#active) {
 			this.#broadcast = broadcast;
 			this.#active = active;
 			this.#begun.set(new Set());
+			this.#finished.set(new Set());
 		}
+		// Only the join after a reset asks for these, so they do not outlast it.
+		if (!playhead.interrupted && this.#finished.peek().size > 0) this.#finished.set(new Set());
 		if (!broadcast || playhead.now) return;
 
 		const picks = new Map<number, [string, Windowed]>();
@@ -137,8 +126,8 @@ export class Openings {
 		if (picks.size < 2) return;
 
 		for (const [start, [id, config]] of [...picks].sort(([a], [b]) => b - a).slice(0, MAX_PROBES)) {
-			// Older openings cannot change the answer.
-			if (this.#begun.peek().has(start)) break;
+			// Older openings cannot change the answer, except which comes first after a reset.
+			if (!playhead.interrupted && this.#begun.peek().has(start)) break;
 			effect.run((inner) => {
 				const media = broadcast.relativeBroadcast(inner, config.broadcast);
 				if (!media) return;
@@ -149,8 +138,10 @@ export class Openings {
 				let carries = false;
 				let ended = false;
 				const settle = () => {
-					const live = carries && (!ended || (interrupted !== undefined && start > interrupted.asMicros()));
-					if (inner.abort.aborted || live === this.#begun.peek().has(start)) return;
+					if (inner.abort.aborted) return;
+					if (carries && ended) this.#finished.update((finished) => new Set(finished).add(start));
+					const live = carries && !ended;
+					if (live === this.#begun.peek().has(start)) return;
 					this.#begun.update((begun) => {
 						const next = new Set(begun);
 						if (live) next.add(start);
@@ -164,6 +155,7 @@ export class Openings {
 					carries = true;
 					settle();
 				});
+				// A finished track only left its media behind.
 				inner.spawn(async () => {
 					if (!(await finished.catch(() => undefined))) return;
 					ended = true;
@@ -171,6 +163,21 @@ export class Openings {
 				});
 			});
 		}
+	}
+
+	/**
+	 * The openings of `renditions` to join at `playhead`: {@link begun}, or after a reset the first turn to
+	 * open past the one it cut off, finished or not, since none of it was heard.
+	 */
+	following(effect: Effect, renditions: Record<string, Windowed>, { interrupted }: Playhead): ReadonlySet<number> {
+		const begun = effect.get(this.#begun);
+		if (!interrupted) return begun;
+		const finished = effect.get(this.#finished);
+		const openings = Object.values(renditions).map(opening);
+		const next = Math.min(
+			...openings.filter((at) => at > interrupted.asMicros() && (begun.has(at) || finished.has(at))),
+		);
+		return Number.isFinite(next) ? new Set([next]) : begun;
 	}
 }
 

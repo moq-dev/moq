@@ -393,6 +393,29 @@ test("resuming returns to the turn on air, not a finished one scheduled after it
 	expect(Math.max(...resumed)).toBeLessThan(5_000);
 });
 
+test("resuming after a reset returns to the turn on air, not a finished one scheduled after it", async () => {
+	const { publisher, join, hear } = listen();
+	publisher.declare({ audio: { first: { start: 0 } } });
+	publisher.audio("first").write(0, 500);
+	const player = join();
+	await hear(400);
+	player.reset();
+	publisher.declare({
+		audio: { first: { start: 0, end: 500 }, now: { start: 600, end: 5_000 }, next: { start: 5_000 } },
+	});
+	const now = publisher.audio("now");
+	const next = publisher.audio("next");
+	next.write(5_000, 6_000);
+	next.finish();
+	expect((await hear(1_000, { turn: now, from: 600 }))[0]).toBe(600);
+	player.controls.paused.set(true);
+	await hear(500, { turn: now, from: 1_640 });
+	player.controls.paused.set(false);
+	const resumed = await hear(1_000, { turn: now, from: 2_160 });
+	expect(resumed.length).toBeGreaterThan(20);
+	expect(Math.max(...resumed)).toBeLessThan(5_000);
+});
+
 test("resuming returns to the picture on air, not a finished one scheduled after it", async () => {
 	const { clock, device, publisher, join } = listen({ muted: true });
 	publisher.declare({ video: { now: { height: 1080, start: 0 } } });

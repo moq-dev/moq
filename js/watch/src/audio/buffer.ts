@@ -446,14 +446,17 @@ export class AudioBuffer {
 				this.#observeOutput();
 				this.#observeLead(heard);
 				this.#timestamp.set(this.#heardAt(data, heard));
-				this.#stalled.set(data.stalled);
+				// A report from before a reset says nothing of the ring it left.
+				if (data.epoch === this.#epoch) {
+					this.#stalled.set(data.stalled);
+					this.#silent.set(data.silent);
+				}
 				if (data.stalled) this.#started = undefined;
 				else if (data.epoch === this.#epoch) this.#started ??= data.time;
 				this.#underruns.set(data.underruns);
 				this.#skips.set(data.skips);
 				this.#trimmed.set(Duration.millis(data.trimmed));
 				this.#accelerated.set(Duration.millis(data.accelerated));
-				this.#silent.set(data.silent);
 				if (data.epoch === this.#epoch) {
 					this.#sendClock(heard);
 					// The clock as the ring played the reported playhead, on the ring's timeline.
@@ -694,8 +697,8 @@ export class AudioBuffer {
 		if (!next) {
 			this.#tail = undefined;
 			this.#started = undefined;
-			// The worklet only reports it later, which must not read as a stall meanwhile.
-			if (silent) this.#silent.set(true);
+			// The worklet only reports it later.
+			this.#silent.set(silent);
 		}
 		this.#epoch++;
 		const msg: Reset = {

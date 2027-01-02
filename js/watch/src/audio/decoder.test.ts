@@ -1689,12 +1689,24 @@ describe("Decoder across a rendition's absence", () => {
 		}
 	});
 
-	for (const lost of [false, true]) {
-		it(`holds a distant utterance until the preceding PCM drains${lost ? " after packet loss" : ""}`, async () => {
+	for (const [name, lost, reset] of [
+		["", false, false],
+		[" after packet loss", true, false],
+		[" though a reset left the ring silent", false, true],
+	] as const) {
+		it(`holds a distant utterance until the preceding PCM drains${name}`, async () => {
 			const playback = await play(Duration.millis(100), true);
 			try {
 				await playback.play(5);
 				const [ring] = playback.rings();
+				if (reset) {
+					ring.read([new Float32Array(128), new Float32Array(128)]);
+					await yieldNow();
+					interrupt(playback);
+					await clock.advance(Duration.millis(1));
+					expect(ring.ring?.silent).toBe(true);
+					await playback.play(5);
+				}
 				const tail = ring.length;
 				playback.push({
 					kind: "end",

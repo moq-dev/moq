@@ -1363,8 +1363,11 @@ export class Decoder {
 				// of the marker, even short of the floor the ring needs to begin playing.
 				ring.end(end.asMicros());
 				this.#draining.set(true);
+				// A ring still silent from before the tail has not played any of it yet.
+				const begun = start.add(ADJACENT).min(end.saturatingSub(ADJACENT)).asMicros();
+				const drained = () => ring.silent.peek() && ring.rendered(begun);
 				try {
-					while (!ring.silent.peek() && this.#decodeBuffered.peek().length) {
+					while (!drained() && this.#decodeBuffered.peek().length) {
 						await effect.race([Signal.race(ring.silent, this.#decodeBuffered)]);
 						if (effect.abort.aborted) return false;
 					}
