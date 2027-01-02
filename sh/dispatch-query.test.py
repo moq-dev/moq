@@ -1344,7 +1344,7 @@ esac
                 calls.write_text("")
                 subprocess.run(["bash", "sh/rattle-rust.sh", *crates], cwd=self.repo, env=self.env, check=True)
                 commands = calls.read_text().splitlines()
-                self.assertEqual(
+                self.assertCountEqual(
                     [
                         (re.search(r"rattle/(\w+)/Cargo.toml", c)[1], "--release" in c)
                         for c in commands
@@ -1354,6 +1354,76 @@ esac
                 )
                 self.assertEqual(any(c.startswith("bench ") for c in commands), "live_cases" in harnesses)
                 self.assertEqual(any("-p kixel-net -p moq-net" in c for c in commands), "parity" in harnesses)
+
+    def test_rattle_rust_overlaps_profiles_and_collects_failures(self):
+        self.rattle_workspace()
+        self.stub_ci()
+        # Neither of the first two builds can finish before the other starts.
+        os.mkfifo(self.repo / "started")
+        (self.bin / "cargo").write_text(
+            """#!/bin/sh
+echo "$CARGO_BUILD_JOBS $NEXTEST_TEST_THREADS" >>"$CALLS"
+[ "$CARGO_BUILD_JOBS" = 3 ] || exit 5
+case "$*" in
+    *--release*cache_cases*) echo ready >started ;;
+    *cache_cases*) read -r <started; exit 3 ;;
+    *--release*route_cases*) exit 4 ;;
+esac
+"""
+        )
+        result = subprocess.run(
+            ["bash", "sh/rattle-rust.sh", "cache_cases", "route_cases"],
+            cwd=self.repo,
+            env=dict(self.env, QUEST_WORKERS="6", CARGO_BUILD_JOBS="8", NEXTEST_TEST_THREADS="4"),
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("debug cache_cases", result.stderr)
+        self.assertIn("release route_cases", result.stderr)
+        self.assertEqual((self.root / "calls").read_text().splitlines(), ["3 2"] * 4)
+
+    def test_rattle_rust_cancellation_prints_the_unfinished_job(self):
+        self.rattle_workspace()
+        self.stub_ci()
+        os.mkfifo(self.repo / "started")
+        os.mkfifo(self.repo / "blocked")
+        (self.bin / "cargo").write_text(
+            """#!/bin/sh
+case "$*" in
+    *--release*) read -r <started; kill -TERM "$runner" ;;
+    *) echo 'unfinished test' >&2; echo ready >started; read -r <blocked ;;
+esac
+"""
+        )
+        result = subprocess.run(
+            ["bash", "-c", "export runner=$$; exec bash sh/rattle-rust.sh cache_cases"],
+            cwd=self.repo,
+            env=dict(self.env, QUEST_WORKERS="2", CARGO_BUILD_JOBS="2", NEXTEST_TEST_THREADS="2"),
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertIn("debug cache_cases", result.stderr)
+        self.assertIn("unfinished test", result.stderr)
+
+    def test_rattle_rust_one_worker_still_runs_every_harness(self):
+        self.rattle_workspace()
+        self.stub_ci()
+        (self.bin / "cargo").write_text(
+            '#!/bin/sh\necho "$CARGO_BUILD_JOBS $NEXTEST_TEST_THREADS" >>"$CALLS"\nexit 3\n'
+        )
+        result = subprocess.run(
+            ["bash", "sh/rattle-rust.sh", "cache_cases", "route_cases"],
+            cwd=self.repo,
+            env=dict(self.env, QUEST_WORKERS="1", CARGO_BUILD_JOBS="8", NEXTEST_TEST_THREADS="num-cpus"),
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((self.root / "calls").read_text().splitlines(), ["1 1"] * 4)
 
     def test_rattle_runs_the_harnesses_a_diff_reaches(self):
         self.rattle_workspace()

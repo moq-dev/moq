@@ -11,10 +11,12 @@ build = "../build.rs"
 
 [lib]
 name = "live_cases"
+test = false
 doctest = false
+bench = false
 
 [dev-dependencies]
-klaw = "0.7.0"
+klaw = "0.8"
 # The same revision as the root's (cargo-swole-v0.6.1).
 swole = { git = "https://github.com/kixel-ai/swole", rev = "a13da59cec92e62838ba4a423fc450dacda48017" }
 
@@ -25,3 +27,7 @@ harness = false
 # As the root's: a model hashes every state it visits.
 [profile.dev.package.klaw]
 opt-level = 3
+
+# Speed up repeated replays while retaining debug assertions and overflow checks.
+[profile.dev.package.rattle-live-cases]
+opt-level = 1

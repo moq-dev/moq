@@ -77,13 +77,85 @@ cargo_in() {
     env -u NEXTEST_PROFILE cargo "$@" --locked --manifest-path "rattle/$crate/Cargo.toml" \
         --target-dir "target/rattle${mode:+-$mode}"
 }
-translated() {
-    for crate in "${crates[@]}"; do cargo_in "$crate" "$@"; done
+
+# shellcheck source-path=SCRIPTDIR source=workers.sh
+source sh/workers.sh
+workers=$(moq_workers)
+logs=$(mktemp -d)
+declare -A running=()
+failed=()
+cleanup() {
+    local pid label
+    # The job table also covers a signal between fork and recording $!.
+    for pid in $(jobs -pr); do kill -TERM -- "-$pid" 2>/dev/null || true; done
+    until wait; do :; done
+    # Keep the last test and any slow-test diagnostics on cancellation.
+    for label in "${running[@]}"; do
+        echo "==> $label" >&2
+        cat "$logs/$label" >&2
+    done
+    rm -rf "$logs"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+reap() {
+    local pid label status=0
+    wait -n -p pid "${!running[@]}" || status=$?
+    label=${running[$pid]}
+    unset "running[$pid]"
+    echo "==> $label"
+    cat "$logs/$label"
+    ((status == 0)) || failed+=("$label")
+}
+start() {
+    local label="$1 $2"
+    shift
+    if ((${#running[@]} == slots)); then reap; fi
+    # Give each job a process group so cancellation reaches its tests.
+    set -m
+    cargo_in "$@" </dev/null >"$logs/$label" 2>&1 &
+    running[$!]=$label
+}
+finish() {
+    while ((${#running[@]})); do reap; done
+    set +m
+    if ((${#failed[@]})); then
+        printf 'error: rattle failed: %s\n' "${failed[@]}" >&2
+        exit 1
+    fi
 }
 
+if [[ "$mode" != miri ]]; then
+    # Cargo locks each profile separately. Overlap the two builds, or a build and
+    # tests. A single moq_host rustc peaks at 4.5 GiB on arm64. Two leave
+    # room on a 16 GiB runner for Cargo, other dependencies and links.
+    jobs=$(moq_cargo_jobs)
+    ((jobs <= workers)) || jobs=$workers
+    tests=${NEXTEST_TEST_THREADS:-num-cpus}
+    if [[ "$tests" == num-cpus ]]; then tests=$workers; fi
+    if [[ "$tests" =~ ^-[1-9][0-9]*$ ]]; then
+        tests=$((workers + tests))
+        ((tests > 0)) || tests=1
+    fi
+    if [[ ! "$tests" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: expected a nonzero NEXTEST_TEST_THREADS or num-cpus" >&2
+        exit 2
+    fi
+    ((tests <= workers)) || tests=$workers
+    slots=2
+    if ((jobs == 1 || tests == 1)); then slots=1; fi
+    export CARGO_BUILD_JOBS=$((jobs / slots)) NEXTEST_TEST_THREADS=$((tests / slots))
+fi
+
 if [[ -z "$mode" ]]; then
-    translated nextest run
-    translated nextest run --release
+    for crate in "${crates[@]}"; do
+        start debug "$crate" nextest run
+        start release "$crate" nextest run --release
+    done
+    finish
+    export CARGO_BUILD_JOBS=$jobs NEXTEST_TEST_THREADS=$tests
     # Each benchmark once, which checks what its readers got. `rattle/README.md` says how to count or time them.
     if [[ " ${crates[*]} " == *" live_cases "* ]]; then
         cargo_in live_cases bench
@@ -97,8 +169,9 @@ fi
 if [[ "$mode" == asan ]]; then
     COMPONENTS=miri,rust-src source sh/rs/nightly.sh
     host=$(rustc -vV | sed -n 's/^host: //p')
-    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Zsanitizer=address" ASAN_OPTIONS=detect_leaks=1 \
-        translated nextest run --target "$host"
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Zsanitizer=address" ASAN_OPTIONS=detect_leaks=1
+    for crate in "${crates[@]}"; do start asan "$crate" nextest run --target "$host"; done
+    finish
     exit
 fi
 
@@ -125,39 +198,9 @@ cargo miri setup
 
 # The harnesses run at once, since a few long tests take most of the time of each. Cargo builds them in turn, as they
 # share a target directory. nextest gives each test a process, since Miri runs the threads of one in turn.
-# shellcheck source-path=SCRIPTDIR source=workers.sh
-source sh/workers.sh
 # Its share of the host's workers, not of the queue's NEXTEST_TEST_THREADS, which is for tests that start threads.
-threads=$(($(moq_workers) / ${#crates[@]}))
+slots=${#crates[@]}
+threads=$((workers / slots))
 export NEXTEST_TEST_THREADS=$((threads > 1 ? threads : 1))
-logs=$(mktemp -d)
-declare -A running=()
-cleanup() {
-    local pid
-    for pid in "${!running[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
-    until wait; do :; done
-    rm -rf "$logs"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-# A process group each, so a cancel reaches every test.
-set -m
-for crate in "${crates[@]}"; do
-    cargo_in "$crate" miri nextest run --no-fail-fast </dev/null >"$logs/$crate" 2>&1 &
-    running[$!]=$crate
-done
-failed=()
-while ((${#running[@]})); do
-    status=0
-    wait -n -p pid "${!running[@]}" || status=$?
-    crate=${running[$pid]}
-    unset "running[$pid]"
-    echo "==> miri $crate"
-    cat "$logs/$crate"
-    ((status == 0)) || failed+=("$crate")
-done
-if ((${#failed[@]})); then
-    echo "error: Miri failed: ${failed[*]}" >&2
-    exit 1
-fi
+for crate in "${crates[@]}"; do start miri "$crate" miri nextest run --no-fail-fast; done
+finish

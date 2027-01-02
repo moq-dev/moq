@@ -31,7 +31,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [moq's release checks take about 20 minutes](/quest/0.24/release-checks-fast.md) - downstream release-check wall-time goal
-- [Align rattle-rust harness profiles/versions and parallelize non-Miri runs](/quest/0.22.0/ci-rattle-rust-parallel-and-profile-alignment.md) - sibling CI root-cause quest for `rattle-rust` harnesses
 
 ## Hosts
 
