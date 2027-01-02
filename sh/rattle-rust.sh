@@ -69,7 +69,19 @@ if ((${#crates[@]} == 0)); then
     echo "rattle: no harness reaches $*"
     exit
 fi
-snek fetch "${crates[@]}"
+# Cargo must see the same translator as fetch. Track the tools, since unrelated
+# PATH entries (such as .direnv/bin) differ between otherwise identical worktrees.
+RATTLE_HARNESS_SNEK=$(realpath "$(type -P snek)")
+# Snek uses git ls-files to check the MIR source ledger.
+RATTLE_HARNESS_GIT=$(realpath "$(type -P git)")
+export RATTLE_HARNESS_SNEK RATTLE_HARNESS_GIT
+if [[ "${SNEK_ALLOW_MATERIALIZED:-}" == 1 ]]; then
+    # Preserve the applet name when sha256sum is a symlink to coreutils.
+    RATTLE_HARNESS_SHA256SUM=$(type -P sha256sum)
+    export RATTLE_HARNESS_SHA256SUM
+fi
+"$RATTLE_HARNESS_SNEK" fetch "${crates[@]}"
+
 # Select one member at a time so each harness keeps its own dependency features.
 # The Rattle workspace doesn't use the root's .config/nextest.toml profiles.
 cargo_in() {

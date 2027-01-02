@@ -3,7 +3,12 @@
 //! can check the full source ledger (including dependencies) and we always compile its
 //! output from OUT_DIR.
 
-use std::{collections::BTreeSet, env, fs, path::Path, process::Command};
+use std::{
+	collections::BTreeSet,
+	env, fs,
+	path::{Path, PathBuf},
+	process::Command,
+};
 
 /// Emits the calling harness's generated Rust from its proven MIR into `OUT_DIR/generated`,
 /// rejecting stale materializations and registering rerun directives for watched inputs.
@@ -11,15 +16,18 @@ pub fn emit() {
 	for cfg in ["mir2rs_scalar", "mir2rs_test_sets"] {
 		println!("cargo::rustc-check-cfg=cfg({cfg})");
 	}
-	for var in ["PATH", "XDG_CACHE_HOME", "SNEK_ALLOW_MATERIALIZED"] {
+	for var in ["XDG_CACHE_HOME", "SNEK_ALLOW_MATERIALIZED"] {
 		println!("cargo::rerun-if-env-changed={var}");
 	}
-	let executable = format!("snek{}", env::consts::EXE_SUFFIX);
-	let snek = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-		.map(|dir| dir.join(&executable))
-		.find(|path| path.is_file())
-		.unwrap_or_else(|| panic!("can't find {executable} on PATH. Use the dev shell or .github/actions/snek"));
-	println!("cargo::rerun-if-changed={}", snek.display());
+	let snek = tool("RATTLE_HARNESS_SNEK", || {
+		// Direct Cargo builds discover the translator themselves.
+		println!("cargo::rerun-if-env-changed=PATH");
+		find_tool("snek")
+	});
+	// Snek itself runs git ls-files. Check the runner's choice against Cargo's search path.
+	let git = find_tool("git").canonicalize().expect("can't resolve git");
+	let tracked = tool("RATTLE_HARNESS_GIT", || git.clone());
+	assert_eq!(tracked, git, "Git changed after fetch");
 	watch_sources();
 
 	let here = env::current_dir().unwrap();
@@ -48,6 +56,27 @@ pub fn emit() {
 		String::from_utf8_lossy(&output.stdout),
 		String::from_utf8_lossy(&output.stderr),
 	);
+}
+
+fn tool(var: &str, discover: impl FnOnce() -> PathBuf) -> PathBuf {
+	println!("cargo::rerun-if-env-changed={var}");
+	let path = env::var_os(var).map(PathBuf::from).unwrap_or_else(discover);
+	assert!(
+		path.is_absolute() && path.is_file(),
+		"{var} must name an absolute file: {}",
+		path.display()
+	);
+	println!("cargo::rerun-if-changed={}", path.display());
+	path
+}
+
+fn find_tool(name: &str) -> PathBuf {
+	let executable = format!("{name}{}", env::consts::EXE_SUFFIX);
+	let cwd = env::current_dir().unwrap();
+	env::split_paths(&env::var_os("PATH").unwrap_or_default())
+		.map(|dir| cwd.join(dir).join(&executable))
+		.find(|path| path.is_file())
+		.unwrap_or_else(|| panic!("can't find {executable} on PATH. Use the dev shell or .github/actions/snek"))
 }
 
 fn watch_sources() {
@@ -89,7 +118,8 @@ fn check_generated(snek: &Path) {
 		names.iter().copied().eq(actual.iter().map(String::as_str)),
 		"stale src/generated file list"
 	);
-	let status = Command::new("sha256sum")
+	let checksum = tool("RATTLE_HARNESS_SHA256SUM", || find_tool("sha256sum"));
+	let status = Command::new(checksum)
 		.current_dir(dir)
 		.args(["--check", "--strict", "manifest.sha256"])
 		.status()

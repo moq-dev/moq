@@ -1378,6 +1378,27 @@ esac
                 self.assertEqual(any(c.startswith("bench ") for c in commands), "live_cases" in harnesses)
                 self.assertEqual(any("-p kixel-net -p moq-net" in c for c in commands), "parity" in harnesses)
 
+    def test_rattle_rust_passes_resolved_tools_to_cargo(self):
+        self.rattle_workspace()
+        self.stub_ci()
+        snek = self.root / "actual snek"
+        (self.bin / "snek").rename(snek)
+        (self.bin / "snek").symlink_to(snek)
+        checksum = self.bin / "sha256sum"
+        checksum.symlink_to(snek)
+        (self.bin / "cargo").write_text(
+            '#!/bin/sh\necho "$RATTLE_HARNESS_SNEK|$RATTLE_HARNESS_GIT|$RATTLE_HARNESS_SHA256SUM" >>"$CALLS"\n'
+        )
+        subprocess.run(
+            ["bash", "sh/rattle-rust.sh", "live_cases"],
+            cwd=self.repo,
+            env=dict(self.env, SNEK_ALLOW_MATERIALIZED="1"),
+            check=True,
+        )
+        # Debug, release and bench must all get the same tools. Keep sha256sum's multicall name.
+        tools = f"{snek.resolve()}|{(self.bin / 'git').resolve()}|{checksum}"
+        self.assertEqual((self.root / "calls").read_text().splitlines(), [tools] * 3)
+
     def test_miri_replaces_the_stamp_atomically(self):
         self.stub_ci()
         (self.bin / "readlink").symlink_to(real_tool("readlink"))
