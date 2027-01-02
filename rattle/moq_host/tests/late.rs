@@ -427,9 +427,9 @@ fn competing_waiters(expire: bool) {
 /// The requests of this kind that node 1 made and node 0 has yet to hear, each with the stream for the answer.
 fn asked(net: &Net, kind: u8) -> Vec<(u64, Vec<u8>)> {
 	let mut all = std::collections::BTreeMap::<u64, Vec<u8>>::new();
-	for (_, out) in &net.unheard {
+	for (to, out) in &net.unheard {
 		if let Out::Write { stream, bytes } = out
-			&& stream % 4 == 0
+			&& (*to, stream % 4) == (0, 0)
 		{
 			all.entry(stream ^ 1).or_default().extend(bytes);
 		}
@@ -442,12 +442,14 @@ const SECOND: u64 = 1_000_000_000;
 /// The second stream that a client opens both ways, as its peer names it. The first one asks for the broadcasts.
 const REQUEST: u64 = 5;
 
-/// PUBLISH_DONE overtakes the last groups. Each may take as long as it goes on, but none may stall for 5 seconds.
+/// PUBLISH_DONE overtakes the last groups. Each may take as long as it goes on, but none may stall for 5 seconds. A third one
+/// that never comes has 5 seconds from when the others landed.
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn groups_that_still_come_outlive_publish_done() {
-	for stalls in [false, true] {
-		for (version, done) in [(moqt(18), &[11, 0, 3, 2, 2, 0][..]), (moqt(23), &[11, 3, 2, 2, 0])] {
+	for (stalls, count) in [(false, 2), (false, 3), (true, 2)] {
+		for (version, done) in [(moqt(18), &[11, 0, 3, 2][..]), (moqt(23), &[11, 3, 2])] {
+			let what = format!("{version:x}, {stalls}, {count}");
 			let mut net = Net::new(2);
 			let conn = net.link(1, 0, version, false);
 			let track = net.nodes[0].publish("room", "cam", "video");
@@ -460,11 +462,11 @@ fn groups_that_still_come_outlive_publish_done() {
 				net.nodes[0].append(track, key, 0, b"first", None);
 			}
 			net.run();
-			assert_eq!(net.nodes[1].deadline(conn), None);
-			net.inject(1, conn, REQUEST, done);
+			assert_eq!(net.nodes[1].deadline(conn), None, "{what}");
+			net.inject(1, conn, REQUEST, &[done, &[count, 0]].concat());
 			net.run();
-			assert_eq!(net.nodes[1].deadline(conn), Some(net.nodes[1].now + 5 * SECOND));
-			let begun = net.nodes[1].now;
+			let due = net.nodes[1].now + 5 * SECOND;
+			assert_eq!(net.nodes[1].deadline(conn), Some(due), "{what}");
 			for index in 1..4 {
 				net.wait(3 * SECOND);
 				for key in [0, 10] {
@@ -473,28 +475,89 @@ fn groups_that_still_come_outlive_publish_done() {
 					}
 				}
 				net.run();
-				let stalled = stalls.then_some(begun + 5 * SECOND).filter(|_| index == 1);
-				if index == 1 || !stalls {
-					let due = stalled.unwrap_or(net.nodes[1].now + 5 * SECOND);
-					assert_eq!(net.nodes[1].deadline(conn), Some(due), "{version:x}");
-				} else {
-					assert_eq!(net.nodes[1].deadline(conn), None, "{version:x}");
-				}
+				let due = match (stalls, index) {
+					(false, _) => Some(net.nodes[1].now + 5 * SECOND),
+					(true, 1) => Some(due),
+					(true, _) => None,
+				};
+				assert_eq!(net.nodes[1].deadline(conn), due, "{what}");
 			}
 			if !stalls {
 				net.nodes[0].end(track, 0);
-				net.run();
 				net.nodes[0].end(track, 10);
 				net.run();
+				let due = (count == 3).then_some(net.nodes[1].now + 5 * SECOND);
+				assert_eq!(net.nodes[1].deadline(conn), due, "{what}");
 				for _ in 0..2 {
-					let Got::Group { key, .. } = net.nodes[1].poll(reader) else { panic!("{version:x}") };
+					let Got::Group { key, .. } = net.nodes[1].poll(reader) else { panic!("{what}") };
 					let (frames, is_whole) = net.nodes[1].frames(reader, key);
-					assert_eq!((frames.len(), is_whole), (4, true), "{version:x}, {key}");
+					assert_eq!((frames.len(), is_whole), (4, true), "{what}, {key}");
 				}
-				assert_eq!(net.nodes[1].deadline(conn), None);
+				net.wait(5 * SECOND);
+				assert_eq!(net.nodes[1].deadline(conn), None, "{what}");
 			}
 			close(net);
 		}
+	}
+}
+
+/// The tail of a group waits for its head, which takes its time after PUBLISH_DONE. Once that is here, nobody gives up the tail
+/// before it was read.
+#[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
+fn a_slow_head_does_not_cost_the_tail() {
+	for version in [moqt(18), moqt(23)] {
+		let scene = || {
+			let mut net = Net::new(2);
+			let conn = net.link(1, 0, version, false);
+			let track = net.nodes[0].publish("room", "cam", "video");
+			net.nodes[0].append(track, 0, 0, b"one", None);
+			net.nodes[0].append(track, 0, 1, b"two", None);
+			net.run();
+			(net, conn, track)
+		};
+		// What the publisher says, if nothing is slow.
+		let (mut net, conn, track) = scene();
+		net.tapped.insert(conn, Vec::new());
+		net.nodes[1].subscribe("room", "video");
+		net.run();
+		net.nodes[0].append(track, 0, 2, b"tail", None);
+		net.nodes[0].end(track, 0);
+		net.nodes[0].finish(track, Some(0));
+		net.run();
+		let all = net.tapped.remove(&conn).unwrap().into_iter().filter(|(to, _)| *to == 1).map(|(_, out)| out);
+		close(net);
+		let stream_of = |out: &Out| match out {
+			Out::Open { stream } | Out::Write { stream, .. } | Out::Fin { stream } => Some(*stream),
+			_ => None,
+		};
+		let all: Vec<_> = all.filter(|out| stream_of(out).is_some()).collect();
+		let has = |out: &&Out| matches!(out, Out::Write { bytes, .. } if bytes == b"one");
+		let head = all.iter().find(has).and_then(stream_of);
+		let (slow, quick): (Vec<_>, Vec<_>) = all.into_iter().partition(|out| stream_of(out) == head);
+		assert!(slow.iter().filter(|out| matches!(out, Out::Write { .. })).count() >= 4, "{slow:?}");
+
+		let (mut net, conn, _) = scene();
+		net.deaf.insert(0);
+		let reader = net.nodes[1].subscribe("room", "video");
+		net.run();
+		for out in quick {
+			net.nodes[1].take(conn, out);
+			net.run();
+		}
+		assert!(net.nodes[1].deadline(conn).is_some(), "{version:x}");
+		for out in slow {
+			if let Out::Write { .. } = &out {
+				net.wait(3 * SECOND);
+			}
+			net.nodes[1].take(conn, out);
+			net.run();
+		}
+		assert_eq!(net.nodes[1].deadline(conn), None, "{version:x}");
+		assert_eq!(net.nodes[1].poll(reader), Got::Group { key: 0, frame: 0 }, "{version:x}");
+		let whole = [b"one".to_vec(), b"two".to_vec(), b"tail".to_vec()].to_vec();
+		assert_eq!(net.nodes[1].frames(reader, 0), (whole, true), "{version:x}");
+		close(net);
 	}
 }
 
@@ -503,21 +566,18 @@ fn groups_that_still_come_outlive_publish_done() {
 #[test]
 #[cfg_attr(miri, ignore = "others reach its code")]
 fn a_header_held_back_here_is_not_late() {
-	let mut net = Net::new(2);
+	let mut net = Net::new(3);
 	let conn = net.link(1, 0, 8, false);
+	let down = net.link(2, 1, 8, false);
 	net.nodes[0].publish("room", "cam", "video");
 	net.run();
-	net.deaf.insert(0);
-	net.nodes[1].subscribe_from("room", "video", Since::Position { group: 1, frame: 0 }, End::BeforeKey(34));
-	net.run();
-	// What is live is past all that this one wants, which takes a request of its own.
-	let live = asked(&net, 2)[0].0;
-	net.inject(1, conn, live, &[0, 11, 128, 0, 131, 232, 0, 0, 0, 51, 0, 0, 51]);
+	// A peer that wants [1, 34), which makes the relay ask for no more than that.
+	net.deaf = [0, 2].into();
+	net.inject(1, down, 100, b"\x02\x18\x00\x04room\x03cam\x00\x05video\x00\x01\x00\x01\x01\x04\x22\x00");
 	net.run();
 	let all = asked(&net, 2);
-	let Some((stream, ask)) = all.iter().find(|it| it.0 != live) else { panic!("{all:?}") };
+	let [(stream, ask)] = &all[..] else { panic!("{all:?}") };
 	let (stream, id) = (*stream, ask[2]);
-	let count = all.len();
 	net.inject(1, conn, stream, &[0, 11, 128, 0, 131, 232, 0, 0, 0, 2, 35, 0, 34]);
 	net.inject_end(1, conn, stream);
 	net.run();
@@ -537,11 +597,11 @@ fn a_header_held_back_here_is_not_late() {
 		}
 	}
 	net.run();
-	assert_eq!(asked(&net, 2).len(), count);
+	assert_eq!(asked(&net, 2).len(), 1);
 	assert!(net.nodes[1].retained(conn, lane(33) ^ 1).0.is_empty());
 	assert_eq!(net.nodes[1].deadline(conn), Some(net.nodes[1].now + 5 * SECOND));
 	// From then on it is as late as any.
 	net.wait(5 * SECOND);
-	assert_eq!(asked(&net, 2).len(), count + 1);
+	assert_eq!(asked(&net, 2).len(), 2);
 	close(net);
 }

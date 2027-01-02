@@ -2915,3 +2915,112 @@ fn expired_groups_reset_before_subscribe_credit_returns() {
 	net.assert_open();
 	net.close();
 }
+
+/// A reader whose own control stream is full can't take a stream, so it leaves that to the next one in line.
+#[test]
+fn a_reader_with_a_full_control_stream_yields_its_place() {
+	let mut net = Net::publisher(Track {
+		max_age: Some(1 << 40),
+		..plain()
+	});
+	let tap = viewer(&mut net, 0);
+	let link = net.link_of(tap);
+	let name = net.links[link].names[0];
+	// Two are for control, which leaves one for groups.
+	net.op(
+		0,
+		Op::SetUniLimit {
+			link: name,
+			limit: Some(3),
+		},
+	);
+	let ask = |source, priority| subscribe_full(source, Start::Latest, End::None, Mode::Payload, Order::Ascending, priority, None);
+	let high = net.ask(tap, ask(1, 10));
+	net.ask(tap, ask(2, -10));
+	net.run();
+	// The first one gets the only stream, and wants it again for the next group.
+	net.whole(1, 1);
+	let held = net.pending_uni_streams(link, 1);
+	assert_eq!(held.len(), 1);
+	net.links[link].held_streams[1].extend(&held);
+	net.whole(2, 1);
+	net.run();
+	let is_whole = |net: &Net, source, key| net.live(tap, source).get(&key).is_some_and(|it| it.end.is_some());
+	assert!(!is_whole(&net, 2, 1));
+	let block = |net: &mut Net, blocked| {
+		net.op(
+			0,
+			Op::BlockStream {
+				link: name,
+				stream: high ^ 1,
+				blocked,
+			},
+		);
+	};
+	block(&mut net, true);
+	net.links[link].held_streams[1].clear();
+	net.run();
+	assert!(is_whole(&net, 1, 1) && !is_whole(&net, 1, 2));
+	assert!(is_whole(&net, 2, 1) && is_whole(&net, 2, 2), "{:#?}", net.log);
+	block(&mut net, false);
+	net.run();
+	assert!(is_whole(&net, 1, 2));
+	net.assert_open();
+	net.close();
+}
+
+/// A subscription with as many open streams as it may have can't take another, so it leaves that to the next one in line.
+#[test]
+#[cfg_attr(miri, ignore = "opens two hundred streams")]
+fn a_reader_with_all_its_streams_yields_its_place() {
+	let mut net = Net::publisher(Track {
+		max_age: Some(1 << 40),
+		..plain()
+	});
+	for key in 1..=150 {
+		net.whole(key, 1);
+	}
+	let tap = viewer(&mut net, 0);
+	let link = net.link_of(tap);
+	let name = net.links[link].names[0];
+	// Two are for control, 70 for live groups and 140 for older ones.
+	net.op(
+		0,
+		Op::SetUniLimit {
+			link: name,
+			limit: Some(212),
+		},
+	);
+	let hold = |net: &mut Net| {
+		let streams = net.pending_uni_streams(link, 1);
+		net.links[link].held_streams[1].extend(&streams);
+		streams.len()
+	};
+	net.ask(
+		tap,
+		subscribe_full(1, Start::Key(1), End::None, Mode::Payload, Order::Ascending, 10, None),
+	);
+	net.flight(link, 0);
+	// The live edge, and as many older ones as there may be. One more waits.
+	assert_eq!(hold(&mut net), 141);
+	// That leaves fewer than 64 for live groups, so none for an older one.
+	for key in 151..=205 {
+		net.whole(key, 1);
+	}
+	assert_eq!(hold(&mut net), 196);
+	net.ask(
+		tap,
+		subscribe_full(2, Start::Key(1), End::BeforeKey(2), Mode::Payload, Order::Ascending, -10, None),
+	);
+	net.run();
+	assert_eq!(net.pulled(tap, 2), None);
+	// One of the older ones is through.
+	let first = *net.links[link].held_streams[1].iter().nth(1).unwrap();
+	net.links[link].held_streams[1].remove(&first);
+	net.run();
+	assert_eq!(net.pulled(tap, 2), Some(vec![1]));
+	net.links[link].held_streams[1].clear();
+	net.run();
+	net.assert_open();
+	net.close();
+}
