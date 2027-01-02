@@ -973,6 +973,134 @@ async fn a_cooldown_ending_during_a_turn_still_retries() {
 	presenter.abort();
 }
 
+/// A cheaper portrait that fails before its first frame must not price the landscape
+/// rendition still playing out of its own grant.
+#[tokio::test(start_paused = true)]
+async fn a_failed_turn_keeps_the_running_rendition_funded() {
+	use hang::catalog::Orientation;
+
+	for (congested, switching) in [(false, false), (true, false), (false, true)] {
+		let origin = moq_tokio::origin::spawn();
+		let (route, mut catalog) = publish(&origin);
+		let mut high = video(&route, &catalog, "high", 1080, Some(4_000_000));
+		let mut low = video(&route, &catalog, "low", 360, Some(800_000));
+		let mid = video(&route, &catalog, "mid", 720, Some(2_400_000));
+		high.write(picture(0)).unwrap();
+		low.write(picture(0)).unwrap();
+		// Keep the catalog unchanged when the portrait track fails.
+		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
+		let tall = route.broadcast().create_track("tall", info).unwrap();
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		config.container = hang::catalog::Container::Legacy;
+		config.coded_width = Some(720);
+		config.coded_height = Some(1280);
+		config.bitrate = Some(1_000_000);
+		catalog
+			.mutate(|c| c.video.insert("tall", config).unwrap(), None)
+			.unwrap();
+
+		let estimate = moq_net::bandwidth::Producer::new();
+		estimate.set(Some(Rate::from_mbps(10))).unwrap();
+		let mut player = play(&origin, granted(&estimate));
+		player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
+		until(&mut player, playing("high")).await;
+		if switching {
+			// A turn can also interrupt a bandwidth switch whose replacement hasn't answered.
+			estimate.set(Some(Rate::from_mbps(3))).unwrap();
+			mid.demand().refresh().await.unwrap();
+		}
+		player.set_video_target(crate::video::Target::new(Some(Orientation::Portrait)));
+		tall.demand().refresh().await.unwrap();
+		if switching {
+			estimate.set(Some(Rate::from_mbps(10))).unwrap();
+		}
+		until(&mut player, |p| p.stats().grant == Some(Rate::from_mbps(4))).await;
+		if congested {
+			estimate.set(Some(Rate::from_mbps(1))).unwrap();
+			until(&mut player, |p| p.stats().grant == Some(Rate::from_mbps(1))).await;
+		}
+		drop(tall);
+		if !congested {
+			// The landscape ladder can claim its upgrade margin again after the failure.
+			until(&mut player, |p| p.stats().grant == Some(Rate::from_mbps(5))).await;
+			assert!(playing("high")(&player));
+			// A new label must not retry the failed turn or hide the next grant drop.
+			catalog
+				.mutate(
+					|c| c.video.renditions.get_mut("tall").unwrap().label = Some("updated".into()),
+					None,
+				)
+				.unwrap();
+			until(&mut player, |p| {
+				p.catalog().is_some_and(|c| c.video.renditions["tall"].label.is_some())
+			})
+			.await;
+			assert_eq!(player.stats().grant, Some(Rate::from_mbps(5)));
+			estimate.set(Some(Rate::from_mbps(1))).unwrap();
+		}
+
+		// A real dip must reach the landscape ladder whether it preceded or followed the failure.
+		until(&mut player, playing("low")).await;
+		estimate.set(Some(Rate::from_mbps(10))).unwrap();
+		until(&mut player, playing("high")).await;
+	}
+}
+
+/// The grant rose while the portrait was opening. Neither viewport changes the ceiling.
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_turn_applies_a_grant_rise() {
+	use hang::catalog::Orientation;
+
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut high = video(&route, &catalog, "high", 1080, Some(4_000_000));
+	let mut low = video(&route, &catalog, "low", 360, Some(800_000));
+	let tall = portrait(&route, &catalog, "tall", 1080, 4_000_000);
+	high.write(picture(0)).unwrap();
+	low.write(picture(0)).unwrap();
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(1))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
+	until(&mut player, playing("low")).await;
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Portrait)));
+	tall.demand().refresh().await.unwrap();
+	estimate.set(Some(Rate::from_mbps(5))).unwrap();
+	until(&mut player, |p| p.stats().grant == Some(Rate::from_mbps(5))).await;
+	assert!(playing("low")(&player));
+
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
+	until(&mut player, playing("high")).await;
+}
+
+/// The turn finishes on the portrait that was affordable when it started. Its first
+/// picture must also wake selection for the grant that arrived while it was opening.
+#[tokio::test(start_paused = true)]
+async fn a_completed_turn_applies_a_grant_drop() {
+	use hang::catalog::Orientation;
+
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut wide = video(&route, &catalog, "wide", 1080, Some(4_000_000));
+	let mut tall = portrait(&route, &catalog, "tall", 1080, 4_000_000);
+	let mut small = portrait(&route, &catalog, "small", 360, 800_000);
+	wide.write(picture(0)).unwrap();
+	small.write(picture(0)).unwrap();
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(5))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
+	until(&mut player, playing("wide")).await;
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Portrait)));
+	tall.demand().refresh().await.unwrap();
+	estimate.set(Some(Rate::from_mbps(1))).unwrap();
+	until(&mut player, |p| p.stats().grant == Some(Rate::from_mbps(1))).await;
+	assert!(playing("wide")(&player));
+
+	tall.write(picture(0)).unwrap();
+	until(&mut player, playing("small")).await;
+}
+
 /// A turn taken back leaves no mark on the rendition that played through it, though the turn
 /// shrank the budget within the stability window.
 #[tokio::test(start_paused = true)]
@@ -1001,12 +1129,13 @@ async fn an_abandoned_turn_does_not_back_off() {
 	player.set_video_target(crate::video::Target::new(Some(Orientation::Portrait)));
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	estimate.set(Some(Rate::from_mbps(1))).unwrap();
+	until(&mut player, |p| p.stats().grant == Some(Rate::from_mbps(1))).await;
 	kio::clock::sleep(Duration::from_secs(6)).await;
-	player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
-	kio::clock::sleep(FRAME_DURATION).await;
 	assert!(playing("high")(&player));
-	estimate.set(Some(Rate::from_kbps(900))).unwrap();
+	player.set_video_target(crate::video::Target::new(Some(Orientation::Landscape)));
+	let turned = Instant::now();
 	until(&mut player, playing("low")).await;
+	assert!(turned.elapsed() <= Duration::from_secs(1), "{:?}", turned.elapsed());
 
 	// The high rendition played past the window, so leaving it charged nothing.
 	estimate.set(Some(Rate::from_mbps(10))).unwrap();

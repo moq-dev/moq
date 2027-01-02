@@ -265,8 +265,9 @@ export type SourceOutput = {
 	/**
 	 * The receive rate, in bits per second, at which selection settles on the best rendition
 	 * the target allows, priced as selection prices it (a declared bitrate, else the larger of what
-	 * its coded size typically costs and the rate it was measured to need), or undefined when that
-	 * rendition is unpriced. A size-priced rendition may send less than its price, so the claim, and a
+	 * its coded size typically costs and the rate it was measured to need). Automatic selection
+	 * also covers the rendition still playing. Undefined when neither has a price.
+	 * A size-priced rendition may send less than its price, so the claim, and a
 	 * relay's probe up to it, can overshoot. A player claims it as its viewer ceiling, so a grant that
 	 * reaches it makes that rendition selectable.
 	 *
@@ -320,7 +321,7 @@ export class Source {
 	#broadcast: BroadcastReader | undefined;
 	#broadcastPath: Moq.Path.Valid | undefined;
 	#broadcastActive: Moq.Broadcast.Consumer | undefined;
-	// The last selected rendition, held up to the full rate before rate-steered selection switches down.
+	// The last selection, held up to the full rate until the decoder reports what plays.
 	#track: string | undefined;
 	readonly #backoff = new UpgradeBackoff();
 	readonly #backoffWake = new Signal(0);
@@ -328,7 +329,7 @@ export class Source {
 	// The automatic upgrade replacing #running, and whether the decoder began opening it.
 	#upgrade?: { id: string; opening: boolean };
 	// The rendition the decoder plays, which the selection leaves before its replacement is ready.
-	#running?: string;
+	readonly #running = new Signal<string | undefined>(undefined);
 	#catalogIdentity?: Map<string, string>;
 	#context?: {
 		broadcast: BroadcastReader | undefined;
@@ -421,7 +422,7 @@ export class Source {
 			this.#broadcastActive = active;
 			this.#track = undefined;
 			this.#upgrade = undefined;
-			this.#running = undefined;
+			this.#running.set(undefined);
 			this.#catalogIdentity = undefined;
 			this.#backoff.clear();
 			this.#backoffTimer?.abort.abort();
@@ -497,12 +498,14 @@ export class Source {
 			}
 		}
 		this.#catalogIdentity = catalogIdentity;
-		// With nothing left to try, stay on the rendition whose failure shows.
-		const held = failed && this.#track !== undefined && Object.hasOwn(showing, this.#track);
-		const chosen = held
-			? this.#track
-			: choose(effect.get(this.#out.catalog), candidates, target, this.#rate, observed, this.#track);
+		const running = this.#running.peek();
 		const old = this.#track;
+		// Keep the full-rate allowance on an opening through estimate noise. A target
+		// change or failed opening hands it back to the rendition still playing.
+		const hold = sameContext && old !== undefined && Object.hasOwn(candidates, old) ? old : (running ?? old);
+		// With nothing left to try, stay on the rendition whose failure shows.
+		const held = failed && old !== undefined && Object.hasOwn(showing, old);
+		const chosen = held ? old : choose(effect.get(this.#out.catalog), candidates, target, rate, observed, hold);
 		let selected = chosen;
 		const at = now();
 		const priced = (id: string | undefined) =>
@@ -518,7 +521,6 @@ export class Source {
 		}
 		// Upgrades and down-switches are judged against the rendition on screen, which the selection
 		// leaves as soon as its replacement starts opening. With nothing playing there is neither.
-		const running = this.#running;
 		const runningPrice = priced(running);
 		if (running !== undefined) this.#backoff.stable(running, at);
 		if (chosen !== old) {
@@ -611,9 +613,17 @@ export class Source {
 		const best = choose(effect.get(this.#out.catalog), available, target, Number.POSITIVE_INFINITY, observed);
 		// Priced as selection prices it, so the ceiling reaches a source that declares no bitrate.
 		const bitrate = best === undefined ? undefined : price(available[best], observed.get(best));
-		if (bitrate === undefined) return;
-		// Only the rate's discounted share counts, so it must reach the bitrate over the margin.
-		const ceiling = steers(available, target) ? Math.ceil(bitrate / MARGIN) : bitrate;
+		// Only replacements need the margin. A cheaper selection must still fund the
+		// rendition playing until the decoder actually hands over to it.
+		let ceiling = bitrate;
+		if (steers(available, target)) {
+			const running = effect.get(this.#running);
+			const current =
+				running !== undefined && Object.hasOwn(available, running)
+					? price(available[running], observed.get(running))
+					: undefined;
+			ceiling = bitrate === undefined ? current : Math.max(Math.ceil(bitrate / MARGIN), current ?? 0);
+		}
 		effect.set(this.#out.ceiling, ceiling, undefined);
 	}
 
@@ -717,10 +727,11 @@ export class Source {
 
 	/** Decoder notification that a rendition replaced the one playing. @internal */
 	promoted(id: string): void {
-		if (this.#running !== id) {
-			if (this.#running !== undefined) this.#backoff.leave(this.#running);
+		const running = this.#running.peek();
+		if (running !== id) {
+			if (running !== undefined) this.#backoff.leave(running);
 			this.#backoff.unmark(id);
-			this.#running = id;
+			this.#running.set(id);
 		}
 		if (this.#upgrade?.id !== id) return;
 		this.#upgrade = undefined;
@@ -729,8 +740,9 @@ export class Source {
 
 	/** Decoder notification that nothing plays. @internal */
 	stopped(): void {
-		if (this.#running !== undefined) this.#backoff.unmark(this.#running);
-		this.#running = undefined;
+		const running = this.#running.peek();
+		if (running !== undefined) this.#backoff.unmark(running);
+		this.#running.set(undefined);
 	}
 
 	// The renditions `available` lists that failed as they are now.
@@ -757,7 +769,7 @@ export class Source {
 		this.#backoffTimer?.abort.abort();
 		this.#backoffTimer = undefined;
 		this.#backoff.clear();
-		this.#running = undefined;
+		this.#running.set(undefined);
 		this.#catalogIdentity = undefined;
 		this.#signals.close();
 	}

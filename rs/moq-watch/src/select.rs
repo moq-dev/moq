@@ -1,6 +1,6 @@
 //! Which video rendition plays: ranked by the viewport's shape, then by what the receive
-//! estimate funds, as `@moq/watch` selects, except that the rendition playing keeps the
-//! whole budget rather than [`MARGIN`] of it (moq-dev/moq#12635).
+//! estimate funds. As in `@moq/watch`, the rendition playing keeps the whole budget and
+//! replacements must fit within [`MARGIN`] of it.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -420,16 +420,14 @@ impl Bandwidth {
 	}
 }
 
-/// The ceiling to claim: what the best rendition with a catalog bitrate needs over
-/// [`MARGIN`], nothing for video when none has one, plus `audio`. As in `@moq/watch`, an
-/// unpriced rendition ranked above it claims nothing for itself.
-pub(crate) fn ceiling(arranged: &[Candidate], video: bool, audio: u64) -> Rate {
+/// Fund the best priced candidate over [`MARGIN`] and at least the video still playing.
+/// Only a replacement needs the margin. Both share the same audio.
+pub(crate) fn ceiling(arranged: &[Candidate], running: Option<u64>, audio: u64) -> Rate {
 	let video = arranged
 		.iter()
-		.filter(|_| video)
 		.find_map(|(_, config, _)| config.bitrate)
 		.map_or(0, |bitrate| (bitrate as f64 / MARGIN).ceil() as u64);
-	Rate::from_bps(video.saturating_add(audio))
+	Rate::from_bps(video.max(running.unwrap_or(0)).saturating_add(audio))
 }
 
 #[cfg(test)]
@@ -703,20 +701,21 @@ mod tests {
 	fn the_ceiling_funds_the_best_rendition_over_the_margin() {
 		let video = ladder();
 		let arranged = arrange(&video, ranked(&video), None, false, None, None);
-		assert_eq!(ceiling(&arranged, true, 0), Rate::from_bps(7_500_000));
-		assert_eq!(ceiling(&arranged, true, 128_000), Rate::from_bps(7_628_000));
+		assert_eq!(ceiling(&arranged, None, 0), Rate::from_bps(7_500_000));
+		assert_eq!(ceiling(&arranged, None, 128_000), Rate::from_bps(7_628_000));
+		assert_eq!(ceiling(&arranged, Some(8_000_000), 128_000), Rate::from_bps(8_128_000));
 		// Video downloading nothing claims only the audio.
-		assert_eq!(ceiling(&arranged, false, 128_000), Rate::from_bps(128_000));
+		assert_eq!(ceiling(&[], None, 128_000), Rate::from_bps(128_000));
 		// An unpriced rendition ranked first claims for the best priced one below it.
 		let mut unpriced = arranged.clone();
 		let top = unpriced.iter().position(|(name, ..)| name == "unknown").unwrap();
 		let top = unpriced.remove(top);
 		unpriced.insert(0, top);
-		assert_eq!(ceiling(&unpriced, true, 0), Rate::from_bps(7_500_000));
+		assert_eq!(ceiling(&unpriced, None, 0), Rate::from_bps(7_500_000));
 		// None has a bitrate to claim for, so only the audio is claimed.
 		let unknown: Vec<_> = arranged.into_iter().filter(|(name, ..)| name == "unknown").collect();
-		assert_eq!(ceiling(&unknown, true, 128_000), Rate::from_bps(128_000));
-		assert_eq!(ceiling(&unknown, true, 0), Rate::ZERO);
+		assert_eq!(ceiling(&unknown, None, 128_000), Rate::from_bps(128_000));
+		assert_eq!(ceiling(&unknown, None, 0), Rate::ZERO);
 	}
 
 	#[test]
