@@ -10,7 +10,8 @@ use moq_net::track::Position;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
 
-use super::budget::{MIN, Share};
+use super::Shared;
+use super::budget::MIN;
 use super::track::Newest;
 use crate::consumer::object::TABLE_READ;
 use crate::layout::{self, End, Name, SkipRecord, Start, Summary};
@@ -44,7 +45,7 @@ pub(super) struct Stored {
 	pub info_bytes: Bytes,
 	/// Media objects a newer media object superseded, oldest first, with their starting group.
 	pub superseded: Vec<Start>,
-	/// The newest media object and any end-only continuation.
+	/// The objects holding the newest group, including any end-only continuation.
 	pub newest: Vec<Newest>,
 	/// Skip-only records loaded for DVR retention (empty when DVR is disabled).
 	pub skips: Vec<StoredSkip>,
@@ -66,9 +67,11 @@ pub(super) enum Prefix {
 	Complete(BTreeMap<String, Option<Position>>),
 }
 
-/// Read what the prefix holds, charging `share` for each media object's table and skip record
+/// Read what the prefix holds, charging the producer's share for each media object's table and skip record
 /// while it is read.
-pub(super) async fn load<S: ObjectStore>(store: &Store<S>, share: &Share, dvr: bool) -> Result<Prefix> {
+pub(super) async fn load<S: ObjectStore>(shared: &Shared<S>) -> Result<Prefix> {
+	let store = &shared.store;
+	let dvr = shared.config.dvr.is_some();
 	let prefix = store.prefix();
 	let scope = (!prefix.as_ref().is_empty()).then_some(prefix);
 	let listed = store.inner().list_with_delimiter(scope).await?;
@@ -94,7 +97,7 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, share: &Share, dvr: b
 			continue;
 		}
 		let name = layout::parse_track(segment)?;
-		let track = load_track(store, share, &dir, dvr).await?;
+		let track = load_track(shared, &dir).await?;
 		tracks.insert(name, track);
 	}
 
@@ -131,7 +134,10 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, share: &Share, dvr: b
 							if size > MIN {
 								return Err(Error::Conflict(path.to_string()));
 							}
-							let _charge = share.charge(size as usize).await;
+							let Some(_charge) = shared.charge(size as usize).await else {
+								// All positions are known. Sealing needs no DVR retention history.
+								return Ok(Prefix::Open(tracks));
+							};
 							let high = SkipRecord::decode_high(&store.read(&path, size).await?)?;
 							track.skips.push(StoredSkip { seq, high });
 						}
@@ -218,7 +224,9 @@ pub(super) fn expired(info_path: Path, media: bool, stored_end: bool) -> Resumed
 	}
 }
 
-async fn load_track<S: ObjectStore>(store: &Store<S>, share: &Share, dir: &Path, dvr: bool) -> Result<Resumed> {
+async fn load_track<S: ObjectStore>(shared: &Shared<S>, dir: &Path) -> Result<Resumed> {
+	let store = &shared.store;
+	let dvr = shared.config.dvr.is_some();
 	let entries: Vec<_> = store.inner().list(Some(dir)).try_collect().await?;
 
 	// Every key read here comes from the listing: a store may refuse, rather than report missing,
@@ -270,7 +278,10 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, share: &Share, dir: &Path,
 	let next = match objects.last() {
 		Some(&Newest { start, size }) => {
 			let path = crate::path::push(dir, &start.name()?)?;
-			let _charge = share.charge(size.min(PART) as usize).await;
+			let _charge = shared
+				.charge(size.min(PART) as usize)
+				.await
+				.ok_or_else(|| Error::Store(format!("finish interrupted resume before reading {path}")))?;
 			let table = summary(store, &path, size, timed).await?;
 			if table.start != start {
 				return Err(Error::Path(path.to_string()));

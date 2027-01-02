@@ -199,10 +199,6 @@ fn skip_windowed(start: Option<u64>, end: Option<u64>, live_kind: bool, existing
 	end.is_some() && !existing && (start.is_none() || live_kind)
 }
 
-fn end_only(start: Option<u64>, end: Option<u64>) -> bool {
-	start.is_none() && end.is_some()
-}
-
 fn warn_windowed(warned: &mut BTreeSet<Key>, key: &Key, start: Option<u64>, end: Option<u64>) {
 	if warned.insert(key.clone()) {
 		tracing::warn!(rendition = %key.1, ?start, ?end, "ignoring windowed rendition in HLS export");
@@ -936,23 +932,44 @@ impl Producer {
 	/// it no longer lists.
 	fn wait(&self, source: &moq_mux::Source, catalog: &Catalog, waiting: &mut BTreeMap<Key, (Held, Owner)>) {
 		use hang::catalog::Reference;
-		let video = catalog.video.renditions.iter().map(|(name, config)| {
-			let reference = (config.broadcast.clone(), config.track(name).to_string());
-			((Kind::Video, name.clone()), reference)
-		});
+		let live_video = catalog
+			.video
+			.renditions
+			.values()
+			.any(|config| config.enabled && config.end.is_none());
+		let live_audio = catalog
+			.audio
+			.renditions
+			.values()
+			.any(|config| config.enabled && config.end.is_none());
+		let live_text = catalog.text.renditions.values().any(|config| config.end.is_none());
+		let video = catalog
+			.video
+			.renditions
+			.iter()
+			.filter(move |(_, config)| !skip_windowed(config.start, config.end, live_video, false))
+			.map(|(name, config)| {
+				let reference = (config.broadcast.clone(), config.track(name).to_string());
+				((Kind::Video, name.clone()), reference)
+			});
 		let audio = catalog
 			.audio
 			.renditions
 			.iter()
-			.filter(|(_, config)| config.autoselect)
+			.filter(move |(_, config)| config.autoselect && !skip_windowed(config.start, config.end, live_audio, false))
 			.map(|(name, config)| {
 				let reference = (config.broadcast.clone(), config.track(name).to_string());
 				((Kind::Audio, name.clone()), reference)
 			});
-		let text = catalog.text.renditions.iter().map(|(name, config)| {
-			let reference = (config.broadcast.clone(), config.track(name).to_string());
-			((Kind::Text, name.clone()), reference)
-		});
+		let text = catalog
+			.text
+			.renditions
+			.iter()
+			.filter(move |(_, config)| !skip_windowed(config.start, config.end, live_text, false))
+			.map(|(name, config)| {
+				let reference = (config.broadcast.clone(), config.track(name).to_string());
+				((Kind::Text, name.clone()), reference)
+			});
 		let listed: BTreeMap<Key, Held> = video.chain(audio).chain(text).collect();
 		// A rendition that now names another track drops the old hold for a new one.
 		waiting.retain(|key, (held, _)| listed.get(key) == Some(held));
@@ -1117,7 +1134,7 @@ impl Producer {
 			}
 			let key = (Kind::Video, name.clone());
 			let existing = current.renditions.contains_key(&key);
-			if end_only(video.start, video.end) || skip_windowed(video.start, video.end, live_video, existing) {
+			if skip_windowed(video.start, video.end, live_video, existing) {
 				warn_windowed(&mut current.warned_windows, &key, video.start, video.end);
 				if let Some(rendition) = current.renditions.get(&key) {
 					rendition.refresh(Metadata::from(video).current(false));
@@ -1150,7 +1167,7 @@ impl Producer {
 			}
 			let key = (Kind::Audio, name.clone());
 			let existing = current.renditions.contains_key(&key);
-			if end_only(audio.start, audio.end) || skip_windowed(audio.start, audio.end, live_audio, existing) {
+			if skip_windowed(audio.start, audio.end, live_audio, existing) {
 				warn_windowed(&mut current.warned_windows, &key, audio.start, audio.end);
 				if let Some(rendition) = current.renditions.get(&key) {
 					rendition.refresh(Metadata::from(audio).current(false));
@@ -1185,7 +1202,7 @@ impl Producer {
 			}
 			let key = (Kind::Text, name.clone());
 			let existing = current.renditions.contains_key(&key);
-			if end_only(text.start, text.end) || skip_windowed(text.start, text.end, live_text, existing) {
+			if skip_windowed(text.start, text.end, live_text, existing) {
 				warn_windowed(&mut current.warned_windows, &key, text.start, text.end);
 				if let Some(rendition) = current.renditions.get(&key) {
 					rendition.refresh(Metadata::from(text).current(false));

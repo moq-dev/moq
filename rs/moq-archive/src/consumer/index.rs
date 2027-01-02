@@ -155,14 +155,15 @@ impl Index {
 		}
 	}
 
-	/// Keep the newest object, including the head when it continues a split group.
+	/// Keep every object of the newest group. If the head has already expired,
+	/// refresh its remaining continuations from frame zero.
 	fn protected(&self) -> Option<Start> {
 		let (&last, _) = self.objects.last_key_value()?;
 		Some(
 			self.objects
 				.range(..=(last.0, 0))
 				.next_back()
-				.map_or(last, |(&head, _)| head),
+				.map_or((last.0, 0), |(&head, _)| head),
 		)
 	}
 
@@ -375,17 +376,16 @@ pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end
 		let from = if through.is_some() {
 			index.origin.clone()
 		} else if index.retention.is_some()
-			&& let Some((&latest, _)) = index.objects.last_key_value()
+			&& let Some(head) = index.protected()
 		{
-			// The recorder rewrites at most its last media object and an end-only
-			// continuation. An exclusive offset just before them includes both, even
-			// for a group split across a whole recording. A fill may have indexed
-			// objects past the live cursor, which the live feed still needs to see.
-			let (group, frame) = match latest.1 {
-				0 => latest,
-				_ => index.objects.keys().rev().nth(1).copied().unwrap_or(latest),
-			};
-			let mut before = layout::Start { group, frame }.name()?;
+			// The recorder rewrites the whole newest group, whose head may start in
+			// an earlier group. A fill may have indexed objects past the live cursor,
+			// which the live feed still needs to see.
+			let mut before = layout::Start {
+				group: head.0,
+				frame: head.1,
+			}
+			.name()?;
 			before.pop();
 			crate::path::push(&index.dir, &before)?.min(index.cursor.clone())
 		} else {

@@ -101,8 +101,7 @@ struct Track<S> {
 	reached: Option<Position>,
 	/// The object being filled.
 	object: Option<Building>,
-	/// The newest media object and its end-only continuation, kept together by DVR and rewritten
-	/// together by refresh.
+	/// All objects holding the newest group, kept and refreshed together.
 	newest: Vec<Newest>,
 	/// When the oldest of `newest` was queued, which is no later than it was stored, or a refresh
 	/// last failed, unknown for resumed ones.
@@ -651,25 +650,26 @@ impl<S: ObjectStore> Track<S> {
 				if self.shared.poll_finish(waiter).is_ready() {
 					return Poll::Ready(Event::Finish);
 				}
-				if skips_open {
+				// Start an empty object with a ready frame before competing for a skip
+				// slot. Otherwise a gap before every group costs an extra turn through
+				// the budget queue, during which another refresh can come due.
+				let mut read = |track: &mut Self, ordered: &mut moq_net::track::Ordered| match current.as_mut() {
+					Some(group) => track.poll_frame(group, waiter),
+					None => ordered.poll_next_group(waiter).map(Event::Next),
+				};
+				let empty = self.object.is_none() && self.skips.is_empty();
+				if empty && let Poll::Ready(event) = read(self, &mut ordered) {
+					return Poll::Ready(event);
+				}
+				if skips_open && self.claim.is_none() {
 					match ordered.poll_next_skip(waiter) {
 						Poll::Ready(Some(run)) => return Poll::Ready(Event::Skip(run)),
 						Poll::Ready(None) => skips_open = false,
 						Poll::Pending => {}
 					}
 				}
-				match current.as_mut() {
-					Some(current) => {
-						if let Poll::Ready(event) = self.poll_frame(current, waiter) {
-							return Poll::Ready(event);
-						}
-					}
-					None => {
-						// A group the track gave up on is stored as the hole it leaves.
-						if let Poll::Ready(next) = ordered.poll_next_group(waiter) {
-							return Poll::Ready(Event::Next(next));
-						}
-					}
+				if !empty && let Poll::Ready(event) = read(self, &mut ordered) {
+					return Poll::Ready(event);
 				}
 				// After the reads, which settle whether a frame in line puts off the refresh.
 				let due = [
@@ -684,7 +684,12 @@ impl<S: ObjectStore> Track<S> {
 
 			let now = kio::clock::now();
 			match event {
-				Event::Skip(run) => self.record_skip(run, now)?,
+				Event::Skip(run) => {
+					if !self.record_skip(run, now).await? {
+						stopped = true;
+						break;
+					}
+				}
 				Event::Frame(index, read) => self.frame(&mut current, index, read, now)?,
 				// Skips of their own only once no object is left to make room with.
 				Event::Full if self.object.is_some() => self.close()?,
@@ -718,7 +723,7 @@ impl<S: ObjectStore> Track<S> {
 
 		// A track that stopped without finishing stores no end. A finish marks it later, where
 		// storage reached.
-		let end = match stopped {
+		let mut end = match stopped {
 			true => None,
 			false => kio::wait(|waiter| ordered.poll_finished(waiter))
 				.await
@@ -729,7 +734,10 @@ impl<S: ObjectStore> Track<S> {
 			let now = kio::clock::now();
 			let noop = kio::Waiter::noop();
 			while let Poll::Ready(Some(run)) = ordered.poll_next_skip(&noop) {
-				self.record_skip(run, now)?;
+				if !self.record_skip(run, now).await? {
+					end = None;
+					break;
+				}
 				self.flush_due(now)?;
 				self.recharge();
 				self.write().await?;
@@ -776,10 +784,7 @@ impl<S: ObjectStore> Track<S> {
 			}
 		} else {
 			let share = &self.shared.share;
-			let claim = match &mut self.claim {
-				Some(claim) if claim.bytes() == growth => claim,
-				claim => claim.insert(share.claim(growth)),
-			};
+			let claim = Claim::for_frame(&mut self.claim, growth, |bytes| share.claim(bytes));
 			let charge = ready!(claim.poll(waiter));
 			self.claim = None;
 			self.held.join(charge);
@@ -880,10 +885,26 @@ impl<S: ObjectStore> Track<S> {
 
 	/// Record one upstream skip run: inline in the open object when valid, otherwise queued for
 	/// the next media entry or a skip-only record.
-	fn record_skip(&mut self, run: ops::Range<u64>, now: Instant) -> Result<()> {
+	/// Returns false when a finish interrupts admission. Only this one range is read ahead.
+	async fn record_skip(&mut self, run: ops::Range<u64>, now: Instant) -> WriteResult<bool> {
 		let end = run.end.min(ID_MAX + 1);
 		if run.start >= end {
-			return Ok(());
+			return Ok(true);
+		}
+		// The parts on either side of an open object may both need a skip-only record.
+		// As for frames, settle every held write before waiting for room. Once the object
+		// has been stored, the whole run needs just one slot.
+		debug_assert!(self.claim.is_none());
+		let sides = if self.object.is_some() { 2 } else { 1 };
+		if !self.held.try_grow(sides * SKIP) {
+			self.close()?;
+			self.flush_skips(now)?;
+			self.write().await?;
+			debug_assert_eq!(self.held.bytes(), 0);
+			let Some(charge) = self.shared.charge(SKIP).await else {
+				return Ok(false);
+			};
+			self.held.join(charge);
 		}
 		// Removing covered media keys can split a late run once per entry.
 		if let Some(building) = &self.object {
@@ -891,13 +912,6 @@ impl<S: ObjectStore> Track<S> {
 			if building.bytes() + split > CEILING || !self.held.try_grow(split) {
 				self.close()?;
 			}
-		}
-		// The parts on either side of an object wait for a later one. Without room to wait, they are
-		// stored at once.
-		let room = self.held.try_grow(2 * SKIP);
-		if !room {
-			self.close()?;
-			self.flush_skips(now)?;
 		}
 		let run = run.start..end;
 		let flushed_floor = self.flushed_high.map_or(0, |h| h.saturating_add(1));
@@ -932,10 +946,7 @@ impl<S: ObjectStore> Track<S> {
 			self.skips.insert(run);
 			self.skips_unstored.get_or_insert(now);
 		}
-		if !room {
-			self.flush_skips(now)?;
-		}
-		Ok(())
+		Ok(true)
 	}
 
 	/// Append one frame of `sequence`, which [`poll_frame`](Self::poll_frame) found room for.
@@ -1032,6 +1043,14 @@ impl<S: ObjectStore> Track<S> {
 			} else if self.newest_last.is_none() {
 				self.newest.clear();
 			}
+		} else if self.shared.config.info_refresh.is_some() {
+			// Keep the current split group for metadata refresh even when DVR retention is off.
+			// A continuation belongs to the same group, while a new group supersedes every
+			// object retained for the previous refresh. The frame offset alone cannot tell
+			// those cases apart.
+			if self.newest_last.is_none_or(|previous| previous < last) {
+				self.newest.clear();
+			}
 		} else {
 			self.newest.clear();
 		}
@@ -1121,6 +1140,9 @@ impl<S: ObjectStore> Track<S> {
 	}
 
 	fn prune_at(&self) -> Option<Instant> {
+		if self.claim.is_some() {
+			return None;
+		}
 		let dvr = self.shared.config.dvr.as_ref()?;
 		let media = self
 			.superseded
@@ -1153,6 +1175,9 @@ impl<S: ObjectStore> Track<S> {
 
 	/// Delete the superseded objects and skip-only records whose window and grace have passed.
 	async fn prune(&mut self) -> Result<()> {
+		if self.claim.is_some() {
+			return Ok(());
+		}
 		let Some(dvr) = self.shared.config.dvr.as_ref() else {
 			return Ok(());
 		};

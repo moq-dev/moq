@@ -272,13 +272,16 @@ async fn a_resume_waits_for_room() {
 	let object = format!("rec/video/{}", key(0, 0));
 	let broadcast = source();
 	let (finisher, task) = spawn_finishable(&store, &broadcast, config().with_budget(budget.group("b")));
+	settle().await;
+	assert!(!task.is_finished());
 	finisher.finish();
 	settle().await;
+	assert!(task.is_finished(), "finish interrupts the budget wait");
+	assert!(task.await.unwrap().is_err());
 	assert!(!store.inner().gets().contains(&object), "no room to read it");
+	assert!(!complete(&store).await);
+	assert!(end(&store, "video").await.is_none());
 	drop(held);
-	settle().await;
-	assert!(store.inner().gets().contains(&object));
-	finished(task).await;
 	assert_eq!(budget.used(), 0);
 }
 
@@ -316,14 +319,16 @@ async fn resumed_skip_records_wait_for_room() {
 		.with_dvr(Dvr::new(1000 * SECOND, Duration::ZERO))
 		.with_budget(budget.group("b"));
 	let (finisher, task) = spawn_finishable(&store, &broadcast, config);
+	settle().await;
+	assert!(!task.is_finished());
 	finisher.finish();
 	settle().await;
-	let gets = store.inner().gets();
-	assert!(gets.contains(&format!("rec/video/{}", key(0, 0))), "the object fits");
-	assert!(!gets.contains(&path.to_string()), "no room to read it");
+	assert!(task.is_finished(), "finish interrupts the budget wait");
+	let summary = finished(task).await;
+	assert_eq!(summary.end("video"), Some(Position::group(1)));
+	assert!(complete(&store).await);
+	assert!(!store.inner().gets().contains(&path.to_string()), "no room to read it");
 	drop(held);
-	finished(task).await;
-	assert!(store.inner().gets().contains(&path.to_string()));
 	assert_eq!(budget.used(), 0);
 }
 
@@ -638,6 +643,147 @@ async fn a_frame_lost_while_waiting_holds_no_room() {
 	finished(hogging).await;
 	let _video = video.finish().unwrap();
 	broadcast.close();
+	finished(task).await;
+}
+
+/// A skip at track end needs credit even if there is nothing else to flush.
+#[tokio::test(start_paused = true)]
+async fn a_trailing_skip_waits_for_room_then_stores_on_track_end() {
+	let store = store();
+	let budget = Budget::new(Limits::new(MIN)).unwrap();
+	let share = budget::Share::new(Some(&budget.group("holder")));
+	let held = share.try_charge(MIN as usize).unwrap();
+	let broadcast = source();
+	let mut video = broadcast.create_track("video", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config().with_budget(budget.group("a")));
+	subscribed(&video).await;
+	video.requests().skip_groups(0..10);
+	video.finish_at(Position::group(10)).unwrap();
+	broadcast.close();
+	settle().await;
+	assert!(!task.is_finished());
+	assert!(skip_records(&store, "video").await.is_empty());
+	drop(held);
+	let summary = finished(task).await;
+	assert_eq!(summary.end("video"), Some(Position::group(10)));
+	let records = skip_records(&store, "video").await;
+	assert_eq!(records.len(), 1);
+	assert_eq!(records[&layout::skip_name(0).unwrap()].skips, vec![0..10]);
+	assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_interrupts_an_ended_tracks_skip_wait() {
+	let store = store();
+	let budget = Budget::new(Limits::new(MIN)).unwrap();
+	let share = budget::Share::new(Some(&budget.group("holder")));
+	let held = share.try_charge(MIN as usize).unwrap();
+	let broadcast = source();
+	let mut video = broadcast.create_track("video", timed()).unwrap();
+	let (finisher, task) = spawn_finishable(&store, &broadcast, config().with_budget(budget.group("a")));
+	subscribed(&video).await;
+	video.requests().skip_groups(0..10);
+	video.finish_at(Position::group(10)).unwrap();
+	settle().await;
+	finisher.finish();
+	settle().await;
+	assert!(task.is_finished(), "no store or budget release is needed to finish");
+	assert_eq!(finished(task).await.end("video"), Some(Position::group(0)));
+	assert!(skip_records(&store, "video").await.is_empty());
+	drop(held);
+	assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_skip_beside_an_idle_group_wakes_when_room_returns() {
+	let store = store();
+	let budget = Budget::new(Limits::new(MIN)).unwrap();
+	let broadcast = source();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let req = video.requests();
+	let config = config().with_flush(SECOND).with_budget(budget.group("a"));
+	let (finisher, task) = spawn_finishable(&store, &broadcast, config);
+	subscribed(&video).await;
+	req.drop_groups(0..10).unwrap();
+	let _open = req.create_group(Frame::new(ms(10), "a")).unwrap();
+	sleep(2 * SECOND).await;
+	assert_eq!(stored(&store, "video").await.len(), 1);
+	let share = budget::Share::new(Some(&budget.group("holder")));
+	let held = share.try_charge(MIN as usize).unwrap();
+	req.skip_groups(0..10);
+	sleep(2 * SECOND).await;
+	assert!(skip_records(&store, "video").await.is_empty());
+	drop(held);
+	sleep(2 * SECOND).await;
+	let records = skip_records(&store, "video").await;
+	assert_eq!(records[&layout::skip_name(0).unwrap()].skips, vec![0..10]);
+	finisher.finish();
+	finished(task).await;
+	assert_eq!(budget.used(), 0);
+}
+
+/// A claim may already own the bytes by the time its track wakes. Do not spend them
+/// on a skip or a due DVR delete while the frame waits.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_frame_defers_pruning_and_skips() {
+	let store = store();
+	let budget = Budget::new(Limits::new(MIN)).unwrap();
+	let broadcast = source();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let config = config()
+		.with_flush(SECOND)
+		.with_dvr(Dvr::new(10 * SECOND, Duration::ZERO))
+		.with_budget(budget.group("a"));
+	let (finisher, task) = spawn_finishable(&store, &broadcast, config);
+	subscribed(&video).await;
+	let req = video.requests();
+	for pts in [0, 1] {
+		req_group(&req, &[(pts, "a")]);
+		sleep(2 * SECOND).await;
+	}
+	assert_eq!(stored(&store, "video").await.len(), 2);
+	let share = budget::Share::new(Some(&budget.group("holder")));
+	let held = share.try_charge(MIN as usize).unwrap();
+	req_group(&req, &[(2, "b")]);
+	settle().await;
+	req.skip_groups(3..10);
+	sleep(12 * SECOND).await;
+	assert!(!task.is_finished());
+	assert_eq!(stored(&store, "video").await.len(), 2, "no prune");
+	assert!(skip_records(&store, "video").await.is_empty());
+	drop(held);
+	sleep(2 * SECOND).await;
+	assert!(!stored(&store, "video").await.contains_key(&key(0, 0)));
+	assert_eq!(skip_records(&store, "video").await.len(), 1);
+	finisher.finish();
+	finished(task).await;
+	assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_without_dvr_rewrites_every_piece_of_the_newest_group() {
+	let store = store();
+	let broadcast = source();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let config = config().with_flush(SECOND).with_info_refresh(10 * SECOND);
+	let (finisher, task) = spawn_finishable(&store, &broadcast, config);
+	subscribed(&video).await;
+	group(&video, &[(0, "old")]);
+	sleep(2 * SECOND).await;
+	let mut open = video.append_group(Frame::new(ms(1), "head")).unwrap();
+	sleep(2 * SECOND).await;
+	for pts in [2, 3] {
+		open.write_frame(Frame::new(ms(pts), "next")).unwrap();
+		sleep(2 * SECOND).await;
+	}
+	store.inner().take();
+	sleep(4 * SECOND).await;
+	let ops = store.inner().take();
+	assert_eq!(puts(&ops, &format!("video/{}", key(0, 0))), 0);
+	for frame in 0..3 {
+		assert_eq!(puts(&ops, &format!("video/{}", key(1, frame))), 1, "{ops:?}");
+	}
+	finisher.finish();
 	finished(task).await;
 }
 
