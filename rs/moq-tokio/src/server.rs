@@ -142,10 +142,10 @@ impl crate::listen::Config {
 		self.bind.is_some() || self.has_stream_listener()
 	}
 
-	/// Whether this asks for a QUIC listener: [`bind`](Self::bind) is set, or no
+	/// Whether this asks for QUIC. When enabled, [`bind`](Self::bind) is set or no
 	/// stream listener replaces the default one.
 	pub fn serves_quic(&self) -> bool {
-		self.bind.is_some() || !self.has_stream_listener()
+		self.is_enabled() && (self.bind.is_some() || !self.has_stream_listener())
 	}
 
 	/// Whether a `tcp`/`unix` stream listener is configured.
@@ -463,10 +463,15 @@ impl Server {
 		// Read before the member is taken out below, which consumes `parts`.
 		let build_streams = parts.streams();
 		let tcp_tls = build_streams && config.listen.tcp.bind.is_some() && config.listen.tcp.tls == Some(true);
-		// A stream-only server would silently ignore what only QUIC reads. A caller
-		// opening only the streams owns QUIC elsewhere, which reads them.
-		let stream_only = parts.quic() && !build_quic;
-		if stream_only {
+		// Only an enabled server can leave QUIC settings to another runtime.
+		if !config.listen.is_enabled() {
+			config.routing.validate_stream_only()?;
+			if config.tls.is_some() || config.websocket.is_some() {
+				return Err(Error::NoBackend(
+					"server TLS and WebSocket listeners require listen.enabled",
+				));
+			}
+		} else if parts.quic() && !build_quic {
 			config.listen.validate_stream_only()?;
 			config.routing.validate_stream_only()?;
 			// The QUIC backend and a `tls://` listener verify client certificates; the

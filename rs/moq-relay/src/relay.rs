@@ -218,6 +218,10 @@ impl Relay {
 		// Load once for all workers and streams, leaving plaintext-only configurations
 		// intact for the server to reject unused TLS settings.
 		let mut listen = config.listen.config.clone();
+		if !listen.is_enabled() && config.cluster.listen.bind.is_some() {
+			// Only the cluster port uses the secret, from the original config below.
+			listen.reset.secret = None;
+		}
 		#[cfg(feature = "web")]
 		let mut listen_tls = listen_tls;
 		#[cfg(feature = "web")]
@@ -522,7 +526,8 @@ impl Relay {
 		// log the same way from `web::Web::serve` and may sit on a different port.
 		match addr {
 			Some(addr) => tracing::info!(%addr, kind = "quic", "listening"),
-			None => tracing::info!("listening (stream transports only)"),
+			None if config.listen.config.is_enabled() => tracing::info!("listening (stream transports only)"),
+			None => tracing::info!("public listener disabled"),
 		}
 		if let Some(addr) = peers.as_ref().and_then(moq_tokio::Listener::local_addr) {
 			tracing::info!(%addr, kind = "cluster", "listening");
@@ -577,7 +582,7 @@ impl Relay {
 		self.peers.as_ref().and_then(moq_tokio::Listener::local_addr)
 	}
 
-	/// The QUIC bind address, or `None` for a stream-only relay (no QUIC).
+	/// The public QUIC address, or `None` when disabled or serving only streams.
 	pub fn quic_addr(&self) -> Option<std::net::SocketAddr> {
 		self.addr
 	}
@@ -952,8 +957,6 @@ impl Relay {
 		let jemalloc = std::future::pending::<anyhow::Result<()>>();
 
 		#[cfg(uring)]
-		let uring_serving = uring.is_some();
-		#[cfg(uring)]
 		let uring_failed = {
 			let uring = uring.as_mut();
 			async move {
@@ -1003,16 +1006,6 @@ impl Relay {
 			}
 		};
 
-		let has_workers = workers.is_some();
-
-		// With the QUIC listener owned by a worker group, the shared server has
-		// only the `tcp`/`unix` stream listeners left, and a config with none
-		// of those has nothing to accept: its loop would fail with
-		// `NoBackend` immediately and take the healthy relay down. Only wait for shutdown.
-		#[cfg(uring)]
-		let quic_on_workers = has_workers || uring_serving;
-		#[cfg(not(uring))]
-		let quic_on_workers = has_workers;
 		// Set once the relay replacing this one serves: every accept loop stops, since
 		// that relay accepts on the same sockets, and the drain starts.
 		let (handed_tx, handed) = tokio::sync::watch::channel(false);
@@ -1034,7 +1027,8 @@ impl Relay {
 		let stop_streams = stop_external();
 		let stream_drain = shutdown_trigger.clone();
 		let serve_shared = Box::pin(async {
-			let listening = !quic_on_workers || !server.accept_health().is_empty();
+			// A headless relay or one serving only on workers has nothing to accept here.
+			let listening = server.local_addr().is_some() || !server.accept_health().is_empty();
 			// Keep the large accept loop off the Windows main stack.
 			tokio::select! {
 				biased;

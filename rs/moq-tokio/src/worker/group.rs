@@ -166,6 +166,7 @@ impl<S> Workers<S> {
 		sockets: S,
 		pin: bool,
 	) -> Result<Self> {
+		server.listen.require_enabled()?;
 		if server.udp.is_some() {
 			return Err(Error::NoBackend(
 				"server::Config::udp serves a single socket, not a worker group",
@@ -341,6 +342,7 @@ fn group_error(err: kuic_sock::shard::Error, requested: SocketAddr) -> Error {
 /// the per-worker config so a separately configured stream listener cannot
 /// make [`Server::build`] treat the worker as stream-only.
 fn materialize_bind(listen: &mut crate::listen::Config) -> Result<SocketAddr> {
+	listen.require_enabled()?;
 	let requested = match listen.bind.as_ref() {
 		Some(bind) => bind.resolve().map_err(|err| Error::WorkerResolve(Arc::new(err)))?,
 		None => crate::server::DEFAULT_BIND,
@@ -355,6 +357,15 @@ mod invariants;
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn headless_workers_cannot_bind_the_default_port() {
+		let mut listen = crate::listen::Config {
+			enabled: Some(false),
+			..Default::default()
+		};
+		assert!(matches!(materialize_bind(&mut listen), Err(Error::NoBackend(_))));
+	}
 
 	#[test]
 	fn stream_bind_does_not_suppress_worker_quic() {

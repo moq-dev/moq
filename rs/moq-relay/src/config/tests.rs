@@ -54,6 +54,7 @@ fn refuse(body: &str, needle: &str) {
 /// A value of every shape a file can carry past an absent flag, none of them a default.
 const SETTINGS: &str = r#"
 [listen]
+enabled = true
 version = []
 preferred_v4 = "192.0.2.1:443"
 tls.generate = ["localhost"]
@@ -148,7 +149,14 @@ fn settings_merge_by_precedence() {
 		&'static [&'static str],
 		&'static str,
 	);
-	const OVERRIDES: [Row; 7] = [
+	const OVERRIDES: [Row; 8] = [
+		(
+			"listen.enabled",
+			["MOQ_LISTEN_ENABLED", "false"],
+			"false",
+			&["--listen-enabled=true"],
+			"true",
+		),
 		(
 			"stats.mode",
 			["MOQ_STATS_MODE", "aggregate"],
@@ -481,6 +489,7 @@ fn boolean_flags_share_one_form() {
 		found.push(name);
 	}
 	for name in [
+		"--listen-enabled",
 		"--web-ws",
 		"--quic-gso",
 		"--quic-mtu-discovery",
@@ -826,6 +835,28 @@ fn auto_workers_settle_on_what_the_relay_serves() {
 	{
 		let uring = format!("[listen]\nbind = \"127.0.0.1:0\"\n{auto}io_uring = true\n");
 		assert_eq!(workers(&uring), Workers::Auto);
+	}
+}
+
+#[test]
+fn headless_workers_and_cluster_dials() {
+	let disabled = "listen.enabled = false\n";
+	let cluster = "cluster.listen = { bind = '127.0.0.1:0', cert = 'c.pem', key = 'k.pem', root = 'ca.pem' }\n";
+	let peers = "cluster.connect = ['https://b.example']\n";
+	for setting in ["runtime.workers = 2", "runtime.io_uring = true"] {
+		refuse(&format!("{disabled}{setting}"), "QUIC workers");
+	}
+	refuse(
+		&format!("{disabled}cluster.lan.enabled = true"),
+		"needs a QUIC listener",
+	);
+	refuse(
+		&format!("{disabled}{cluster}{peers}connect.bind = '127.0.0.1:0'"),
+		"connect.bind does not apply",
+	);
+	// Neither type of peer config implicitly disables the default public port.
+	for setting in [cluster, peers] {
+		assert!(resolve(setting).listen.config.serves_quic());
 	}
 }
 

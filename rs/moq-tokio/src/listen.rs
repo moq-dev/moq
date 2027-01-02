@@ -98,6 +98,21 @@ pub(crate) const DEFAULT_TIMEOUT: std::time::Duration = moq_net::server::DEFAULT
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
+	/// Enable the QUIC, TCP and Unix listeners (default true).
+	/// Set false to open none, including the default QUIC port.
+	#[usage(
+		name = "listen-enabled",
+		long = "listen-enabled",
+		env = "MOQ_LISTEN_ENABLED",
+		setting = "listen.enabled",
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
+	)]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub enabled: Option<bool>,
+
 	/// Listen for QUIC (UDP) on the given address. Defaults to `[::]:443`.
 	///
 	/// Text configuration accepts socket addresses and `host:port` names. Hostnames
@@ -243,8 +258,29 @@ pub struct Resolved {
 }
 
 impl Config {
+	/// Whether this endpoint accepts connections. Enabled by default.
+	pub fn is_enabled(&self) -> bool {
+		self.enabled.unwrap_or(true)
+	}
+
+	/// A dedicated QUIC runtime would otherwise bind the default address.
+	pub(crate) fn require_enabled(&self) -> crate::Result<()> {
+		if !self.is_enabled() {
+			return Err(crate::Error::NoBackend("QUIC listener requires listen.enabled"));
+		}
+		Ok(())
+	}
+
 	pub(crate) fn validate(&self) -> crate::Result<()> {
 		self.resolved_timeout()?;
+		if !self.is_enabled() {
+			if self.has_explicit_bind() || self.tcp.tls.is_some() || self.tls.configured() {
+				return Err(crate::Error::NoBackend(
+					"listener binds and TLS settings require listen.enabled",
+				));
+			}
+			self.validate_stream_only()?;
+		}
 		if self.tcp.tls == Some(true) && self.tcp.bind.is_none() {
 			return Err(crate::Error::NoBackend("--listen-tcp-tls requires --listen-tcp-bind"));
 		}
@@ -306,9 +342,11 @@ impl Config {
 	/// either carried into [`Resolved`] or named as something a QUIC listener never
 	/// reads.
 	pub fn resolve(&self) -> crate::Result<Resolved> {
+		self.require_enabled()?;
 		self.validate()?;
 
 		let Self {
+			enabled: _,
 			bind,
 			version: _,
 			timeout: _,
@@ -422,6 +460,68 @@ mod tests {
 	fn random_cids() -> crate::quic::Cids {
 		let generator = std::sync::Arc::new(crate::quic::RandomConnectionIdGenerator::default());
 		crate::quic::Cids::new(move |_, _| generator.clone())
+	}
+
+	/// The default port is safe to bind on a private simulated network.
+	#[test]
+	fn headless_is_an_explicit_opt_out() {
+		kio::clock::sim::run(async {
+			for enabled in [None, Some(true), Some(false)] {
+				let mut config = crate::server::Config::default();
+				config.listen.enabled = enabled;
+				let addr: std::net::SocketAddr = "[::]:443".parse().unwrap();
+				config.sim = Some(crate::quic::driver::sim::Network::new(1).host(addr.ip()));
+				if enabled != Some(false) {
+					config.listen.tls = crate::tls::generated();
+				} else {
+					assert!(matches!(config.listen.resolve(), Err(crate::Error::NoBackend(_))));
+				}
+				let server = config.init().unwrap().bind().await.unwrap();
+				assert_eq!(server.local_addr(), (enabled != Some(false)).then_some(addr));
+				assert_eq!(server.tcp_local_addr(), None);
+				assert!(server.accept_health().is_empty());
+				assert_eq!(server.certificates().fingerprints().is_empty(), enabled == Some(false));
+				server.close().await;
+			}
+		});
+	}
+
+	#[tokio::test]
+	async fn headless_rejects_supplied_listeners_and_credentials() {
+		let disabled = || {
+			let mut config = crate::server::Config::default();
+			config.listen.enabled = Some(false);
+			config
+		};
+		let refused = |config: crate::server::Config| {
+			assert!(matches!(config.init(), Err(crate::Error::NoBackend(_))));
+		};
+		let mut config = disabled();
+		config.listen.cids = Some(random_cids());
+		refused(config);
+		let mut config = disabled();
+		config.tls = Some(crate::tls::serve());
+		refused(config);
+		let mut config = disabled();
+		config.udp = Some(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+		refused(config);
+		let mut config = disabled();
+		config.streams.tcp = Some(std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+		refused(config);
+		let mut config = disabled();
+		config.websocket = Some(
+			crate::websocket::Listener::bind("127.0.0.1:0".parse().unwrap())
+				.await
+				.unwrap(),
+		);
+		refused(config);
+		#[cfg(unix)]
+		{
+			let dir = tempfile::tempdir().unwrap();
+			let mut config = disabled();
+			config.streams.unix = Some(std::os::unix::net::UnixListener::bind(dir.path().join("relay.sock")).unwrap());
+			refused(config);
+		}
 	}
 
 	/// One source owns connection IDs: an embedder's generator beside a QUIC-LB server ID is

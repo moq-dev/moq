@@ -230,6 +230,65 @@ async fn occupied_addresses() {
 }
 
 #[tokio::test]
+async fn headless_rejects_public_listener_settings() {
+	for (setting, reason) in [
+		("--listen=127.0.0.1:0", "listen.enabled"),
+		("--listen-tcp-bind=127.0.0.1:0", "listen.enabled"),
+		("--listen-tcp-tls=false", "listen.enabled"),
+		#[cfg(unix)]
+		("--listen-unix-bind=relay.sock", "listen.enabled"),
+		#[cfg(unix)]
+		("--listen-unix-allow-uid=1", "--listen-unix-bind"),
+		("--listen-tls-cert=cert.pem", "listen.enabled"),
+		("--listen-tls-key=key.pem", "listen.enabled"),
+		("--listen-tls-root=ca.pem", "listen.enabled"),
+		("--listen-tls-generate=localhost", "listen.enabled"),
+		("--listen-reset-secret=reset.key", "--listen-reset-secret"),
+		("--listen-preferred-v4=127.0.0.1:443", "--listen-preferred-v4"),
+		("--listen-preferred-v6=[::1]:443", "--listen-preferred-v6"),
+		("--listen-lb-id=ab", "--listen-lb-id"),
+	] {
+		let err = load(&["--listen-enabled=false", setting]).await.err().expect(setting);
+		assert!(err.to_string().contains(reason), "{setting}: {err:#}");
+	}
+	// Reject the contradiction before loading the identity for TCP.
+	let err = load(&[
+		"--listen-enabled=false",
+		"--listen-tcp-bind=127.0.0.1:0",
+		"--listen-tcp-tls",
+	])
+	.await
+	.err()
+	.expect("disabled TCP TLS");
+	assert!(err.to_string().contains("listen.enabled"), "{err:#}");
+}
+
+#[tokio::test]
+async fn headless_https_needs_its_own_identity() {
+	let base = ["--listen-enabled=false", "--web-https-listen", "127.0.0.1:0"];
+	let dir = tempfile::tempdir().unwrap();
+	let (cert, key) = crate::certificate(dir.path());
+	let mut args = base.to_vec();
+	args.extend([
+		"--web-https-cert",
+		cert.to_str().unwrap(),
+		"--web-https-key",
+		key.to_str().unwrap(),
+	]);
+	let relay = load(&args).await.unwrap();
+	assert_eq!(relay.quic_addr(), None);
+	assert_eq!(relay.tcp_addr(), None);
+	assert!(relay.web_addrs().https.is_some());
+	assert_eq!(relay.web().https_certificates().unwrap().fingerprints().len(), 1);
+
+	let err = load(&base).await.err().expect("no HTTPS identity");
+	assert!(err.to_string().contains("--web-https-cert"), "{err:#}");
+	let inherited = [&base[..], &["--listen-tls-generate", "localhost"]].concat();
+	let err = load(&inherited).await.err().expect("disabled public identity");
+	assert!(err.to_string().contains("listen.enabled"), "{err:#}");
+}
+
+#[tokio::test]
 async fn missing_identity_names_flags() {
 	let err = load(&["--listen", "127.0.0.1:0"]).await.err().unwrap();
 	for name in ["--listen-tls-cert", "--listen-tls-key", "--listen-tls-generate"] {

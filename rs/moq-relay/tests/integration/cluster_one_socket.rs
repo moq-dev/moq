@@ -1,4 +1,4 @@
-//! A relay dials its cluster peers from its listening socket.
+//! A relay dials its cluster peers from its listening socket when it has one.
 //!
 //! Most NATs admit inbound packets only from where the inside socket last sent,
 //! so the address a peer observes for a relay's dial has to be the one other
@@ -112,6 +112,68 @@ async fn a_relay_refuses_a_dial_bind_it_cannot_use() {
 /// this dial carried it.
 fn exporting(url: String, name: &str) -> moq_relay::cluster::Peer {
 	serde_json::from_value(serde_json::json!({ "url": url, "import": [], "export": [name] })).expect("peer")
+}
+
+/// An outbound-only relay exports a broadcast to a cluster-only relay over mTLS.
+/// Both shared accept loops must stay out of the way until shutdown.
+#[tokio::test]
+async fn headless_relays_exchange_a_broadcast() {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let dir = tempfile::tempdir().unwrap();
+	let (cert, key) = crate::certificate(dir.path());
+	let (root, client_cert, client_key) = crate::signed_client(dir.path());
+	let mut base = crate::relay_config();
+	base.listen.config.enabled = Some(false);
+	base.runtime.workers = moq_relay::runtime::Workers::Auto;
+	base.drain_timeout = Some(Duration::ZERO.into());
+
+	let mut config = base.clone();
+	config.cluster.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.cluster.listen.cert = vec![cert];
+	config.cluster.listen.key = vec![key];
+	config.cluster.listen.root = vec![root];
+	let mut hub = Relay::load(config).await.unwrap().with_signals(false);
+	let addr = hub.cluster_addr().unwrap();
+	let mut admissions = hub.admissions().unwrap();
+	let mut received = hub.cluster().origin.consume().follow("live", None).unwrap();
+
+	let mut config = base;
+	config.auth.public = vec![moq_auth::Prefix::all()];
+	config.connect.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.connect.tls.insecure = Some(true);
+	config.connect.tls.cert = Some(client_cert);
+	config.connect.tls.key = Some(client_key);
+	config.cluster.connect = vec![exporting(format!("moql://{addr}/"), "live")];
+	let edge = Relay::load(config).await.unwrap().with_signals(false);
+	assert_eq!(edge.cluster_addr(), None);
+	let _route = edge.cluster().origin.route("live", Default::default()).unwrap();
+	for relay in [&hub, &edge] {
+		assert_eq!(relay.config().runtime.workers, moq_relay::runtime::Workers::Shared);
+		assert_eq!(relay.quic_addr(), None);
+		assert_eq!(relay.tcp_addr(), None);
+	}
+
+	let stop = [hub.shutdown_trigger().clone(), edge.shutdown_trigger().clone()];
+	let mut hub = Box::pin(hub.run());
+	let mut edge = Box::pin(edge.run());
+	let exchange = async {
+		let admission = admissions.next().await.expect("cluster dial");
+		assert!(admission.request.tls.is_some());
+		let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+		grant.link = Some(moq_auth::Link::Peer);
+		admission.grant(moq_auth::lease::Consumer::fixed(grant));
+		received.available().await.unwrap().expect("broadcast arrived");
+	};
+	tokio::select! {
+		result = &mut hub => panic!("cluster listener exited: {result:?}"),
+		result = &mut edge => panic!("outbound relay exited: {result:?}"),
+		result = kio::clock::timeout(TIMEOUT, exchange) => result.expect("cluster broadcast"),
+	}
+	for trigger in stop {
+		trigger.start();
+	}
+	tokio::try_join!(hub, edge).unwrap();
 }
 
 /// Two relays that dial each other at once each hold both links, and each link

@@ -138,13 +138,11 @@ impl Config {
 		moq_tokio::server::Relay,
 	)> {
 		let bind = self.bind.clone()?;
-		let mut listen = public.clone();
+		let mut listen = moq_tokio::listen::Config::default();
 		listen.bind = Some(bind);
-		listen.tcp = Default::default();
-		#[cfg(unix)]
-		{
-			listen.unix = Default::default();
-		}
+		listen.version = public.version.clone();
+		listen.timeout = public.timeout;
+		listen.reset = public.reset.clone();
 		listen.cids = cids;
 		let relay = moq_tokio::server::Relay {
 			ietf: true,
@@ -155,7 +153,6 @@ impl Config {
 					.expect("cluster listener admission was validated"),
 			}),
 		};
-		listen.tls = Default::default();
 		let mut tls = moq_tokio::tls::Listen::default();
 		tls.provider = provider;
 		tls.cert = self.cert.clone();
