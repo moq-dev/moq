@@ -477,8 +477,8 @@ pub enum Denial {
 	/// The credential has expired.
 	#[error("the credential has expired")]
 	Expired {
-		/// The token root, or the empty root for mTLS.
-		root: String,
+		/// The verified token's root, absent for mTLS.
+		root: Option<String>,
 	},
 	/// A certificate in the verified chain was revoked.
 	#[error("a certificate in the verified chain was revoked")]
@@ -497,8 +497,11 @@ impl Denial {
 			_ => Reason::Refused,
 		};
 		let root = match self {
-			Self::Expired { root } | Self::RootMismatch { root, .. } => Some(root.as_str()),
-			Self::NoAccess { root, .. } | Self::TokenLimit { root } | Self::RemoteLimit { root } => root.as_deref(),
+			Self::RootMismatch { root, .. } => Some(root.as_str()),
+			Self::Expired { root }
+			| Self::NoAccess { root, .. }
+			| Self::TokenLimit { root }
+			| Self::RemoteLimit { root } => root.as_deref(),
 			_ => None,
 		};
 		// A token signed before roots were checked may spell its root with stray `/`s, which a
@@ -546,7 +549,7 @@ impl Policy {
 			(permissions, rates, claims.expires, Some(claims.root))
 		} else if let Some(peer) = &request.tls {
 			if peer.expires.is_some_and(|expires| expires <= kio::clock::wall()) {
-				return Err(Denial::Expired { root: String::new() });
+				return Err(Denial::Expired { root: None });
 			}
 			let rule = self.rule(peer)?.cloned().unwrap_or_default();
 			let publish = rule.publish.unwrap_or_else(|| Access::new(self.mtls.publish.clone()));
@@ -634,7 +637,7 @@ impl Policy {
 		// scan:allow(error-branch, edge): maps errors to refusal reasons and HTTP statuses
 		crate::key::validate_times(&claims, kio::clock::wall()).map_err(|err| match err {
 			crate::Error::TokenExpired => Denial::Expired {
-				root: claims.root.clone(),
+				root: Some(claims.root.clone()),
 			},
 			other => Denial::InvalidToken(other.to_string()),
 		})?;
@@ -1143,11 +1146,7 @@ async fn handle(State(server): State<Server>, Json(request): Json<Request>) -> R
 		// which rule refused without the server saying anything to the client.
 		Err(denial) => {
 			tracing::info!(id = ?request.id, path = ?request.path, ?denial, "refused");
-			let mut refusal = denial.body(server.policy().tier.clone());
-			// An mTLS credential carries no signed token root, even on expiry.
-			if request.tls.is_some() {
-				refusal.root = None;
-			}
+			let refusal = denial.body(server.policy().tier.clone());
 			(StatusCode::FORBIDDEN, Json(refusal)).into_response()
 		}
 	}
