@@ -81,6 +81,7 @@ Execution waves:
   14h. Done: `rattle/moq_wire_lite` serves the groups of a past range that its publisher is yet to end, or that only the live track has, once each, instead of `SUBSCRIBE_DROP`
   14i. Done: `rattle/moq_wire_lite`, `rattle/track_bridge`, and `rattle/moq_host` preserve `Feed`'s `Start::Position` floor on finished tracks, unfollow `health_monitor::Monitor` when `TrackBridge` ends via `end`/`skip`/`drop_groups`, and reroute in-flight fetches off penalized peers ([#15207](https://github.com/moq-dev/moq/pull/15207))
   14j. [Reroute moq_host fetches on parts.ticket wakeups and formalize Feed Start::Position end contract](/quest/0.23/moq-net-redesign/rattle-failover-fetch-reroute.md) (`[S]`, gates 15)
+  14k. [Bound Rattle moq-transport namespace replies by stream write credit](/quest/0.23/moq-net-redesign/ietf-namespace-reply-credit.md) (`[M]`, gates 15)
 - **Wave 4 (Host cutovers & legacy deletion):**
   15. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)
   15b. ✅ [Bumped Snek to 0.3.0](https://github.com/moq-dev/moq/pull/15179) for `mir2llvm` `wasm32` ahead of 16.
