@@ -4,7 +4,7 @@
 
 Profile and fix the underlying runtime bottlenecks in `platform / Windows` and `platform / macOS` Rust tests, measured at 1,020 s and 1,072 s in the original baseline and 652 s and 1,088 s in run 53228318200, so each suite approaches host core-utilization limits on a single runner before sharding or caching is considered.
 
-Non-goals: deleting test coverage, weakening platform assertions, changing wire behavior, duplicating the 396 real-time-waiting Linux/macOS strict-tests suite, adding sharding or cache workarounds before profiling, or modifying MPEG-TS validation, which is complete in this PR.
+Non-goals: deleting test coverage, weakening platform assertions, changing wire behavior, duplicating the 396 real-time-waiting Linux/macOS strict-tests suite, adding sharding or cache workarounds before profiling, or modifying MPEG-TS validation, which was completed in [moq-dev/moq#15293](https://github.com/moq-dev/moq/pull/15293).
 
 ## Plan
 
