@@ -75,6 +75,19 @@ impl Drop for Lease<'_> {
 	}
 }
 
+/// What one [`Media::play_broadcast`] run ended with.
+struct BroadcastEnd {
+	/// The publisher finished the catalog and every buffered tail played out.
+	finished: bool,
+	/// Furthest audio timestamp played on this identity, for resuming after buffer exhaustion.
+	audio_resume: Option<(Track, Duration)>,
+}
+
+/// Type-erased [`Media::play_broadcast`] future so `Media::play`'s `Send` proof stops here
+/// instead of recursing through `play_tracks` inside the outer `select!`.
+type BroadcastFuture<'a> =
+	std::pin::Pin<Box<dyn std::future::Future<Output = Result<BroadcastEnd, crate::Error>> + Send + 'a>>;
+
 /// Everything the media task needs to fill the picture queue and the speaker.
 #[derive(Clone)]
 pub(crate) struct Media<O: Output> {
@@ -110,7 +123,10 @@ impl<O: Output> Media<O> {
 		// The device belongs to the player, so replacing a broadcast never waits
 		// for it to close and reopen. Each sink adapts its own rate and layout.
 		let device = kio::Shared::new(None);
-		let mut playing = None;
+		let mut playing: Option<BroadcastFuture<'_>> = None;
+		let mut active_identity: Option<moq_net::Identity> = None;
+		let mut reconnect: Option<kio::Shared<Option<moq_net::broadcast::Consumer>>> = None;
+		let mut resumed_audio: Option<(Track, Duration)> = None;
 
 		loop {
 			tokio::select! {
@@ -125,29 +141,56 @@ impl<O: Output> Media<O> {
 						tracing::info!(path = %self.path, "offline, waiting for it to return");
 						continue;
 					};
+					let identity = broadcast.info().identity.clone();
 					tracing::info!(
 						path = %self.path,
-						identity = ?broadcast.info().identity,
+						identity = ?identity,
 						"online"
 					);
 
-					// Another identity's timeline is its own, so nothing of the old one carries over.
-					drop(playing.take());
-					self.presentation = self.presentation.reset(self.config.min_delay());
-					self.playhead = self.playhead.clone().reset();
-					{
-						let mut video = self.video.lock();
-						video.pictures.clear();
-						video.wake();
-					}
-					self.output.send(Event::Wake);
+					let same_identity = identity.is_some() && identity == active_identity;
+					let (reconnected, resume) = if same_identity {
+						if let Some(slot) = &reconnect {
+							*slot.lock() = Some(broadcast);
+							continue;
+						}
+						// Buffer exhausted during an outage longer than lookahead: resume the same
+						// identity from the live playhead without resetting the clock or replaying.
+						(true, resumed_audio.take())
+					} else {
+						// Another identity's timeline is its own, so nothing of the old one carries over.
+						// On identity-less wires (`identity == None`), never assume the same generation.
+						active_identity = identity;
+						resumed_audio = None;
+						drop(playing.take());
+						self.presentation = self.presentation.reset(self.config.min_delay());
+						self.playhead = self.playhead.clone().reset();
+						{
+							let mut video = self.video.lock();
+							video.pictures.clear();
+							video.wake();
+						}
+						self.output.send(Event::Wake);
+						(false, None)
+					};
+					let slot = kio::Shared::new(None);
+					reconnect = Some(slot.clone());
 					let media = self.clone();
 					let device = &device;
-					playing = Some(Box::pin(async move { media.play_broadcast(broadcast, device).await }));
+					playing = Some(Box::pin(async move {
+						media.play_broadcast(broadcast, device, slot, reconnected, resume).await
+					}));
 				}
 				result = async { playing.as_mut().expect("guarded").await }, if playing.is_some() => {
 					playing = None;
-					result?;
+					reconnect = None;
+					let end = result?;
+					if end.finished {
+						active_identity = None;
+						resumed_audio = None;
+					} else {
+						resumed_audio = end.audio_resume;
+					}
 				}
 			}
 		}
@@ -158,21 +201,36 @@ impl<O: Output> Media<O> {
 		&self,
 		broadcast: moq_net::broadcast::Consumer,
 		device: &kio::Shared<Option<O::Speaker>>,
-	) -> Result<(), crate::Error> {
-		match self.play_tracks(broadcast, device).await {
-			Ok(()) => tracing::info!(path = %self.path, "broadcast ended"),
+		reconnect: kio::Shared<Option<moq_net::broadcast::Consumer>>,
+		reconnected: bool,
+		mut audio_resume: Option<(Track, Duration)>,
+	) -> Result<BroadcastEnd, crate::Error> {
+		match self
+			.play_tracks(broadcast, device, reconnect, reconnected, &mut audio_resume)
+			.await
+		{
+			Ok(finished) => {
+				tracing::info!(path = %self.path, "broadcast ended");
+				Ok(BroadcastEnd {
+					finished,
+					audio_resume: if finished { None } else { audio_resume },
+				})
+			}
 			Err(err) if err.is::<Unplayable>() => {
 				self.output.send(Event::Offline { finished: false });
-				return Err(crate::Error::Unplayable(format!("{err:#}")));
+				Err(crate::Error::Unplayable(format!("{err:#}")))
 			}
 			Err(err) => {
 				tracing::warn!(path = %self.path, err = format!("{err:#}"), "broadcast ended");
 				// Report the failure before going offline, so whoever sees that also sees why.
 				self.output.send(Event::Failure(Some(format!("{err:#}"))));
 				self.output.send(Event::Offline { finished: false });
+				Ok(BroadcastEnd {
+					finished: false,
+					audio_resume,
+				})
 			}
 		}
-		Ok(())
 	}
 
 	/// Follow this catalog across failures and recoveries of either half.
@@ -180,14 +238,23 @@ impl<O: Output> Media<O> {
 		&self,
 		broadcast: moq_net::broadcast::Consumer,
 		device: &kio::Shared<Option<O::Speaker>>,
-	) -> anyhow::Result<()> {
+		reconnect: kio::Shared<Option<moq_net::broadcast::Consumer>>,
+		mut reconnected: bool,
+		audio_resume: &mut Option<(Track, Duration)>,
+	) -> anyhow::Result<bool> {
 		// The follower hands out each identity, so the source never moves off this one. The
 		// siblings its catalog names follow a cold claim onto its job.
-		let source = Arc::new(moq_mux::Source::pinned(self.origin.clone(), broadcast.clone()));
+		let mut source = Arc::new(moq_mux::Source::pinned(self.origin.clone(), broadcast.clone()));
 		self.output.send(Event::Online(source.clone()));
-		let mut catalogs = catalog::Consumer::new(&broadcast, self.config.catalog_format(&self.path))
-			.await
-			.context("failed to subscribe to the catalog")?;
+		let mut catalogs = Some(
+			catalog::Consumer::new(&broadcast, self.config.catalog_format(&self.path))
+				.await
+				.context("failed to subscribe to the catalog")?,
+		);
+		// Set when the broadcast closes while buffered lookahead is still draining.
+		let mut catalog_lost: Option<anyhow::Error> = None;
+		// Counts same-identity session reconnects handled inside this run.
+		let mut session = 0u64;
 		// Applied by hand rather than with `select`, which drops disabled renditions: a disabled
 		// rendition stops now, while one that leaves the catalog plays out its tail.
 		let selection = &self.config.select;
@@ -202,6 +269,10 @@ impl<O: Output> Media<O> {
 		// picture playing rather than frozen.
 		let mut video: Half<Showing, Opening<'_, VideoReady<O::Decoder>>> = Half::default();
 		let mut audio: Half<Listening, Opening<'_, AudioReady>> = Half::default();
+		if reconnected {
+			video.set_continue();
+			audio.set_continue();
+		}
 		let mut backoff = Backoff::default();
 		// Whether the catalog dropped a cooldown since selection last could act on it.
 		let mut reevaluate = false;
@@ -225,7 +296,7 @@ impl<O: Output> Media<O> {
 		// same broadcast's timeline resumes at: a join
 		// reaches back by the playout delay, or further with lookahead, which that rendition
 		// already played.
-		let mut resume: Option<(Track, Duration)> = None;
+		let mut resume: Option<(Track, Duration)> = audio_resume.clone();
 		// How far each half played the windows that closed, which can run ahead of the clock.
 		let (mut video_reached, mut audio_reached) = (None, None);
 		let mut controls = self.inputs.read().controls;
@@ -304,10 +375,20 @@ impl<O: Output> Media<O> {
 				}
 				kio::wait(|waiter| tails.poll_all(waiter)).await;
 				self.output.send(Event::Offline { finished: true });
-				return Ok(());
+				return Ok(true);
 			}
 
-			if !offline && idle && matches!(failure, Some(Some(_))) {
+			// Buffered lookahead finished draining while the session stayed down.
+			if catalog_lost.is_some() && tasks.is_empty() && tails.is_empty() {
+				if let Some(at) = self.playhead.at(kio::clock::now()).or_else(|| self.position())
+					&& let Some((_, prev)) = audio_resume.as_mut()
+				{
+					*prev = (*prev).max(at);
+				}
+				return Err(catalog_lost.take().unwrap()).context("failed to read the catalog");
+			}
+
+			if !offline && catalog_lost.is_none() && idle && matches!(failure, Some(Some(_))) {
 				offline = true;
 				self.output.send(Event::Offline { finished: false });
 			}
@@ -323,7 +404,8 @@ impl<O: Output> Media<O> {
 			// the half it stops reads it after the fact, by which time the catalog
 			// may have ended and the task set emptied: both branches disarmed, with
 			// a replacement still on offer.
-			if playback.pending(&video, &audio).is_none() {
+			let has_pending = catalog_lost.is_none() && playback.pending(&video, &audio).is_some();
+			if !has_pending {
 				let evaluate_at = match reevaluate {
 					true => Some(evaluated),
 					false => backoff.deadline(evaluated),
@@ -353,6 +435,9 @@ impl<O: Output> Media<O> {
 							}
 						};
 						let finished = window.is_some();
+						let audio_track = (kind == Kind::Audio && current)
+							.then(|| audio.running().map(|running| running.track.clone()))
+							.flatten();
 						if current {
 							if kind == Kind::Audio {
 								// The old arrivals stop anchoring the reference even if
@@ -366,8 +451,16 @@ impl<O: Output> Media<O> {
 							// the other, a rendition switch costs that delay in silence, so the
 							// tail plays out while the replacement fills.
 							if let Some((tail @ Tail { end, .. }, track)) = tail {
-								resume = end.map(|end| (track, end));
+								let track: Track = track;
+								resume = end.map(|end| (track.clone(), end));
+								if let Some(end) = end {
+									*audio_resume = Some((track, end));
+								}
 								tails.spawn(drain(tail));
+							} else if let Some(track) = audio_track
+								&& let Some(at) = self.playhead.at(kio::clock::now()).or_else(|| self.position())
+							{
+								*audio_resume = Some((track, at));
 							}
 						}
 						// A windowed rendition leaves the snapshot's others to play: its siblings when it
@@ -492,7 +585,7 @@ impl<O: Output> Media<O> {
 									(Kind::Video, task, result.map(|closed| (closed, None)))
 								});
 								// Stops the rendition it replaces, which played until now.
-								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape, control };
+								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape, control, session };
 								playback.started(&mut video, Running { task, track: ready.reference, data: showing });
 								if let Some(outgoing) = outgoing {
 									match steered_away {
@@ -530,10 +623,10 @@ impl<O: Output> Media<O> {
 								audio.cancel_opening();
 								audio.repick();
 							}
-							// An upgrade's replacement plays once the rendition it replaces has played
-							// out what its sink holds, which it fills behind, as after a move. Played
-							// side by side, both would drive the speaker's playhead.
-							Some(ready) if audio.switching() == Some(Switch::Upgrade) => {
+							// An upgrade's or reconnect's replacement plays once the rendition it
+							// replaces has played out what its sink holds, which it fills behind, as
+							// after a move. Played side by side, both would drive the speaker's playhead.
+							Some(ready) if matches!(audio.switching(), Some(Switch::Upgrade | Switch::Reconnect)) => {
 								// Only the rendition that opened, so a snapshot arriving while what
 								// plays retires is checked against it alone.
 								let candidates: Vec<AudioCandidate> = audio
@@ -595,6 +688,7 @@ impl<O: Output> Media<O> {
 								let task = spawned;
 								let demand = Demand { name: ready.name, delay: kio::Producer::new(None) };
 								let stopped = demand.delay.consume();
+								let floor = self.position().filter(|_| reconnected);
 								let player = AudioPlayback {
 									report: Some(source.received(&demand.name)),
 									delay: stopped.clone(),
@@ -608,6 +702,7 @@ impl<O: Output> Media<O> {
 									start: ready.start,
 									resume: resume
 										.take()
+										.or_else(|| audio_resume.clone().filter(|_| reconnected))
 										.filter(|(track, _)| track.same_broadcast(&ready.reference))
 										.map(|(track, at)| {
 											// An end tightened since cut what that rendition had already written.
@@ -617,8 +712,10 @@ impl<O: Output> Media<O> {
 													.find(|(name, config)| Track::of(&source, *config, name) == track)
 													.and_then(|(_, config)| config.closes())
 											});
-											end.map_or(at, |end| at.min(end))
-										}),
+											let at = end.map_or(at, |end| at.min(end));
+											floor.map_or(at, |floor| at.max(floor))
+										})
+										.or(floor),
 								};
 								demand.hold(&self.config, ready.delay);
 								// A snapshot that arrived while it opened kept the opening but may have raised its delay.
@@ -638,7 +735,7 @@ impl<O: Output> Media<O> {
 									let result = until_stopped(playing.run(), stopped).await;
 									(Kind::Audio, task, result.map(|tail| (tail.as_ref().map(|tail| tail.closed), tail.map(|tail| (tail, track)))))
 								});
-								let listening = Listening { demand, decoder: decoder_name, control };
+								let listening = Listening { demand, decoder: decoder_name, control, session };
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
 								audio_outcome = Outcome { outranked, ..Default::default() };
 							}
@@ -708,19 +805,79 @@ impl<O: Output> Media<O> {
 							video.give_up();
 						}
 					}
+					// Same broadcast identity returned on a new session: swap in the fresh source
+					// while already-buffered audio and video keep draining seamlessly.
+					next_broadcast = async {
+						reconnect
+							.wait(|slot| if slot.is_some() { Poll::Ready(()) } else { Poll::Pending })
+							.await
+							.take()
+							.expect("guarded")
+					} => {
+						session += 1;
+						reconnected = true;
+						source = Arc::new(moq_mux::Source::pinned(self.origin.clone(), next_broadcast.clone()));
+						self.output.send(Event::Online(source.clone()));
+						reported = (None, None);
+						offline = false;
+						let open_catalog = std::pin::pin!(catalog::Consumer::new(
+							&next_broadcast,
+							self.config.catalog_format(&self.path),
+						));
+						match beside(open_catalog, |waiter| {
+							tasks.drive(waiter);
+							tails.drive(waiter);
+						})
+						.await
+						{
+							Ok(next_catalogs) => {
+								catalogs = Some(next_catalogs);
+								catalog_lost = None;
+								playback.reconnected();
+								video_outcome.failure = None;
+								audio_outcome.failure = None;
+								if video.running().is_some_and(|running| running.data.session < session) {
+									video.reconnect();
+								} else {
+									video.cancel_opening();
+									video.set_continue();
+									video.repick();
+								}
+								if audio.running().is_some_and(|running| running.data.session < session) {
+									audio.reconnect();
+								} else {
+									audio.cancel_opening();
+									audio.set_continue();
+									audio.repick();
+								}
+								audio.drop_next();
+							}
+							Err(err) => {
+								catalogs = None;
+								catalog_lost = Some(err.into());
+							}
+						}
+					}
 					// Followed for as long as it lasts, not just until something is
 					// playing: a publisher retires renditions (a transcode ladder
 					// resizing under a source that changed resolution) by naming the
 					// replacement in a snapshot and only then finishing the track it
 					// replaces, so the snapshot that matters lands while both halves
 					// are still running.
-					snapshot = catalogs.next(), if playback.following() => {
+					snapshot = async { catalogs.as_mut().expect("guarded").next().await }, if playback.following() && catalogs.is_some() => {
 						let snapshot = match snapshot {
 							Ok(snapshot) => snapshot,
 							Err(err) if offline && matches!(failure, Some(Some(_))) => {
 								// A disconnect cannot replace the reason playback stopped or finish it.
 								tracing::debug!(%err, "catalog failed after playback stopped");
-								return Ok(());
+								return Ok(false);
+							}
+							Err(err) if source.broadcast().is_closed() && playback.played && (!tasks.is_empty() || !tails.is_empty()) => {
+								// Keep draining buffered lookahead while waiting for the same identity to return.
+								tracing::debug!(%err, "catalog lost on closed broadcast; draining buffered media");
+								catalogs = None;
+								catalog_lost = Some(err.into());
+								continue;
 							}
 							Err(err) => return Err(err).context("failed to read the catalog"),
 						};
@@ -1047,9 +1204,17 @@ impl<O: Output> Media<O> {
 			// Start whatever isn't playing from the newest snapshot, which is not
 			// necessarily the one that just arrived: the half that a retirement
 			// stopped reads the snapshot naming its replacement afterwards.
-			let Some(snapshot) = playback.pending(&video, &audio).cloned() else {
+			let Some(snapshot) = catalog_lost
+				.is_none()
+				.then(|| playback.pending(&video, &audio).cloned())
+				.flatten()
+			else {
 				unplayable(
-					!playback.played && tasks.is_empty() && video.opening().is_none() && audio.opening().is_none(),
+					catalog_lost.is_none()
+						&& !playback.played
+						&& tasks.is_empty()
+						&& video.opening().is_none()
+						&& audio.opening().is_none(),
 					&rejected,
 				)?;
 				continue;
@@ -1119,11 +1284,12 @@ impl<O: Output> Media<O> {
 					{
 						// Replaces one still opening, which the newer snapshot or viewport overrides.
 						let future = self.open_video(
-							&source,
+							source.clone(),
 							snapshot.video.clone(),
 							candidates.clone(),
 							previous_video.clone(),
 							video.join(),
+							reconnected,
 						);
 						video.open(Opening {
 							candidates: Arc::new(Mutex::new(candidates)),
@@ -1159,7 +1325,7 @@ impl<O: Output> Media<O> {
 					.opening()
 					.is_none_or(|opening| !same_renditions(&opening.candidates.lock().unwrap(), &candidates))
 				{
-					let future = self.open_audio(&source, candidates.clone(), audio.join());
+					let future = self.open_audio(source.clone(), candidates.clone(), audio.join());
 					audio.open(Opening {
 						candidates: Arc::new(Mutex::new(candidates)),
 						future: Box::pin(future),
@@ -1182,14 +1348,17 @@ impl<O: Output> Media<O> {
 	/// Open the first of `arranged` that resolves, subscribes, decodes, and answers.
 	async fn open_video(
 		&self,
-		source: &moq_mux::Source,
+		source: Arc<moq_mux::Source>,
 		video: hang::catalog::Video,
 		mut arranged: Vec<VideoCandidate>,
 		previous: Option<(Track, kio::Lock<Target>)>,
 		join: Join,
+		reconnecting: bool,
 	) -> Opened<VideoReady<O::Decoder>> {
+		let source = &*source;
 		let video = &video;
 		let previous = previous.as_ref();
+		let resume_at = self.position().filter(|_| reconnecting);
 		if self.position().is_none() {
 			window::join(source, &mut arranged).await;
 		}
@@ -1214,10 +1383,12 @@ impl<O: Output> Media<O> {
 					.min(self.config.max_bound().unwrap_or(Duration::MAX));
 				let reach = initial.saturating_add(self.config.lookahead);
 				let delay = moq_mux::container::Delay {
-					// Where the join starts, not the playout target: a cold one reaches back by the
-					// lookahead, as audio's does, so both start a burst at its opening.
+					// Where the join starts, not the playout target: a cold one (or a same-identity
+					// buffered reconnect) reaches back by the lookahead, as audio's does, so it
+					// covers the playhead without a gap.
 					min: Some(match join {
 						Join::Cold => reach,
+						Join::Continue if reconnecting && !self.config.lookahead.is_zero() => reach,
 						Join::Continue | Join::Live => initial,
 					}),
 					max: Some(reach),
@@ -1265,7 +1436,7 @@ impl<O: Output> Media<O> {
 					name,
 					reference,
 					delay: config.delay,
-					start: config.start.map(|_| config.opens()),
+					start: config.start.map(|_| config.opens()).max(resume_at),
 					end: config.closes(),
 					first,
 					track,
@@ -1279,10 +1450,11 @@ impl<O: Output> Media<O> {
 	/// Open the first of `candidates` that resolves and decodes.
 	async fn open_audio(
 		&self,
-		source: &moq_mux::Source,
+		source: Arc<moq_mux::Source>,
 		mut candidates: Vec<AudioCandidate>,
 		join: Join,
 	) -> Opened<AudioReady> {
+		let source = &*source;
 		if self.position().is_none() {
 			window::join(source, &mut candidates).await;
 		}
@@ -1786,6 +1958,8 @@ struct Listening {
 	decoder: String,
 	/// Retires it once the catalog moves it.
 	control: moq_audio::playout::Control,
+	/// Which same-identity session this rendition subscribed on.
+	session: u64,
 }
 
 /// The video rendition a half is playing: what ends it, and how it is shown, kept for when a
@@ -1796,6 +1970,8 @@ struct Showing {
 	decoder: String,
 	shape: Option<Orientation>,
 	control: crate::video::Control,
+	/// Which same-identity session this rendition subscribed on.
+	session: u64,
 }
 
 /// The enabled video renditions in rank order, with their tracks. A finished track has only

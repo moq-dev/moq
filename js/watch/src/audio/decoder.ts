@@ -15,6 +15,7 @@ import {
 	Signal,
 } from "@moq/signals";
 import { hosted } from "../assets.ts";
+import type { BroadcastReader } from "../broadcast.ts";
 import { resolveContainer } from "../container.ts";
 import { arrivedAt, type Correction, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { audioStalled, type Cause, PlaybackHealth } from "../flow.ts";
@@ -22,11 +23,13 @@ import {
 	type Exhausted,
 	type Failure,
 	failureMoved,
+	type MediaRead,
 	mediaOrder,
 	nextMedia,
 	resolving,
 	subscribeDvr,
 	subscribeMedia,
+	ticksAt,
 } from "../media.ts";
 import { DELAY_MAX, FOLLOW, isAutoDelay, type Sync, type Track } from "../sync.ts";
 import { AudioBuffer, holeWait } from "./buffer.ts";
@@ -185,6 +188,10 @@ type Attempt = {
 	origin?: number;
 	// Where a history read starts playing, in microseconds. Audio before it only primes the codec.
 	playhead?: number;
+	// Where a same-identity live reconnect resumes playing, in microseconds. Earlier audio only primes.
+	resume?: number;
+	// Set once the transport ended after draining all buffered media.
+	exhausted?: boolean;
 	frame?: Duration;
 	priming: Signal<Duration>;
 
@@ -193,6 +200,7 @@ type Attempt = {
 	// A codec escalation has already been counted by its first transient failure.
 	escalate: (error: Error) => void;
 	path: Moq.Path.Valid;
+	broadcast: Moq.Broadcast.Consumer;
 	key: Key;
 	// A live observer can come and go while the ordered delivery subscription stays open.
 	observer?: Getter<Moq.Track.Subscriber | undefined>;
@@ -358,11 +366,17 @@ export class Decoder {
 	// The broadcast the ring's timeline belongs to, and the `closed` of the handle that read it. See
 	// #runDecoder.
 	#stream?: {
+		broadcast: BroadcastReader;
 		path: Moq.Path.Valid;
+		routeIdentity?: Moq.Identity.Valid;
+		catalogIdentity?: Moq.Identity.Valid;
+		catalogClosed?: Moq.Broadcast.Consumer["closed"];
 		identity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
 		closed: Moq.Broadcast.Consumer["closed"];
 		origin?: number;
 	};
+	// Furthest PCM end written to the ring on the current stream, in microseconds.
+	#written?: number;
 
 	#signals = new Effect();
 	#phase = new Signal<Phase>({ kind: "stopped" });
@@ -470,7 +484,10 @@ export class Decoder {
 		this.#idle = this.#signals.computed((effect) => {
 			if (effect.get(this.source.out.config) !== undefined) return false;
 			const ring = effect.get(this.#ring);
-			return !ring || effect.get(this.#out.stalled) || effect.get(ring.silent);
+			if (!ring) return true;
+			// Keep the graph awake while buffered lookahead is still draining across a transient loss.
+			if (effect.get(this.#queued)?.length) return false;
+			return effect.get(this.#out.stalled) || effect.get(ring.silent);
 		});
 
 		this.#signals.run(this.#runSubscribeMaxDelay.bind(this));
@@ -874,7 +891,25 @@ export class Decoder {
 			}
 		}
 
+		const current = this.#active;
+		const sameTimeline =
+			running &&
+			broadcast !== undefined &&
+			current !== undefined &&
+			this.#phase.peek().kind === "running" &&
+			this.#stream?.broadcast === broadcast &&
+			!!current.refill === dvr &&
+			current.origin === origin &&
+			current.order === order;
+
 		if (broadcast && resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) {
+			const catalogActive = effect.get(broadcast.out.active);
+			const sameCatalog =
+				sameTimeline &&
+				this.#stream?.catalogIdentity !== undefined &&
+				catalogActive?.identity !== undefined &&
+				catalogActive.identity === this.#stream.catalogIdentity;
+			if (sameCatalog) return;
 			// The ring holds the timeline a seek left.
 			this.#flush();
 			this.#retire();
@@ -892,12 +927,36 @@ export class Decoder {
 			!key ||
 			this.#phase.peek().kind === "failed"
 		) {
+			if (sameTimeline) {
+				const status = broadcast.out.status ? effect.get(broadcast.out.status) : undefined;
+				if (status === "connecting") return;
+				const catalogActive = effect.get(broadcast.out.active);
+				const catalogClosed =
+					catalogActive?.closed && typeof catalogActive.closed.peek === "function"
+						? effect.get(catalogActive.closed) !== undefined
+						: false;
+				// BroadcastReader updates status in a sibling effect after active clears/closes.
+				if (status === "live" && (!catalogActive || catalogClosed)) return;
+				const sameCatalog =
+					this.#stream?.catalogIdentity !== undefined &&
+					catalogActive?.identity !== undefined &&
+					catalogActive.identity === this.#stream.catalogIdentity;
+				const settling =
+					effect.get(this.source.pending) ||
+					(broadcast.snapshot !== undefined &&
+						effect.get(this.source.snapshot) !== effect.get(broadcast.snapshot)) ||
+					(effect.get(this.source.out.config) !== undefined && !playback);
+				if (sameCatalog && (status === "loading" || (status === "live" && settling))) {
+					return;
+				}
+				if (catalogActive && catalogActive.closed !== this.#stream?.catalogClosed && !sameCatalog)
+					this.#flush();
+			}
 			this.#retire();
 			return;
 		}
 
 		const config = playback.decoder;
-		const current = this.#active;
 		// Switching back while a replacement warms simply cancels the pending selection.
 		if (
 			current &&
@@ -907,16 +966,45 @@ export class Decoder {
 			this.#stream?.closed === active.closed
 		)
 			return;
+		const catalogActive = broadcast.out.active.peek();
+		const stream = {
+			broadcast,
+			path: active.path,
+			routeIdentity: active.identity,
+			catalogIdentity: catalogActive?.identity,
+			catalogClosed: catalogActive?.closed,
+			identity: active.identity ?? active.closed,
+			closed: active.closed,
+			origin,
+		};
+		const previous = this.#stream;
+		const sameHandle = previous?.closed === active.closed;
+		const sameIdentity =
+			!sameHandle &&
+			previous !== undefined &&
+			previous.path === stream.path &&
+			previous.routeIdentity !== undefined &&
+			previous.routeIdentity === stream.routeIdentity;
+
 		// A seek leaves everything the ring holds behind.
 		const moved = !!current?.refill !== dvr || current?.origin !== origin;
+		let resumeAt: Duration | undefined;
+		if (sameIdentity && !dvr && !moved && this.#played) {
+			const playhead = this.sync.now();
+			const heard = this.#out.timestamp.peek();
+			const written = this.#written !== undefined ? Duration.micros(this.#written) : undefined;
+			for (const candidate of [playhead, heard, written]) {
+				if (candidate && (!resumeAt || candidate.gt(resumeAt))) resumeAt = candidate;
+			}
+		}
 		if (current && moved) this.#flush();
-		if (this.#stream?.closed !== active.closed || current?.order !== order || moved) this.#stopActive();
+		const keepDraining =
+			sameIdentity && current !== undefined && !current.exhausted && current.order === order && !moved;
+		if ((!sameHandle && !keepDraining) || current?.order !== order || moved) this.#stopActive();
 
 		// Another broadcast (a new name, or a republish) brings its own timeline, which a ring and a
 		// clock anchored on the previous one would discard as already played.
 		// A handle released while stopped comes back as another one of the same identity.
-		const stream = { path: active.path, identity: active.identity ?? active.closed, closed: active.closed, origin };
-		const previous = this.#stream;
 		this.#stream = stream;
 		if (previous && (previous.path !== stream.path || previous.identity !== stream.identity)) {
 			// A seek onto another broadcast already reset the clock, which video may have anchored since.
@@ -962,12 +1050,24 @@ export class Decoder {
 			const props = { broadcast: active, track: media, priority: this.in.priority };
 			const history = dvr ? await subscribeDvr(run, this.sync, { ...props, preroll: warmup(config) }) : undefined;
 			if (run.abort.aborted) return;
+			let seek: bigint | undefined;
+			if (!history && resumeAt !== undefined) {
+				const info = await active
+					.track(media)
+					.info({ signal: run.abort })
+					.catch(() => undefined);
+				if (run.abort.aborted) return;
+				if (info?.timescale) {
+					seek = ticksAt(resumeAt.saturatingSub(warmup(config)), info.timescale);
+				}
+			}
 			const priming = new Signal(warmup(config));
 			const place = new Signal<Container.Place | undefined>(undefined);
 			const read =
 				history?.sub ??
 				subscribeMedia(run, {
 					...props,
+					seek,
 					place,
 					delay: this.#upstream,
 					warmup: priming,
@@ -1007,6 +1107,7 @@ export class Decoder {
 					const caught = place.peek()?.settled ? attempt.reached?.group : undefined;
 					const sub = subscribeMedia(obs, {
 						...props,
+						seek: caught === undefined ? seek : undefined,
 						place: caught === undefined ? place : new Signal({ group: caught, settled: true }),
 						delay: new Derived([this.#delay, this.#observeMaxDelay], ({ min }, max) => ({ min, max })),
 						warmup: warmup(config),
@@ -1024,6 +1125,7 @@ export class Decoder {
 					failure.set(error);
 				},
 				path: active.path,
+				broadcast: active,
 				key: rendition,
 				observer: history ? undefined : observer,
 				read,
@@ -1031,6 +1133,7 @@ export class Decoder {
 				cursor: history ? undefined : this.#cursor(stream, media),
 				refill: history && { ...history.refill, priming: this.sync.now() === undefined },
 				playhead: history?.playhead.asMicros(),
+				resume: history ? undefined : resumeAt?.asMicros(),
 				effect: run,
 				priming,
 				active: new Signal(false),
@@ -1081,7 +1184,11 @@ export class Decoder {
 		const catalog = this.source.out.catalog.peek();
 		const rendition = catalog?.renditions[key.id];
 		const start = Catalog.micros(rendition?.start, rendition?.timescale);
-		const from = start === undefined ? attempt.playhead : Math.max(attempt.playhead ?? 0, start);
+		const floor =
+			attempt.playhead !== undefined && attempt.resume !== undefined
+				? Math.max(attempt.playhead, attempt.resume)
+				: (attempt.playhead ?? attempt.resume);
+		const from = start === undefined ? floor : Math.max(floor ?? 0, start);
 		tighten(attempt, catalog);
 		const description = decoderDescription(config.codec, header);
 		const { consumer, read } = this.#consume(effect, format, attempt);
@@ -1116,21 +1223,50 @@ export class Decoder {
 		};
 		const flush = () => play((order) => order.flush());
 		for (;;) {
-			const next = await nextMedia(consumer, effect.abort);
+			let next: MediaRead | undefined;
+			try {
+				next = await nextMedia(consumer, effect.abort);
+			} catch (err) {
+				if (attempt.broadcast.closed.peek() === undefined) throw err;
+				next = undefined;
+			}
 			if (effect.abort.aborted) return;
 			if (next?.kind !== "frame") {
 				// The track ending, or a gap or end, cuts a held head short.
 				if (!(await flush())) return;
 				if (!next) {
+					const decoder =
+						attempt.broadcast.closed.peek() !== undefined ? attempt.utterance?.codec.current : undefined;
+					if (decoder?.state === "configured") {
+						try {
+							await attempt.utterance?.effect.race([decoder.flush()]);
+						} catch {
+							// The transport already closed; keep whatever PCM already landed in the ring.
+						}
+					}
+					if (effect.abort.aborted) return;
+					attempt.exhausted = true;
 					if (this.#pending.peek() === attempt) {
 						this.#pending.set(undefined);
 						effect.close();
+					} else if (this.#active === attempt) {
+						const pending = this.#pending.peek();
+						if (pending) this.#activate(pending);
 					}
 					break;
 				}
 				if (next.kind === "finish") {
 					await this.#onFinish(begin());
 					break;
+				}
+				// Ignore ends that preceded a same-identity reconnect point before new audio arrives.
+				if (
+					next.kind === "end" &&
+					attempt.resume !== undefined &&
+					next.end.asMicros() <= attempt.resume &&
+					!attempt.utterance
+				) {
+					continue;
 				}
 				// A gap ends nothing ahead of an utterance's first media.
 				if (next.kind === "gap" && !attempt.utterance) continue;
@@ -1149,20 +1285,27 @@ export class Decoder {
 			if (dropped) continue;
 			this.#interrupted.set(false);
 
+			const duration = packetDuration(config.codec, frame);
+			const knownDuration = duration ?? frameDuration(config);
+			const primingReconnect = attempt.resume !== undefined && frame.timestamp.asMicros() < attempt.resume;
+			if (primingReconnect && attempt.resume !== undefined && knownDuration !== undefined) {
+				const primeStart = Math.max(0, attempt.resume - warmup(config).asMicros());
+				if (frame.timestamp.asMicros() + knownDuration.asMicros() <= primeStart) continue;
+			}
+
 			// Classify ingress before decoder backpressure changes the delivery clock.
 			const timestamp = frame.timestamp;
 			const active = attempt.active.peek();
-			const late = active && this.#track.received(timestamp, frame.arrival);
+			const late = active && !primingReconnect && this.#track.received(timestamp, frame.arrival);
 			const utterance = begin();
-			if (!active) trail(utterance, frame);
+			if (!active && !primingReconnect) trail(utterance, frame);
 
-			const duration = packetDuration(config.codec, frame);
 			if (duration !== undefined) {
 				attempt.frame = duration;
 				if (attempt.active.peek()) this.#frame.set(duration);
 			}
 
-			this.#receive(key, frame, timestamp, late);
+			if (!primingReconnect) this.#receive(key, frame, timestamp, late);
 
 			if (!(await play((order) => order.push(next)))) return;
 		}
@@ -1773,9 +1916,11 @@ export class Decoder {
 		this.#takeover(attempt, pcm.timestamp);
 
 		const landed = pcm.timestamp.add(Duration.secs(output[0].length / ring.rate));
+		const landedMicros = landed.asMicros();
+		this.#written = this.#written === undefined ? landedMicros : Math.max(this.#written, landedMicros);
 		ring.insert(pcm.timestamp.asMicros(), output);
 		this.#addDecodeBuffered(pcm.timestamp, landed);
-		return landed.asMicros();
+		return landedMicros;
 	}
 
 	// A usable frame or a definitive silence boundary replaces the old tail.
@@ -1912,6 +2057,7 @@ export class Decoder {
 
 	// Flush what was decoded and re-stall the ring, which the decode loop refills from where it is.
 	#flush(): void {
+		this.#written = undefined;
 		this.#decodeBuffered.set([]);
 		this.#queued.set(undefined);
 		this.#ring.peek()?.reset(this.#quiet());

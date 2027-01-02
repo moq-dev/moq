@@ -4,6 +4,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, Once, type Readonlys, Signal } from "@moq/signals";
+import type { BroadcastReader } from "../broadcast.ts";
 import { resolveContainer } from "../container.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { BUFFERING, type Cause, PlaybackHealth, videoBuffering } from "../flow.ts";
@@ -11,6 +12,7 @@ import {
 	type Exhausted,
 	type Failure,
 	failureMoved,
+	type MediaRead,
 	mediaOrder,
 	nextMedia,
 	resolving,
@@ -51,8 +53,11 @@ function startupSpan(ranges: Container.BufferedRanges, first: Duration): { start
 
 // One timeline: renditions sharing it can be compared by timestamp.
 type Stream = {
+	broadcast?: BroadcastReader;
 	origin?: number;
 	path: Moq.Path.Valid;
+	routeIdentity?: Moq.Identity.Valid;
+	catalogIdentity?: Moq.Identity.Valid;
 	identity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
 };
 
@@ -542,25 +547,67 @@ export class Decoder {
 		};
 
 		if (broadcast && resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) {
+			const playing = this.#active.peek();
+			const catalogActive = effect.get(broadcast.out.active);
+			const sameCatalog =
+				enabled &&
+				playing !== undefined &&
+				!playing.fault.peek() &&
+				this.#selection.peek().kind !== "failed" &&
+				this.#stream?.broadcast === broadcast &&
+				this.#stream?.origin === origin?.id &&
+				this.#stream?.catalogIdentity !== undefined &&
+				catalogActive?.identity !== undefined &&
+				catalogActive.identity === this.#stream.catalogIdentity;
+			if (sameCatalog) return;
 			// Keep the picture until the media at the new origin replaces it.
 			deselect();
 			return;
 		}
 
-		if (!enabled || !broadcast || !track || !playback) {
+		if (!enabled || !broadcast) {
 			deselect();
 			// Pause and visibility keep the picture while the broadcast is active. Disconnecting
 			// the broadcast or removing every rendition releases it.
-			if (!broadcast || !effect.get(broadcast.out.active) || (enabled && !track)) {
+			if (!broadcast || !effect.get(broadcast.out.active)) {
 				this.#clearCurrentFrame();
 				this.#out.buffered.set([]);
 			}
 			return;
 		}
 
-		if (!active || !key) {
+		if (!track || !playback || !active || !key) {
+			const playing = this.#active.peek();
+			const sameTimeline =
+				playing !== undefined &&
+				!playing.fault.peek() &&
+				this.#selection.peek().kind !== "failed" &&
+				this.#stream?.broadcast === broadcast &&
+				this.#stream?.origin === origin?.id;
+			if (sameTimeline) {
+				const status = broadcast.out.status ? effect.get(broadcast.out.status) : undefined;
+				if (status === "connecting") return;
+				const catalogActive = effect.get(broadcast.out.active);
+				const catalogClosed =
+					catalogActive?.closed && typeof catalogActive.closed.peek === "function"
+						? effect.get(catalogActive.closed) !== undefined
+						: false;
+				// BroadcastReader updates status in a sibling effect after active clears/closes.
+				if (status === "live" && (!catalogActive || catalogClosed)) return;
+				const sameCatalog =
+					this.#stream?.catalogIdentity !== undefined &&
+					catalogActive?.identity !== undefined &&
+					catalogActive.identity === this.#stream.catalogIdentity;
+				const settling =
+					effect.get(this.source.pending) ||
+					(broadcast.snapshot !== undefined &&
+						effect.get(this.source.snapshot) !== effect.get(broadcast.snapshot));
+				if (sameCatalog && (status === "loading" || (status === "live" && settling))) {
+					return;
+				}
+			}
 			deselect();
-			// Going offline should clear the last rendered frame.
+			// Going offline or removing every rendition clears the last rendered frame.
 			this.#clearCurrentFrame();
 			this.#out.buffered.set([]);
 			return;
@@ -574,19 +621,32 @@ export class Decoder {
 		// it to catch up to the old picture would freeze video until it passed the old timestamps,
 		// so switch at once and re-anchor the clock. A rendition switch within one identity, or a
 		// switch to another path, still waits.
+		const catalogActive = broadcast.out.active.peek();
 		const identity = active.identity ?? active.closed;
+		const previousStream = this.#stream;
+		const sameIdentity =
+			previousStream !== undefined &&
+			previousStream.path === active.path &&
+			previousStream.routeIdentity !== undefined &&
+			previousStream.routeIdentity === active.identity;
 		const republished =
-			this.#stream !== undefined && this.#stream.path === active.path && this.#stream.identity !== identity;
+			previousStream !== undefined && previousStream.path === active.path && previousStream.identity !== identity;
 		// A seek or mode change already reset the shared clock, which audio may have anchored since, as
 		// while video was hidden. Nothing of the timeline it left carries over, but the playhead does.
 		// Live playback has no origin, so a mode change always moves it.
-		const moved = this.#stream !== undefined && this.#stream.origin !== origin?.id;
-		const stream = { path: active.path, identity, origin: origin?.id };
+		const moved = previousStream !== undefined && previousStream.origin !== origin?.id;
+		const stream: Stream = {
+			broadcast,
+			path: active.path,
+			routeIdentity: active.identity,
+			catalogIdentity: catalogActive?.identity,
+			identity,
+			origin: origin?.id,
+		};
 		this.#stream = stream;
 		const picture = this.#picture;
 		if (republished) this.sync.reset();
 		const fresh = republished || moved;
-		const catalogActive = broadcast.out.active.peek();
 
 		// A switch taken back before its replacement was ready keeps the rendition still playing, rather
 		// than opening it again beside itself.
@@ -647,9 +707,10 @@ export class Decoder {
 			playhead: origin
 				? ((republished ? undefined : this.sync.now()) ?? origin.start)
 				: !republished &&
-						predecessor &&
-						outgoing?.broadcast.closed === active.closed &&
-						this.sync.out.buffered.peek()
+						((predecessor &&
+							outgoing?.broadcast.closed === active.closed &&
+							this.sync.out.buffered.peek()) ||
+							sameIdentity)
 					? this.sync.now()
 					: undefined,
 		});
@@ -685,7 +746,9 @@ export class Decoder {
 			const current = effect.get(this.#active);
 			// One that finished without a picture has nothing to hand over, as across a gap between sessions.
 			const empty =
-				!!current && effect.get(current.first) === undefined && effect.get(current.finish) !== undefined;
+				!!current &&
+				effect.get(current.first) === undefined &&
+				(effect.get(current.finish) !== undefined || effect.get(current.exhausted));
 			if (current && !fresh && !empty) {
 				// A zero timestamp is a rendered frame, not a missing one.
 				const pendingTimestamp = effect.get(rendition.timestamp);
@@ -909,6 +972,7 @@ interface RenditionProps {
 type QueueItem =
 	| { kind: "frame"; frame: Container.ReceivedFrame }
 	| { kind: "gap" }
+	| { kind: "drain" }
 	| { kind: "finish"; latest: bigint | undefined };
 
 /** One rendition's playback through one WebCodecs decoder. */
@@ -986,6 +1050,8 @@ class Rendition {
 	// The publisher finishing the track: "read" once the codec drained every frame, then "played"
 	// once the clock reached the last one.
 	readonly finish = new Signal<Finish | undefined>(undefined);
+	// Set once the transport ended and the codec drained all queued frames without a clean finish.
+	readonly exhausted = new Signal(false);
 	// Startup cannot buffer more once the track ends or both the reader and read-ahead are blocked.
 	readonly complete = new Signal(false);
 	// Whether the media due next aged out, until a picture shows past the loss: the frames read after it
@@ -1409,8 +1475,20 @@ class Rendition {
 
 		this.#spawn(effect, async () => {
 			for (;;) {
-				const next = await nextMedia(consumer, effect.abort);
-				if (!next) break;
+				let next: MediaRead | undefined;
+				try {
+					next = await nextMedia(consumer, effect.abort);
+				} catch (err) {
+					if (this.broadcast.closed.peek() === undefined) throw err;
+					next = undefined;
+				}
+				if (!next) {
+					if (this.broadcast.closed.peek() !== undefined) {
+						this.#enqueue({ kind: "drain" });
+						this.#wakeDecode();
+					}
+					break;
+				}
 				if (next.kind === "finish") {
 					if (this.ended.peek() === undefined) this.ended.set(latest ?? 0n);
 					this.#enqueue({ kind: "finish", latest });
@@ -1488,6 +1566,20 @@ class Rendition {
 					this.#holed = true;
 					this.#wakeDrain();
 					continue;
+				}
+				if (item.kind === "drain") {
+					this.#dequeue();
+					this.#wakeDrain();
+					const decoder = this.#codec;
+					if (decoder?.state === "configured") {
+						try {
+							await decoder.flush();
+						} catch (err) {
+							this.#fail(effect, decoder, err);
+						}
+					}
+					if (!effect.abort.aborted) this.exhausted.set(true);
+					break;
 				}
 				if (item.kind === "finish") {
 					this.#dequeue();
@@ -1852,7 +1944,7 @@ class Rendition {
 		let after: { index: number; timestamp: Duration } | undefined;
 		for (let i = headIndex; i < this.#queue.length; i++) {
 			const item = this.#queue[i];
-			if (!item || item.kind === "finish") break;
+			if (!item || item.kind === "finish" || item.kind === "drain") break;
 			if (item.kind !== "frame" || !item.frame.keyframe) continue;
 			const { timestamp } = item.frame;
 			if (timestamp.le(now)) {
